@@ -1,15 +1,13 @@
-# `<name>` (working name: `mine-planning`)
+# mineplanning
 
 ## Purpose
 
-`<name>` (working directory `mine-planning`; final package name, crate prefix,
-and Python import alias `<alias>` will be chosen together with the sibling
-libraries) is a Rust-core, Python-exposed library for open-pit and underground
+`mineplanning` (`import mineplanning as mp`) is a Rust-core, Python-exposed library for open-pit and underground
 mine planning, committed equally from the start. It has zero dependency on
 `boitata`. It accepts block models as NumPy arrays (from `boitata` or
-`curupira`) and 3D solids, surfaces, and strings from `drusa`, and it outputs
+`orebodies`) and 3D solids, surfaces, and strings from `wireframes`, and it outputs
 pits, phases, bench-phase panels, stopes, and development layouts for the
-sibling scheduling library (`mine-scheduling`). The primary user is the author,
+sibling scheduling library (`minescheduling`). The primary user is the author,
 and the library is published under the MIT license.
 
 ## Commands
@@ -34,7 +32,7 @@ mise run compat     # wheel install check across pip, uv, pixi, and conda (plann
 
 Planned repository layout (arrives in Milestone 1):
 
-- `crates/` - Rust workspace (packages `<name>-<short>`):
+- `crates/` - Rust workspace (packages `mineplanning-<short>`):
   - `core`: block grid views, economic functions, cut-off rules, slope-sector
     table, reserve tables, memory sizing, and error types.
   - `pit`: slope-cone precedence builder with bench-by-bench transitive
@@ -51,8 +49,8 @@ Planned repository layout (arrives in Milestone 1):
     Bishop, Janbu) on sections cut from designed pits, plus Monte Carlo
     probability of failure.
   - `py`: `pyo3` (`abi3-py311`) bindings built with `maturin`.
-- `python/<name>/` - Python package imported as `import <name> as <alias>`
-  (`__init__.py`, `_<name>.pyi` stub, `plot.py`, `datasets.py`, `checks.py`,
+- `python/mineplanning/` - Python package imported as `import mineplanning as mp`
+  (`__init__.py`, `_mineplanning.pyi` stub, `plot.py`, `datasets.py`, `checks.py`,
   `errors.py`).
 - `python/tests/` - pytest suite and `proptest` / invariant checks.
 - `examples/` - numbered example scripts rendered into documentation.
@@ -73,7 +71,7 @@ Planned repository layout (arrives in Milestone 1):
   `copyreg` pickle support, `.to_polars()` / `.to_pandas()` / `.to_pyarrow()`
   on reserve tables, `plot` functions accepting `ax=None` and returning
   `(fig, ax)`, `numpy` as the sole required runtime dependency, and
-  `matplotlib` gated behind `<name>[plot]`.
+  `matplotlib` gated behind `mineplanning[plot]`.
 - Results must not depend on thread count. Parallel reductions and racing
   solvers use deterministic tie-breaking and seeded per-index RNG streams.
 - Impose no fixed RAM caps in precedence graphs, flow solvers, or candidate
@@ -111,7 +109,7 @@ Planned repository layout (arrives in Milestone 1):
   with Claude Code") to commits or PR descriptions.
 - Never use em dashes in prose, docstrings, comments, or commit messages.
 - Never add `boitata` as a build or runtime dependency; exchange block grids
-  through NumPy arrays and geometry through `drusa`.
+  through NumPy arrays and geometry through `wireframes`.
 - Never hardcode fixed RAM ceilings on precedence graphs or stope pools.
 - Never silently clamp or auto-correct invalid geotechnical inputs (such as
   missing slope-sector tables, missing pillar widths, or negative denominator

@@ -1,43 +1,38 @@
-# `<name>` (working name: `mine-planning`)
+# mineplanning
 
-> **Working name notice**: `mine-planning` is a temporary repository name. The
-> final package name, Rust crate prefix, and Python import alias are not fixed
-> yet and appear as `<name>` and `<alias>` throughout this charter. They will be
-> chosen in a single naming pass together with the sibling libraries.
-
-`<name>` is a Rust-core, Python-exposed library for open-pit and underground
+`mineplanning` is a Rust-core, Python-exposed library for open-pit and underground
 mine planning. Both mining methods are committed equally from the start and
 interleaved across the roadmap.
 
 ## Standalone design and sibling interoperability
 
-`<name>` is standalone and has zero dependency on `boitata`:
+`mineplanning` is standalone and has zero dependency on `boitata`:
 
 - **Block models and realisations**: passed in as NumPy arrays (compatible out
-  of the box with `boitata` block models and `curupira` simulated realisations).
+  of the box with `boitata` block models and `orebodies` simulated realisations).
 - **Solids, surfaces, and strings**: read, constructed, sliced, and booleaned
-  through the sibling geometry library `drusa` (`Mesh`, `Polylines`,
+  through the sibling geometry library `wireframes` (`Mesh`, `Polylines`,
   `PointSet`).
-- **Scheduling handoff**: `<name>` computes spatial extraction geometries,
+- **Scheduling handoff**: `mineplanning` computes spatial extraction geometries,
   precedence graphs, bench-phase panels, designed pit shells, underground stope
   shapes, development centrelines, and reserve tables, and hands them to the
-  sibling scheduling library (`mine-scheduling`) for time-phased production
+  sibling scheduling library (`minescheduling`) for time-phased production
   scheduling.
 
 ## Python API style
 
-Published as `<name>` and imported as `import <name> as <alias>`, the Python
+Published as `mineplanning` and imported as `import mineplanning as mp`, the Python
 API follows `boitata`'s conventions:
 
-- Flat top-level namespace backed by the compiled `<name>._<name>` extension
-  and typed with a complete `_<name>.pyi` stub.
+- Flat top-level namespace backed by the compiled `mineplanning._mineplanning` extension
+  and typed with a complete `_mineplanning.pyi` stub.
 - Immutable configuration, geometry, and result containers with `.with_*`
   methods, `to_json` / `from_json` serialization, and `copyreg` pickle support.
 - Tabular reserve and reconciliation reports exposing `.column_names` and
   conversions via `.to_polars()`, `.to_pandas()`, and `.to_pyarrow()`.
-- Plotting functions in `<alias>.plot` accepting `ax=None` and returning
-  `(fig, ax)`, datasets in `<alias>.datasets`, invariant helpers in
-  `<alias>.checks`, and typed exceptions rooted at `<Name>Error`
+- Plotting functions in `mp.plot` accepting `ax=None` and returning
+  `(fig, ax)`, datasets in `mp.datasets`, invariant helpers in
+  `mp.checks`, and typed exceptions rooted at `MineplanningError`
   (`InvalidInput`, `SolverError`).
 
 ## Stack
@@ -48,7 +43,7 @@ API follows `boitata`'s conventions:
   count.
 - **Bindings**: `pyo3` (`abi3-py311`) built with `maturin`.
 - **Runtime dependencies**: `numpy` is the sole required Python dependency;
-  `matplotlib` is an optional extra (`pip install "<name>[plot]"`).
+  `matplotlib` is an optional extra (`pip install "mineplanning[plot]"`).
 - **Tooling and testing**: `mise` for task execution and toolchain pinning,
   `uv` for Python environments, `mkdocs` for documentation, `criterion` for
   benchmarks, and `proptest` for property tests.
@@ -84,7 +79,7 @@ API follows `boitata`'s conventions:
    projection from an optimized shell or phase using a time-parametrized 2D
    wavefront offset kernel, inside-edge gradient-controlled haul ramps with
    single-lane bottom tapers and flat or graded Dubins switchbacks, string
-   cleanup, topography daylight clipping via `drusa`, and dump/stockpile repose
+   cleanup, topography daylight clipping via `wireframes`, and dump/stockpile repose
    projection.
 7. **Reserves and shell-versus-design reconciliation**: reserve tables by bench,
    phase, and destination (tonnes, ore tonnes, grade, contained metal, net
@@ -110,9 +105,9 @@ API follows `boitata`'s conventions:
    main declines, level accesses (crosscuts), and footwall ore drives from
    portal to stope horizons, enforcing minimum curvature radius, maximum inside
    gradient, and geotechnical standoff from selected stopes, outputting
-   `drusa.Polylines` centrelines and extruded tunnel `drusa.Mesh` solids.
+   `wireframes.Polylines` centrelines and extruded tunnel `wireframes.Mesh` solids.
 3. **Reserves by stope and level**: exact solid-against-block-model fraction
-   evaluation (via `drusa`) for selected stopes, separating designed core
+   evaluation (via `wireframes`) for selected stopes, separating designed core
    tonnes and metal from dilution skin tonnes and metal, aggregated by stope,
    level, and structural domain, plus development advance metres by heading
    type and level.
@@ -121,13 +116,13 @@ API follows `boitata`'s conventions:
 
 - **Scheduling over time**: multi-period extraction sequencing, discount rates,
   resource levelling, stockpiles, and blending live in the sibling library
-  `mine-scheduling`.
+  `minescheduling`.
 - **Geotechnical numerical modelling**: finite-element, finite-difference, or
   distinct-element stress, deformation, and groundwater seepage solvers.
 - **Equipment and haulage simulation**: discrete-event truck/shovel dispatch,
   fleet cycle simulation, and shift rosters.
-- **3D interactive viewers**: `<name>` renders static plan, section, and 3D
-  check plots through `matplotlib` (`<name>[plot]`).
+- **3D interactive viewers**: `mineplanning` renders static plan, section, and 3D
+  check plots through `matplotlib` (`mineplanning[plot]`).
 
 ## Roadmap
 
@@ -138,7 +133,7 @@ runnable example, and the acceptance check below.
 ### M1: Workspace skeleton, economic block value, slope-sector table, and precedence cones (Open pit)
 
 - **Scope**: initialize the Rust workspace (`crates/core`, `crates/pit`,
-  `crates/py`), `mise.toml`, `pyproject.toml`, and `python/<name>/`. Implement
+  `crates/py`), `mise.toml`, `pyproject.toml`, and `python/mineplanning/`. Implement
   block grid indexing, multi-destination economic block value and cut-off
   functions, the shared `SlopeSectorTable` with cosine/linear/stepped azimuth
   interpolation, and the bench-by-bench transitively reduced slope-cone
@@ -185,7 +180,7 @@ runnable example, and the acceptance check below.
   checks (`pillar` and `fill` modes), deterministic greedy maximal-clique
   covering, connected-component decomposition, non-overlapping stope selection,
   optional CVaR risk-aware selection over realisations, and exact
-  stope-and-level reserve tables using `drusa` block fractions.
+  stope-and-level reserve tables using `wireframes` block fractions.
 - **Acceptance check**: every selected stope pair respects minimum rib, sill,
   and crown pillar distances with zero forbidden overlaps; in single-level
   pillar mode the clique selection matches both the 1D interval dynamic
@@ -211,7 +206,7 @@ runnable example, and the acceptance check below.
   `crates/design` (all six LSL/LSR/RSL/RSR/RLR/LRL words plus Chitsaz-LaValle
   low, medium, and high altitude gradient loops), decline chains through level
   access waypoints avoiding stope keep-out solids, level crosscuts, footwall
-  ore drives, `drusa` string and tunnel-solid generation, and iterative
+  ore drives, `wireframes` string and tunnel-solid generation, and iterative
   level-cost feedback into stope selection.
 - **Acceptance check**: across 400 seeded 3D start/end pose pairs, every generated
   decline and access centreline lands on the exact target pose and elevation,
@@ -226,7 +221,7 @@ runnable example, and the acceptance check below.
   from a shell or phase, haul ramp insertion with inside-edge gradient control,
   single-lane bottom taper, and flat or graded switchbacks, string cleanup,
   topography daylight clipping and constrained Delaunay triangulation via
-  `drusa`, dump repose-cone projection, replayable design recipes, and
+  `wireframes`, dump repose-cone projection, replayable design recipes, and
   shell-versus-design reconciliation tables.
 - **Acceptance check**: on a synthetic pit shell with a spiral haul ramp, the
   design validator reports zero face-angle, berm-width, ramp-width,
@@ -256,20 +251,16 @@ runnable example, and the acceptance check below.
 Each decision below remains open and will be settled by a user interview (one
 question at a time, recommended answer first) before its milestone starts:
 
-1. **Final library name** (settle before M1 packaging or publication): replace
-   the working name `mine-planning` (`<name>`, `<alias>`) across the repository
-   in a single naming pass alongside `mine-scheduling`, `drusa`, `varvite`, and
-   `seismite`.
-2. **Stope optimizer formulation** (settle before M2/M4): choose the candidate
+1. **Stope optimizer formulation** (settle before M2/M4): choose the candidate
    generation and selection combination (section dynamic programming plus
    clique-cover integer programming, 1D/2D dynamic programming approximations,
    or heuristic local search) and the required exactness guarantees.
-3. **Whether an LP/MIP solver (`HiGHS`) may be a dependency** (settle before
+2. **Whether an LP/MIP solver (`HiGHS`) may be a dependency** (settle before
    M4/M5): decide whether `highs` may be linked for the stope conflict-clique
    selection problem and the minimum-mining-width pushback assignment MIP, or
-   whether `<name>` must stay free of external C/C++ solver dependencies and
+   whether `mineplanning` must stay free of external C/C++ solver dependencies and
    use an in-house branch-and-bound / Lagrangian solver.
-4. **Level of detail of ramp design** (settle before M6/M7): decide how far
+3. **Level of detail of ramp design** (settle before M6/M7): decide how far
    automatic ramp and switchback layout goes (screening centreline and bench
    footprint step-out versus full 3D roadbed triangulation, super-elevation,
    drainage/bund offsets, and interactive pinned-vertex editing recipes).
@@ -280,9 +271,9 @@ No performance numbers are reported before code and benchmarks exist. Every
 number in this table will come from a reproducible benchmark we run on the same
 machine and in the same session using `criterion` (Rust) and interleaved
 multi-round timings reporting medians with system load noted, comparing
-`<name>` against reference datasets (such as MineLib) and external baselines.
+`mineplanning` against reference datasets (such as MineLib) and external baselines.
 
-| Workload | Dataset | `<name>` | External baseline |
+| Workload | Dataset | `mineplanning` | External baseline |
 | --- | --- | --- | --- |
 | Slope-cone transitive reduction (M1) | $400 \times 400 \times 60$ block model, 8 sectors | not measured | not measured |
 | Ultimate pit pseudoflow solve (M3) | MineLib `zuck_small` / `marvin` / $10^6$-block synthetic | not measured | not measured |
