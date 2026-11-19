@@ -5,19 +5,20 @@
 Milestone 7 delivers full parametric open-pit and waste-dump design in `crates/design` (`mineplanning-design`), following the owner's 2026-11-19 decision:
 1. **2D time-parametrized wavefront offset and integer Clipper-style plan boolean kernel**: offsets closed bench polygons (with per-segment distances $d_j$ and mitre, round, or square joins) and open strings (with butt ends), processes edge-collapse, split, and vanish events in time order, performs extent-rebased 64-bit integer polygon booleans (`NonZero` winding rule), and runs the 8-step string cleanup pipeline.
 2. **Parametric bench, face, berm, and spiral/switchback haul ramp generator (`design_pit`)**: expands a target pit shell or pushback phase bench by bench into horizontal toe and crest strings (`BenchString`), splitting segments at geotechnical domain contacts and querying the shared `SlopeSectorTable`. Traces inside-edge gradient-controlled spiral or switchback haul ramps (with single-lane bottom bench tapers and Dubins switchbacks), iterating wall projection and ramp retracing to fixed-point convergence.
-3. **Closed triangulated pit surface (`wireframes.Mesh`), pinned strings, and replayable `DesignRecipe`**: builds the constrained Delaunay triangulated pit surface through all toe, crest, and ramp strings and clips it against surface topography via `wireframes`. Records every generator and user-edit step in a `DesignRecipe` so users can pin, move, insert, or delete string vertices or override segment angles/berms and regenerate the pit deterministically.
+3. **Closed triangulated pit surface (`mt.Mesh`), pinned strings, and replayable `DesignRecipe`**: builds the constrained Delaunay triangulated pit surface through all toe, crest, and ramp strings and clips it against surface topography via `wireframes`. Records every generator and user-edit step in a `DesignRecipe` so users can pin, move, insert, or delete string vertices or override segment angles/berms and regenerate the pit deterministically.
 4. **Dump and stockpile repose-cone projection (`design_dump`)**: projects non-horizontal dump toe footprints upward and inward in lifts using the exact per-vertex repose-cone Minkowski envelope and frustum capacity integration.
-5. **Shell-versus-design reconciliation (`DesignedPit.reconciliation`)**: computes exact block inclusion fractions $f_b \in [0, 1]$ per bench, decomposes the variance between the target shell and the designed pit into ramp tonnage ($\Delta\text{ramp}$) and bench/berm discretization tonnage ($\Delta\text{discretization}$), and outputs designed bench-phase panels $\pi_{k,z}$ for `minescheduling`.
+5. **Shell-versus-design reconciliation (`DesignedPit.reconciliation`)**: computes exact block inclusion fractions $f_b \in [0, 1]$ per bench, decomposes the variance between the target shell and the designed pit into ramp tonnage ($\Delta\text{ramp}$) and bench/berm discretization tonnage ($\Delta\text{discretization}$), and outputs designed bench-phase panels $\pi_{k,z}$ as an `mt.Table` for `minescheduling`.
 
 ## 2. Python API and Usage Sketch
 
 ### 2.1 Signatures (`mineplanning._mineplanning.pyi`)
 
 ```python
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
+import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
-from mineplanning import BlockGrid, EconomicModel, PitResult, PushbackResult, ReserveTable, SlopeSectorTable, ValidationReport
+from mineplanning import EconomicModel, PitResult, PushbackResult, SlopeSectorTable, ValidationReport
 
 class RampRule:
     def __init__(
@@ -69,21 +70,21 @@ class DesignedPit:
     @property
     def strings(self) -> tuple[BenchString, ...]: ...
     @property
-    def ramp_stations(self) -> tuple[ReserveTable, ...]: ...
+    def ramp_stations(self) -> tuple[mt.Table, ...]: ...
     @property
     def recipe(self) -> DesignRecipe: ...
     @property
-    def by_bench(self) -> ReserveTable: ...             # shell vs design reconciliation per bench
+    def by_bench(self) -> mt.Table: ...                 # shell vs design reconciliation per bench
     @property
-    def summary(self) -> ReserveTable: ...              # total pit reconciliation + achieved OSA per sector
+    def summary(self) -> mt.Table: ...                  # total pit reconciliation + achieved OSA per sector
     @property
-    def panels(self) -> ReserveTable: ...               # bench-phase panels for minescheduling
+    def panels(self) -> mt.Table: ...                   # bench-phase panels for minescheduling
     @property
     def block_fractions(self) -> NDArray[np.float64]: ... # shape (N,), f_b in [0, 1]
     @property
     def validation(self) -> ValidationReport: ...
-    def to_surface(self) -> object: ...                 # wireframes.Mesh (closed/clipped pit surface)
-    def to_polylines(self) -> object: ...               # wireframes.Polylines (toes, crests, ramp edges)
+    def to_surface(self) -> mt.Mesh: ...                # mt.Mesh (closed/clipped pit surface)
+    def to_polylines(self) -> mt.Polylines: ...         # mt.Polylines (toes, crests, ramp edges)
     def with_pinned_vertices(
         self,
         *,
@@ -111,42 +112,43 @@ class DesignedDump:
     def volume_m3(self) -> float: ...
     @property
     def lift_count(self) -> int: ...
-    def to_surface(self) -> object: ...                 # wireframes.Mesh
+    def to_surface(self) -> mt.Mesh: ...                # mt.Mesh
+    def to_polylines(self) -> mt.Polylines: ...         # mt.Polylines
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> DesignedDump: ...
 
 def design_pit(
-    grid: BlockGrid,
-    domain: NDArray[np.uint32],
+    model: mt.BlockModel | mt.Grid | mt.Geometry,
     slopes: SlopeSectorTable,
     econ: EconomicModel,
-    density: NDArray[np.float64],
-    grades: dict[str, NDArray[np.float64]],
     *,
+    domain: NDArray[np.int32] | NDArray[np.uint32] | str = "domain",
+    density: NDArray[np.float64] | str = "density",
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
     shell: PitResult | None = None,
     pushbacks: PushbackResult | None = None,
     phase: int | None = None,
     ramps: Sequence[RampRule] = (),
-    topography: object | None = None,                   # optional wireframes.Mesh
+    topography: mt.Mesh | None = None,                  # optional mt.Mesh
     min_floor_width_m: float = 30.0,
     revenue_factor: float = 1.0,
 ) -> DesignedPit: ...
 
 def replay_pit_design(
     recipe: DesignRecipe,
-    grid: BlockGrid,
-    domain: NDArray[np.uint32],
+    model: mt.BlockModel | mt.Grid | mt.Geometry,
     slopes: SlopeSectorTable,
     econ: EconomicModel,
-    density: NDArray[np.float64],
-    grades: dict[str, NDArray[np.float64]],
     *,
-    topography: object | None = None,
+    domain: NDArray[np.int32] | NDArray[np.uint32] | str = "domain",
+    density: NDArray[np.float64] | str = "density",
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
+    topography: mt.Mesh | None = None,
 ) -> DesignedPit: ...
 
 def design_dump(
-    toe_coords: NDArray[np.float64],
+    toe_coords: mt.Polylines | NDArray[np.float64],
     *,
     repose_angle_deg: float | NDArray[np.float64],
     lift_height_m: float,
@@ -154,7 +156,7 @@ def design_dump(
     max_lifts: int | None = None,
     target_elevation_m: float | None = None,
     target_volume_m3: float | None = None,
-    topography: object | None = None,
+    topography: mt.Mesh | None = None,
 ) -> DesignedDump: ...
 ```
 
@@ -163,7 +165,7 @@ def design_dump(
 ```python
 import mineplanning as mp
 
-# Continuing from M1 and M3: grid, domain, slopes, econ, density, cu_pct, upit
+# Continuing from M1 and M3: model, slopes, econ, upit
 ramp = mp.RampRule(
     exit_point=(1250.0, 2380.0, 250.0),
     exit_azimuth_deg=90.0,
@@ -176,19 +178,16 @@ ramp = mp.RampRule(
 )
 
 designed = mp.design_pit(
-    grid,
-    domain,
+    model,
     slopes,
     econ,
-    density,
-    {"cu": cu_pct},
     shell=upit,
     ramps=[ramp],
     min_floor_width_m=30.0,
 )
 assert len(designed.validation.errors) == 0
 reconcil = designed.by_bench.to_polars()
-pit_mesh = designed.to_surface()
+pit_mesh = designed.to_surface()  # mt.Mesh
 
 # Edit and pin vertex 10 on bench 3 toe, then regenerate bench 4..top
 edited = designed.with_pinned_vertices(
@@ -197,7 +196,7 @@ edited = designed.with_pinned_vertices(
     vertex_indices=[10],
     new_coords=designed.strings[6].coords[10:11] + [[2.0, 0.0, 0.0]],
 )
-replayed = mp.replay_pit_design(edited.recipe, grid, domain, slopes, econ, density, {"cu": cu_pct})
+replayed = mp.replay_pit_design(edited.recipe, model, slopes, econ)
 ```
 
 ## 3. Algorithms, Complexity, and Numerical Robustness
@@ -206,8 +205,9 @@ replayed = mp.replay_pit_design(edited.recipe, grid, domain, slopes, econ, densi
 
 1. **Variable-distance wavefront offset (`offset_closed`, `offset_open`)**:
    - Every horizontal closed ring is oriented counter-clockwise (positive signed area $\frac{1}{2}\sum_{j=0}^{n-1} (x_j y_{j+1} - x_{j+1} y_j) > 0$, closing edge included).
-   - Segment $j$ with outward unit normal $\mathbf{n}_j$ moves outward by distance $d_j \ge 0$ to line $L_j(t) = \{ \mathbf{x} \mid \mathbf{n}_j \cdot (\mathbf{x} - \mathbf{p}_j) = t d_j \}$. At time $t = 1$, consecutive offset lines $L_{j-1}(1)$ and $L_j(1)$ intersect at the mitre corner:
-     $$\mathbf{v}_j(1) = \mathbf{p}_j + \frac{d_j \mathbf{n}_{j-1}^\perp - d_{j-1} \mathbf{n}_j^\perp}{\mathbf{n}_{j-1} \times \mathbf{n}_j}$$
+   - For directed segment $j$ from $\mathbf{p}_j$ to $\mathbf{p}_{j+1}$ with unit tangent $\mathbf{t}_j = (t_x, t_y) = (\mathbf{p}_{j+1} - \mathbf{p}_j) / \|\mathbf{p}_{j+1} - \mathbf{p}_j\|$, the outward (right-hand) unit normal is $\mathbf{n}_j = (t_y, -t_x)$ and the counter-clockwise perpendicular to $\mathbf{n}_j$ is $\mathbf{n}_j^\perp = (-n_{j,y}, n_{j,x}) = \mathbf{t}_j$. Segment $j$ moves outward by distance $d_j \ge 0$ to line $L_j(t) = \{ \mathbf{x} \mid \mathbf{n}_j \cdot (\mathbf{x} - \mathbf{p}_j) = t d_j \}$. At time $t = 1$, consecutive offset lines $L_{j-1}(1)$ and $L_j(1)$ (which both pass through $\mathbf{p}_j$ at $t = 0$) intersect at the mitre corner:
+     $$\mathbf{v}_j(1) = \mathbf{p}_j + \frac{d_{j-1} \mathbf{n}_j^\perp - d_j \mathbf{n}_{j-1}^\perp}{\mathbf{n}_{j-1} \times \mathbf{n}_j}$$
+     where $\mathbf{n}_{j-1} \times \mathbf{n}_j = n_{j-1,x} n_{j,y} - n_{j-1,y} n_{j,x}$. (Check: taking the dot product with $\mathbf{n}_{j-1}$ uses $\mathbf{n}_{j-1} \cdot \mathbf{n}_{j-1}^\perp = 0$ and $\mathbf{n}_{j-1} \cdot \mathbf{n}_j^\perp = \mathbf{n}_{j-1} \times \mathbf{n}_j$, giving $\mathbf{n}_{j-1} \cdot (\mathbf{v}_j(1) - \mathbf{p}_j) = d_{j-1}$; taking the dot product with $\mathbf{n}_j$ uses $\mathbf{n}_j \cdot \mathbf{n}_j^\perp = 0$ and $-\mathbf{n}_j \cdot \mathbf{n}_{j-1}^\perp = \mathbf{n}_{j-1} \times \mathbf{n}_j$, giving $\mathbf{n}_j \cdot (\mathbf{v}_j(1) - \mathbf{p}_j) = d_j$.)
    - An event priority queue processes wavefront topological changes in ascending time $t \in (0, 1]$:
      - **Edge event**: two adjacent vertex bisectors intersect at $t_e \le 1$, collapsing edge $j$; remove edge $j$ and recompute the new corner velocity from $L_{j-1}$ and $L_{j+1}$.
      - **Split event**: a reflex vertex hits a non-adjacent edge at $t_s \le 1$; split the polygon into two rings at the contact point.
@@ -249,10 +249,10 @@ replayed = mp.replay_pit_design(edited.recipe, grid, domain, slopes, econ, densi
      3. Re-trace the ramp centreline on the newly projected bench strings.
      4. Stop when the maximum station displacement between consecutive passes is $\le 0.5$ m; if pass 5 still moves $> 0.5$ m, raise `SolverError` ("ramp retrace did not converge within 0.5 m in 5 passes").
 
-### 3.3 Triangulated Surface (`wireframes.Mesh`), Pinned Strings, and Dump Projection
+### 3.3 Triangulated Surface (`mt.Mesh`), Pinned Strings, and Dump Projection
 
 1. **Constrained Delaunay pit surface and topography clipping**:
-   Each bench face band (between `toe[k]` and `crest[k]`) and each berm/ramp band (between `crest[k]` and `toe[k+1]`) plus the pit floor `toe[0]` is triangulated via `wireframes_build` constrained Delaunay triangulation into a manifold 3D surface `wireframes.Mesh`. When `topography` (`wireframes.Mesh`) is supplied, `wireframes_boolean::clip_by_surface` trims the top bench faces along the exact daylight intersection polyline.
+   Each bench face band (between `toe[k]` and `crest[k]`) and each berm/ramp band (between `crest[k]` and `toe[k+1]`) plus the pit floor `toe[0]` is triangulated via `wireframes_build` constrained Delaunay triangulation into a manifold 3D surface `mt.Mesh`. When `topography` (`mt.Mesh`) is supplied, `wireframes_boolean::clip_by_surface` trims the top bench faces along the exact daylight intersection polyline.
 2. **Pinned strings and `DesignRecipe` replay**:
    Every step (`FloorOpen`, `FaceOffset`, `BermOffset`, `RampCut`, `Cleanup`, `PinVertices`, `SegmentOverride`) is serialized in `DesignRecipe`. When a user pins vertices on bench $k_0$, `replay_pit_design` reproduces benches $0 \dots k_0$ with the pinned vertex coordinates locked and re-projects benches $k_0 + 1 \dots \text{top}$ upward from the modified ring, running the validator after regeneration.
 3. **Dump and stockpile repose-cone envelope (`design_dump`)**:
@@ -324,8 +324,9 @@ Test file: `python/tests/test_m7_parametric_pit_and_reconciliation.py`
    - Vatti, B. R. (1992). A generic solution to polygon clipping. *Communications of the ACM*, 35(7), 56-63.
    - Douglas, D. H., and Peucker, T. K. (1973). Algorithms for the reduction of the number of points required to represent a digitized line or its caricature. *Cartographica*, 10(2), 112-122.
 3. **Automated Open-Pit Ramp and Bench Design**:
-   - Morales, N., Nancel-Penard, P., and Parra, A. (2017). Integer programming model for automated open-pit ramp design (to verify exact title and venue).
-   - Yarmuch, J., Brazil, M., Rubinstein, H., and Thomas, D. A. (2017). Optimum ramp design in open pit mines. *Computers & Operations Research*, 77, 155-163 (to verify exact volume and pages).
+   - Morales, N., Parra, A., and Nancel-Penard, P. (2017). An integer linear programming model for optimizing open pit ramp design. *Proceedings of the 38th International Symposium on the Application of Computers and Operations Research in the Mineral Industry (APCOM 2017)*, Denver, Colorado.
+   - Yarmuch, J. L., Brazil, M., Rubinstein, H., and Thomas, D. A. (2020). Optimum ramp design in open pit mines. *Computers & Operations Research*, 115, 104739 (received 2017, published 2020).
+   - Morales, N., Nancel-Penard, P., and Espejo, N. (2023). Development and analysis of a methodology to generate operational open-pit mine ramp designs automatically. *Optimization and Engineering*, 24(2), 711-741 (published online 2022).
 
 ## 7. Risks and What Is Deliberately Left Out
 

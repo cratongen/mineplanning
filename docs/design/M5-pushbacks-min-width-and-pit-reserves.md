@@ -13,10 +13,11 @@ Milestone 5 completes the open-pit shell-to-pushback workflow in `crates/pit` (`
 ### 2.1 Signatures (`mineplanning._mineplanning.pyi`)
 
 ```python
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
+import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
-from mineplanning import BlockGrid, EconomicModel, MipSettings, NestedShellsResult, PrecedenceGraph, ReserveTable
+from mineplanning import EconomicModel, MipSettings, NestedShellsResult, PrecedenceGraph
 
 class PushbackRules:
     def __init__(
@@ -62,24 +63,24 @@ class PushbackResult:
     @property
     def component_tonnes_per_phase(self) -> tuple[NDArray[np.float64], ...]: ...
     @property
-    def by_phase(self) -> ReserveTable: ...
+    def by_phase(self) -> mt.Table: ...
     @property
-    def by_bench(self) -> ReserveTable: ...
+    def by_bench(self) -> mt.Table: ...
     @property
-    def by_panel(self) -> ReserveTable: ...             # bench x phase x destination
+    def by_panel(self) -> mt.Table: ...                 # bench x phase x destination
     def phase_mask(self, phase: int, *, cumulative: bool = False) -> NDArray[np.bool_]: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> PushbackResult: ...
 
 def select_pushbacks(
-    grid: BlockGrid,
+    model: mt.BlockModel | mt.Grid | mt.Geometry,
     graph: PrecedenceGraph,
     econ: EconomicModel,
-    density: NDArray[np.float64],
-    grades: dict[str, NDArray[np.float64]],
     rules: PushbackRules,
     *,
+    density: NDArray[np.float64] | str = "density",
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
     shells: NestedShellsResult | None = None,
     extraction_time: NDArray[np.float64] | None = None,
     revenue_factor: float = 1.0,
@@ -91,7 +92,7 @@ def select_pushbacks(
 ```python
 import mineplanning as mp
 
-# Continuing from M1 and M3: grid, graph, econ, density, cu_pct, shells
+# Continuing from M1 and M3: model, graph, econ, shells
 pb_rules = mp.PushbackRules(
     num_phases=4,
     min_mining_width_m=40.0,
@@ -101,11 +102,9 @@ pb_rules = mp.PushbackRules(
 )
 
 pushbacks = mp.select_pushbacks(
-    grid,
+    model,
     graph,
     econ,
-    density,
-    {"cu": cu_pct},
     pb_rules,
     shells=shells,
 )
@@ -171,15 +170,20 @@ Raw nested shells and threshold slices often contain narrow bench floors or 1-bl
    - **Width compliance**: at the fixed point $C_{\text{new}} == C$, every bench increment $S'_{k,z} \setminus S'_{k-1,z}$ equals its own opening $\operatorname{open}(I_z, \mathcal{D}(W_{\text{pb}}))$, so every non-empty bench increment is a union of $W_{\text{pb}}$-discs.
    - **Empty phase handling and width loss**: if $S'_k \setminus S'_{k-1} = \emptyset$, drop the empty phase, increment `dropped_empty_phases`, and renumber remaining phases. Blocks deferred out of the final phase $S'_K$ ($S_K \setminus S'_K$) are reported in `width_loss_tonnes` and `width_loss_value`.
 4. **Optional exact per-bench minimum-width MIP (`width_method == "mip"`)**:
-   Instead of morphological erosion+dilation on bench $z$, formulate the binary MIP over block inclusion $x_b \in \{0, 1\}$ and disc-centre activation $y_c \in \{0, 1\}$ on bench $z$:
-   $$\min_{x, y} \sum_{b \in I_z} m_b |v_b - \mu_k| (1 - x_b) \quad \text{s.t.} \quad y_c \le x_b \;\;\forall b \in \mathcal{D}_c, \quad x_b \le \sum_{c:\, b \in \mathcal{D}_c} y_c \;\;\forall b \in I_z$$
-   solved via `mineplanning_solver::BranchAndBoundSolver`, then intersected with `largest_closed_subset` in the same shrinking deferral loop.
+   Instead of morphological erosion+dilation on bench $z$, formulate the binary MIP over block inclusion $x_b \in \{0, 1\}$ and disc-centre activation $y_c \in \{0, 1\}$ (for valid disc centres $c \in I_z$ whose disc $\mathcal{D}_c \subseteq I_z$) on bench $z$:
+   $$\min_{x, y} \sum_{b \in I_z} w^{\text{retain}}_b (1 - x_b) \quad \text{s.t.} \quad y_c \le x_b \;\;\forall b \in \mathcal{D}_c, \quad x_b \le \sum_{c:\, b \in \mathcal{D}_c} y_c \;\;\forall b \in I_z$$
+   where the positive retention weight is $w^{\text{retain}}_b = m_b \max\bigl(10^{-6},\; \tau_k - v_b + (\tau_k - \tau_{k-1})\bigr) > 0$, rewarding retention of the highest-priority (earliest-$v_b$) blocks inside phase $k$'s envelope rather than penalizing distance from the phase mean $\mu_k$. Solved via `mineplanning_solver::BranchAndBoundSolver`, then intersected with `largest_closed_subset` in the same shrinking deferral loop.
 
 ### 3.4 Connected Components of Phase Increments
 
-For each phase increment $\Delta S'_k = S'_k \setminus S'_{k-1}$, construct the undirected subgraph induced by $\Delta S'_k$ on `graph` (ignoring arc orientation) and extract connected components $C_{k,1}, \dots, C_{k,r}$ ordered by ascending tonnage-weighted mean $\bar{v}$.
-- Because no precedence arc connects two distinct components $C_{k,a}$ and $C_{k,b}$ inside $\Delta S'_k$, every arc leaving $C_{k,a}$ terminates in $S'_{k-1}$. Therefore $S'_{k-1} \cup C_{k,1} \cup \dots \cup C_{k,a}$ is guaranteed to be precedence-closed for every $a = 1 \dots r$.
-- `component_tonnes_per_phase` always reports the component tonnages per phase; when `split_components=True`, each component becomes its own sub-phase.
+For each phase increment $\Delta S'_k = S'_k \setminus S'_{k-1}$:
+1. Construct the undirected subgraph induced by $\Delta S'_k$ on `graph` (ignoring arc orientation) and extract connected components $U_{k,1}, \dots, U_{k,q}$.
+2. Because two disconnected ore pods on the same bench can share an upper waste block inside $\Delta S'_k$ (forming a "V" where both pods are in the same undirected component, yet one pod has a directed path to a waste block that has no directed path back to the first pod), promoting subsets of $\Delta S'_k$ into sequential sub-phases requires **directed precedence-order condensation**:
+   - Notice that every arc leaving $\Delta S'_k$ terminates in $S'_{k-1}$ (because $S'_k$ is closed).
+   - If $\Delta S'_k$ is partitioned into sub-increments $C_{k,1}, \dots, C_{k,r}$ ordered by ascending tonnage-weighted mean $\bar{v}$, we enforce sub-phase closure by setting each cumulative sub-phase to the **closure inside $S'_k$**:
+     $$S'_{k,a} = S'_{k-1} \cup \operatorname{closure}_{\Delta S'_k}\!\left(\bigcup_{j=1}^a U_{k,j}\right), \qquad C_{k,a} = S'_{k,a} \setminus S'_{k,a-1}$$
+   - For components $U_{k,a}$ and $U_{k,b}$ of the undirected induced subgraph of $\Delta S'_k$, no arc of `graph` connects $U_{k,a}$ and $U_{k,b}$ in either direction, so $\operatorname{closure}_{\Delta S'_k}(U_{k,a}) = U_{k,a}$, and $S'_{k-1} \cup U_{k,1} \cup \dots \cup U_{k,a}$ is guaranteed to be precedence-closed for every $a = 1 \dots q$ under any ordering of $U_{k,1}, \dots, U_{k,q}$!
+- `component_tonnes_per_phase` always reports the component tonnages per phase; when `split_components=True`, each non-empty component becomes its own sub-phase.
 
 ## 4. Data Structures and Rust Crate / Module Layout
 
@@ -220,8 +224,9 @@ Test file: `python/tests/test_m5_pushbacks_and_reserves.py`
 
 1. **Mathematical Morphology for Minimum Mining Width and Pushbacks**:
    - Serra, J. (1982). *Image Analysis and Mathematical Morphology*. Academic Press, London.
-   - Tabesh, M., Askari-Nasab, H., and Peroni, R. (2014). A comprehensive approach to hierarchical open pit mine plan production scheduling and pushback design (to verify exact title/venue; related to Tabesh and Askari-Nasab 2011/2013 clustering).
-   - Nancel-Penard, P., Parra, A., Morales, N., Diaz, C., and Widzyk-Capehart, E. (2019). Value-optimal pushback design using integer programming and morphological operators (to verify exact title and venue).
+   - Tabesh, M., and Askari-Nasab, H. (2011). Two-stage clustering algorithm for block aggregation in open pit mines. *Mining Technology (Transactions of the Institutions of Mining and Metallurgy: Section A)*, 120(3), 158-169.
+   - Tabesh, M., Mieth, C., and Askari-Nasab, H. (2014). A multi-step approach to long-term open-pit production planning. *International Journal of Mining and Mineral Engineering*, 5(4), 273-298.
+   - Nancel-Penard, P., and Morales, N. (2022). Optimizing pushback design considering minimum mining width for open pit strategic planning. *Engineering Optimization*, 54(9), 1494-1508 (published online 2021).
 2. **Schedule-Driven Pushbacks and Expected Extraction Time Monotonicity**:
    - Chicoisne, R., Espinoza, D., Goycoolea, M., Moreno, E., and Rubio, E. (2012). A new algorithm for the open-pit mine production scheduling problem. *Operations Research*, 60(3), 517-528.
    - Exact 1D weighted $k$-means clustering via dynamic programming: Wang, H., and Song, M. (2011). Ckmeans.1d.dp: optimal $k$-means clustering in one dimension by dynamic programming. *The R Journal*, 3(2), 29-33.

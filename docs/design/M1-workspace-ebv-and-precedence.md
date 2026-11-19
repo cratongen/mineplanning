@@ -2,45 +2,26 @@
 
 ## 1. Purpose and User-Facing Workflow
 
-Milestone 1 establishes the `mineplanning` workspace (`crates/core`, `crates/solver`, `crates/pit`, `crates/py`), the `mise.toml` toolchain tasks, and the foundational open-pit inputs:
-1. **`BlockGrid`**: regular 3D block model geometry and indexing without `boitata` dependencies.
-2. **`EconomicModel` and `Destination`**: on-the-fly multi-destination economic block value (EBV) and cut-off grade evaluation (breakeven and marginal cut-offs) directly from grade and density arrays at any revenue factor $\lambda$.
+Milestone 1 establishes the `mineplanning` workspace (`crates/core`, `crates/solver`, `crates/pit`, `crates/py`), the `mise.toml` toolchain tasks, the `minetypes` integration, and the foundational open-pit inputs:
+1. **`minetypes` block model and grid views (`mt.BlockModel`, `mt.Grid`, `mt.Geometry`)**: regular 3D block model geometry and indexing without `boitata` dependencies, following the canonical family convention (`origin` at the minimum corner of cell `(0, 0, 0)`, $x$ fastest linear index `p = ix + nx * (iy + ny * iz)`, 3D arrays shaped `(nz, ny, nx)`). `mp.BlockGrid` is a type alias / adapter for `mt.Geometry` / `mt.Grid`.
+2. **`EconomicModel`, `Destination`, and `evaluate_economics`**: on-the-fly multi-destination economic block value (EBV) and cut-off grade evaluation (breakeven and marginal cut-offs) directly from `mt.BlockModel` / `mt.Grid` (or raw grade and density arrays) at any revenue factor $\lambda$.
 3. **`SlopeSectorTable`**: the shared geotechnical domain-by-azimuth slope table with cosine, linear, or stepped azimuth interpolation, used identically by the M1 precedence builder and the M7 parametric pit designer.
 4. **`PrecedenceGraph` and `build_slope_precedence`**: bench-by-bench transitively reduced slope-cone precedence generation with conservative domain-contact splitting and Tarjan's strongly connected components (SCC) cycle verification.
 
-In a typical workflow, the planner defines a `BlockGrid`, constructs a `SlopeSectorTable` from geotechnical domain studies, builds a transitively reduced `PrecedenceGraph`, and defines an `EconomicModel` with mill, leach, and waste destinations ready for ultimate pit and nested shell optimization in M3 or direct handoff to `minescheduling`.
+In a typical workflow, the planner loads or constructs an `mt.BlockModel` (or `mt.Grid`), constructs a `SlopeSectorTable` from geotechnical domain studies, builds a transitively reduced `PrecedenceGraph` via `mp.build_slope_precedence`, and defines an `EconomicModel` with mill, leach, and waste destinations ready for ultimate pit and nested shell optimization in M3 or direct handoff to `minescheduling`.
 
 ## 2. Python API and Usage Sketch
 
 ### 2.1 Signatures (`mineplanning._mineplanning.pyi`)
 
 ```python
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
+import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
 
-class BlockGrid:
-    def __init__(
-        self,
-        origin: tuple[float, float, float],
-        block_size: tuple[float, float, float],
-        dims: tuple[int, int, int],
-    ) -> None: ...
-    @property
-    def origin(self) -> tuple[float, float, float]: ...
-    @property
-    def block_size(self) -> tuple[float, float, float]: ...
-    @property
-    def dims(self) -> tuple[int, int, int]: ...
-    @property
-    def n_blocks(self) -> int: ...
-    @property
-    def block_volume(self) -> float: ...
-    @property
-    def coords(self) -> NDArray[np.float64]: ...
-    def to_json(self) -> str: ...
-    @staticmethod
-    def from_json(json_str: str) -> BlockGrid: ...
+BlockGrid = mt.Geometry
+ReserveTable = mt.Table
 
 class Destination:
     def __init__(
@@ -78,6 +59,7 @@ class BlockValuation:
     def contained_metal(self) -> NDArray[np.float64]: ...
     @property
     def recovered_metal(self) -> NDArray[np.float64]: ...
+    def to_table(self) -> mt.Table: ...
 
 class EconomicModel:
     def __init__(self, destinations: Sequence[Destination]) -> None: ...
@@ -86,15 +68,24 @@ class EconomicModel:
     def with_revenue_factor(self, revenue_factor: float) -> EconomicModel: ...
     def evaluate(
         self,
-        grid: BlockGrid,
-        density: NDArray[np.float64],
-        grades: dict[str, NDArray[np.float64]],
+        model: mt.BlockModel | mt.Grid | mt.Geometry,
+        density: NDArray[np.float64] | str = "density",
+        grades: Mapping[str, NDArray[np.float64]] | None = None,
         *,
         revenue_factor: float = 1.0,
     ) -> BlockValuation: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> EconomicModel: ...
+
+def evaluate_economics(
+    model: mt.BlockModel | mt.Grid | mt.Geometry,
+    econ: EconomicModel,
+    density: NDArray[np.float64] | str = "density",
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
+    *,
+    revenue_factor: float = 1.0,
+) -> BlockValuation: ...
 
 class SlopeSectorRow:
     def __init__(
@@ -142,12 +133,12 @@ class PrecedenceGraph:
     def from_json(json_str: str) -> PrecedenceGraph: ...
 
 def build_slope_precedence(
-    grid: BlockGrid,
-    domain: NDArray[np.uint32],
+    model: mt.BlockModel | mt.Grid | mt.Geometry,
     slopes: SlopeSectorTable,
     *,
+    domain: NDArray[np.int32] | NDArray[np.uint32] | str = "domain",
     max_bench_span: int = 8,
-    density: NDArray[np.float64] | None = None,
+    density: NDArray[np.float64] | str | None = "density",
     use_ramp_allowance: bool = True,
     memory_budget_bytes: int | None = None,
 ) -> PrecedenceGraph: ...
@@ -156,13 +147,22 @@ def build_slope_precedence(
 ### 2.2 Short Usage Sketch
 
 ```python
+import minetypes as mt
 import numpy as np
 import mineplanning as mp
 
-grid = mp.BlockGrid(origin=(1000.0, 2000.0, 100.0), block_size=(10.0, 10.0, 10.0), dims=(40, 40, 15))
-density = np.full(grid.n_blocks, 2.75, dtype=np.float64)
-cu_pct = np.random.default_rng(42).lognormal(mean=-0.8, sigma=0.5, size=grid.n_blocks)
-domain = np.ones(grid.n_blocks, dtype=np.uint32)
+n_blocks = 40 * 40 * 15
+density = np.full(n_blocks, 2.75, dtype=np.float64)
+cu_pct = np.random.default_rng(42).lognormal(mean=-0.8, sigma=0.5, size=n_blocks)
+domain = np.ones(n_blocks, dtype=np.int32)
+
+model = mt.BlockModel(
+    origin=(1000.0, 2000.0, 100.0),  # minimum corner of cell (0, 0, 0)
+    size=(10.0, 10.0, 10.0),
+    count=(40, 40, 15),
+    attributes={"density": density, "cu": cu_pct, "domain": domain},
+    length_unit="m",
+)
 
 slopes = mp.SlopeSectorTable(
     [
@@ -171,7 +171,7 @@ slopes = mp.SlopeSectorTable(
     ],
     interp="cosine",
 )
-graph = mp.build_slope_precedence(grid, domain, slopes, max_bench_span=6, density=density)
+graph = mp.build_slope_precedence(model, slopes, max_bench_span=6)
 
 econ = mp.EconomicModel(
     [
@@ -189,16 +189,16 @@ econ = mp.EconomicModel(
         ),
     ]
 )
-val = econ.evaluate(grid, density, {"cu": cu_pct}, revenue_factor=1.0)
+val = mp.evaluate_economics(model, econ, revenue_factor=1.0)
 ```
 
 ## 3. Algorithms, Complexity, and Numerical Robustness
 
 ### 3.1 Multi-Destination Economic Valuation and Cut-Off Grades
 
-For block $i$ at bench $i_z$ with elevation $z_i = z_0 + i_z \Delta z$, volume $V = \Delta x \Delta y \Delta z$, and density $\rho_i$:
-1. **Air blocks**: if $\rho_i = 0$, then mass $m_i = 0$ and block value $w_i(\lambda) = 0$.
-2. **Depth-adjusted mining cost**: for destination $d$ with base mining cost $c_{m,d}$ and depth increment $c_{z,d}$ below reference elevation $z_{\text{ref}}$ (defaulting to the top bench elevation $z_0 + (n_z - 1)\Delta z$):
+For block $i$ at bench $i_z$ with centroid elevation $z_i = z_0 + (i_z + 0.5) \Delta z$ (where $z_0$ is the minimum corner of cell `(0, 0, 0)`), volume $V = \Delta x \Delta y \Delta z$, and density $\rho_i$:
+1. **Air blocks**: if $\rho_i = 0$ or $\operatorname{isnan}(\rho_i)$, then mass $m_i = 0$ and block value $w_i(\lambda) = 0$.
+2. **Depth-adjusted mining cost**: for destination $d$ with base mining cost $c_{m,d}$ and depth increment $c_{z,d}$ below reference elevation $z_{\text{ref}}$ (defaulting to the top bench centroid elevation $z_0 + (n_z - 0.5)\Delta z$):
    $$m_{i,d} = c_{m,d} + c_{z,d} \max(0,\; z_{\text{ref}} - z_i)$$
 3. **Destination value at revenue factor $\lambda > 0$**:
    - If `kind == "waste"`:
@@ -208,10 +208,11 @@ For block $i$ at bench $i_z$ with elevation $z_i = z_0 + i_z \Delta z$, volume $
      $$f_d(a_i; \lambda) = \lambda R_{i,d} - C_{i,d}$$
 4. **Best destination and tie-breaking**:
    $$w_i(\lambda) = \max_{d \in \mathcal{D}} f_d(a_i; \lambda)$$
-   To guarantee that blocks at the marginal cut-off do not flip arbitrarily under floating-point roundoff, destinations are evaluated in declaration order (with `"waste"` required or sorted first), and destination $d'$ replaces the current best $d$ only if:
+   To guarantee that blocks at the marginal cut-off do not flip arbitrarily under floating-point roundoff, destinations are sorted and evaluated in ascending order of total unit cost (`"waste"` first, then `"process"` destinations by ascending $c_{m,d} + c_{p,d}$), and destination $d'$ replaces the current best $d$ only if:
    $$f_{d'}(a_i; \lambda) > f_d(a_i; \lambda) + 10^{-12} \max(1,\; |f_d(a_i; \lambda)|)$$
-5. **Cut-off grades**: for each process destination $d$ against the baseline waste mining cost $c_{m,\text{waste}}$:
-   $$g_{\text{marginal}, d}(\lambda) = \frac{c_{p,d}}{\lambda \cdot \sigma_g \cdot y_d \cdot (P_d - r_d)}, \qquad g_{\text{breakeven}, d}(\lambda) = \frac{c_{m,d} + c_{p,d}}{\lambda \cdot \sigma_g \cdot y_d \cdot (P_d - r_d)}$$
+5. **Cut-off grades**: for each process destination $d$ against the baseline waste destination mining cost $c_{m,\text{waste}}$ (at reference elevation, where marginal ore already pays the waste mining cost $c_{m,\text{waste}}$ and must cover incremental mining cost $c_{m,d} - c_{m,\text{waste}}$ plus processing cost $c_{p,d}$):
+   $$g_{\text{marginal}, d}(\lambda) = \frac{(c_{m,d} - c_{m,\text{waste}}) + c_{p,d}}{\lambda \cdot \sigma_g \cdot y_d \cdot (P_d - r_d)}, \qquad g_{\text{breakeven}, d}(\lambda) = \frac{c_{m,d} + c_{p,d}}{\lambda \cdot \sigma_g \cdot y_d \cdot (P_d - r_d)}$$
+   When $c_{m,d} = c_{m,\text{waste}}$ (open-pit ore and waste mined at the same base cost per tonne), $g_{\text{marginal}, d}(\lambda)$ simplifies to $c_{p,d} / (\lambda \sigma_g y_d (P_d - r_d))$. On a standalone `Destination` instance (where $c_{m,\text{waste}}$ is not yet bound to an `EconomicModel`), `dest.marginal_cutoff` evaluates assuming $c_{m,\text{waste}} = c_{m,d}$, while `econ.marginal_cutoff(name, revenue_factor=1.0)` uses the model's declared `"waste"` destination mining cost $c_{m,\text{waste}}$.
 - **Complexity**: $O(N |\mathcal{D}|)$ time, $O(N)$ output memory, parallelized over fixed 4096-block chunks.
 
 ### 3.2 Shared Slope-Sector Table and Azimuth Interpolation
@@ -251,9 +252,9 @@ For a block grid with spacing $(\Delta x, \Delta y, \Delta z)$ and maximum verti
    This guarantees that $\mathcal{T}^{\text{red}}_\delta$ has the exact same transitive closure on the local lattice as the unreduced cone $\mathcal{T}_\delta$ while dropping all redundant multi-bench arcs.
 4. **Conservative domain-contact rule**:
    When instantiating arcs for block $i = (i_x, i_y, i_z)$ in domain $\delta_i$ to candidate target $j = (i_x + \Delta i_x, i_y + \Delta i_y, i_z + \Delta i_z)$ in domain $\delta_j$:
-   - If $\delta_i = \delta_j$, use template $\mathcal{T}^{\text{red}}_{\delta_i}$.
-   - If $\delta_i \ne \delta_j$ (a domain contact lies inside block $i$'s cone), evaluate the effective angle $\beta_{\text{contact}}(\theta) = \min\bigl(\beta(\delta_i, \theta), \beta(\delta_j, \theta)\bigr)$ (the flatter of the two domains) and include the union of reduced offsets from $\mathcal{T}^{\text{red}}_{\delta_i}$ and $\mathcal{T}^{\text{red}}_{\delta_j}$ that lie within $\beta_{\text{contact}}(\theta)$, pruning 2-step transitive paths $(i \to k \to j)$ on the local neighbourhood.
-   - Skip target $j$ if `density` is provided and $\rho_j = 0$ (air block above topography), or if $\rho_i = 0$.
+   - If every block in the local cone above $i$ belongs to domain $\delta_i$, use template $\mathcal{T}^{\text{red}}_{\delta_i}$.
+   - If any target $j$ in block $i$'s local cone has $\delta_j \ne \delta_i$ (a domain contact lies inside block $i$'s cone), evaluate the effective contact angle $\beta_{\text{contact}}(\theta) = \min\bigl(\beta(\delta_i, \theta), \beta(\delta_j, \theta)\bigr)$ (the flatter of the two domains) against the **unreduced** cone union $\mathcal{T}_{\delta_i} \cup \mathcal{T}_{\delta_j}$: include every offset $\mathbf{o} \in \mathcal{T}_{\delta_i} \cup \mathcal{T}_{\delta_j}$ that satisfies $r \le \Delta z \cot\beta_{\text{contact}}(\theta) + 10^{-9}$, and then run local transitive reduction over block $i$'s accepted contact cone (dropping any arc $i \to j$ where $j$ is already reachable from $i$ via a path $i \to k_1 \to \dots \to j$ of accepted non-air blocks). Using the unreduced union $\mathcal{T}_{\delta_i} \cup \mathcal{T}_{\delta_j}$ before local reduction prevents holes where an offset in $\mathcal{T}_{\delta_j}$ was pruned from $\mathcal{T}^{\text{red}}_{\delta_j}$ via an intermediate block $k$ that sits in the steeper domain $\delta_i$ and was not emitted by $i$.
+   - Skip target $j$ if `density` is provided and $\rho_j = 0$ or $\operatorname{isnan}(\rho_j)$ (air block above topography), or if $\rho_i = 0$ or $\operatorname{isnan}(\rho_i)$. If an intermediate block $k$ on a transitive path $i \to k \to j$ is an air block ($\rho_k = 0$), do not prune the direct arc $i \to j$ unless $j$ is also air.
 
 ### 3.4 Tarjan Strongly Connected Components Cycle Check
 
@@ -347,8 +348,8 @@ Test file: `python/tests/test_m1_precedence_and_ebv.py`
    - Espinoza, D., Goycoolea, M., Moreno, E., and Newman, A. (2013). MineLib: a library of open pit mining problems. *Annals of Operations Research*, 206(1), 93-114.
    - Used to validate CSR graph loading, Tarjan DAG verification, and reachability closure sizes against published arc counts.
 2. **Variable Slope Azimuth and Transitive Cone Reduction**:
-   - Lerchs, H., and Grossmann, I. F. (1965). Optimum design of open-pit mines. *CIM Bulletin*, 58(633), 47-54.
-   - Khalokakaie, R., Dowd, P. A., and Fowell, R. J. (2000). Lerchs-Grossmann algorithm with variable slope angles. *Mining Technology (Transactions of the Institutions of Mining and Metallurgy: Section A)*, 109(2), 77-85.
+   - Lerchs, H., and Grossmann, I. F. (1965). Optimum design of open-pit mines. *CIM Bulletin*, 58(633), 47-54 (Transactions of the Canadian Institute of Mining and Metallurgy, Vol. LXVIII, 17-24).
+   - Khalokakaie, R., Dowd, P. A., and Fowell, R. J. (2000). Lerchs-Grossmann algorithm with variable slope angles. *Mining Technology (Transactions of the Institutions of Mining and Metallurgy: Section A)*, 109(2), 77-85. (Also indexed under *Mineral Resources Engineering*).
 3. **Cycle Detection in Directed Precedence Graphs**:
    - Tarjan, R. (1972). Depth-first search and linear graph algorithms. *SIAM Journal on Computing*, 1(2), 146-160.
 4. **Cut-Off Grade Definitions**:

@@ -14,10 +14,11 @@ Because `mineplanning-solver` is shared with `minescheduling` at the Rust level,
 ### 2.1 Signatures (`mineplanning._mineplanning.pyi`)
 
 ```python
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
+import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
-from mineplanning import BlockGrid, EconomicModel, PrecedenceGraph, ReserveTable
+from mineplanning import EconomicModel, PrecedenceGraph
 
 class SolveRecord:
     @property
@@ -48,7 +49,7 @@ class PitResult:
     def destination_idx(self) -> NDArray[np.int32]: ...
     @property
     def record(self) -> SolveRecord: ...
-    def to_table(self) -> ReserveTable: ...
+    def to_table(self) -> mt.Table: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> PitResult: ...
@@ -60,7 +61,7 @@ class NestedShellsResult:
     def shells(self) -> tuple[PitResult, ...]: ...
     @property
     def shell_of_block(self) -> NDArray[np.int32]: ...  # 0..m-1 index of first shell containing block, -1 if unmined
-    def to_table(self) -> ReserveTable: ...
+    def to_table(self) -> mt.Table: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> NestedShellsResult: ...
@@ -73,22 +74,22 @@ def pseudoflow_max_closure(
 ) -> tuple[NDArray[np.bool_], float, SolveRecord]: ...
 
 def solve_ultimate_pit(
-    grid: BlockGrid,
+    model: mt.BlockModel | mt.Grid | mt.Geometry,
     graph: PrecedenceGraph,
     econ: EconomicModel,
-    density: NDArray[np.float64],
-    grades: dict[str, NDArray[np.float64]],
+    density: NDArray[np.float64] | str = "density",
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
     *,
     revenue_factor: float = 1.0,
     rule: Literal["race", "highest_label", "lowest_label"] = "race",
 ) -> PitResult: ...
 
 def solve_nested_shells(
-    grid: BlockGrid,
+    model: mt.BlockModel | mt.Grid | mt.Geometry,
     graph: PrecedenceGraph,
     econ: EconomicModel,
-    density: NDArray[np.float64],
-    grades: dict[str, NDArray[np.float64]],
+    density: NDArray[np.float64] | str = "density",
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
     *,
     revenue_factors: Sequence[float] | NDArray[np.float64] | None = None,
     warm_start: bool = True,
@@ -102,16 +103,14 @@ def solve_nested_shells(
 import numpy as np
 import mineplanning as mp
 
-# Using grid, graph, econ, density, and cu_pct from M1
-upit = mp.solve_ultimate_pit(grid, graph, econ, density, {"cu": cu_pct}, revenue_factor=1.0)
+# Using model, graph, and econ from M1
+upit = mp.solve_ultimate_pit(model, graph, econ, revenue_factor=1.0)
 
 rfs = np.linspace(0.30, 1.50, 49)
 shells = mp.solve_nested_shells(
-    grid,
+    model,
     graph,
     econ,
-    density,
-    {"cu": cu_pct},
     revenue_factors=rfs,
     warm_start=True,
     rule="race",
@@ -173,8 +172,10 @@ Given a sequence of revenue factors $\lambda_1, \lambda_2, \dots, \lambda_m$ (de
 1. Solve $\lambda_1$ from a cold start and retain the `PseudoflowWorkspace` (the forest topology `parent`, tree edge flows `arc_flow`, root excesses `excess`, and distance labels `label`).
 2. For each subsequent factor $\lambda_{k+1}$:
    - Compute new weights $w_i(\lambda_{k+1}) = \max_{d \in \mathcal{D}} \bigl(\lambda_{k+1} R_{i,d} - C_{i,d}\bigr)$ and weight deltas $\Delta_i = w_i(\lambda_{k+1}) - w_i(\lambda_k)$.
-   - For every node $i$ with $|\Delta_i| > 0$: if $i$ is not currently a tree root (`parent[i] != NONE`), cut the tree edge between $i$ and `parent[i]` (returning its tree flow to the residual graph) so $i$ becomes the root of its subtree, and update $e(i) \leftarrow e(i) + \Delta_i$. Since every non-root node in a normalized pseudoflow forest carries zero excess prior to the cut, the normalized forest invariant (only roots carry non-zero excess) is preserved.
-   - If $\Delta_i \ge -\varepsilon$ for all $i$ (non-decreasing revenue factors, since $R_{i,d} \ge 0$), retain all existing distance labels $d(i)$; otherwise (decreasing revenue factors) reset $d(i) \leftarrow 1$ for all $i$.
+   - **Why tree cutting requires flow conservation compensation**: in Hochbaum's normalized pseudoflow forest (Hochbaum 2008), a tree edge $e = (a, b)$ between child $i$ and parent $p = \text{parent}[i]$ carries a tree flow $f_e \ne 0$ that was pushed across $(a, b)$ to balance excesses between the subtree $T(i)$ and the rest of $p$'s tree. Simply severing $(i, p)$ and returning $f_e$ to zero without adjusting the endpoint excesses would violate the flow-balance invariant $\sum_{v \in V} e(v) = \sum_{v \in V} w_v$ by $\pm f_e$ and produce wrong root excesses!
+   - **Two exact parametric update paths**:
+     - **Path A (Monotone parametric root push, $\lambda_{k+1} \ge \lambda_k$, default for increasing revenue factors)**: because $R_{i,d} \ge 0$, every delta satisfies $\Delta_i \ge 0$. Keep the entire normalized forest topology (`parent` and `arc_flow`) and existing distance labels $d(i)$ intact! For each node $i$ with $\Delta_i > 0$, add an external excess $\Delta_i$ at $i$ and push $\Delta_i$ along the unique tree path from $i$ to its current root $r = \text{root}(i)$ (splitting at any backward bottleneck tree edge $(a, b)$ whose residual capacity $c_f < \delta$ is saturated along the way, just as in Step 3's renormalization). Every subtree remains normalized, total excess $\sum_{r} e(r) = \sum_i w_i(\lambda_{k+1})$ is conserved identically, and all existing distance labels remain valid because no new residual arcs pointing to lower labels were created outside the active roots.
+     - **Path B (General sign delta / decreasing revenue factors, with exact cut flow restoration)**: for each node $i$ with $|\Delta_i| > 0$, if $i$ is not a root, sever the tree edge $e$ between $i$ and $p = \text{parent}[i]$ carrying directed flow $f(a \to b) = \text{arc\_flow}[e]$: set $\text{arc\_flow}[e] \leftarrow 0$, add $+f(a \to b)$ to $\text{excess}[\text{root}(a)]$ and $-f(a \to b)$ to $\text{excess}[\text{root}(b)]$ (restoring exact flow conservation across the cut), make $i$ a subtree root (`parent[i] = NONE`), and update $e(i) \leftarrow e(i) + \Delta_i$. When any $\Delta_i < -\varepsilon$ (or any cut creates a negative root excess on a previously strong tree), reset distance labels $d(v) \leftarrow 1$ for all $v \in V$ so no residual arc violates the validity condition $d(u) \le d(v) + 1$.
    - Rebuild the active FIFO label buckets from roots with $e(r) > \varepsilon$ and $d(r) < N$, and run the main pseudoflow loop to completion.
 
 Because $w_i(\lambda) = \max_d (\lambda R_{i,d} - C_{i,d})$ is non-decreasing in $\lambda$ ($R_{i,d} \ge 0$), warm-started and cold-started minimal maximum closures satisfy strict nesting:

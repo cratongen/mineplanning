@@ -6,17 +6,18 @@ Milestone 4 implements the pure-Rust LP and MIP engines in `crates/solver` (`min
 1. **In-house revised dual simplex LP solver (`SimplexSolver`) and branch-and-bound MIP solver (`BranchAndBoundSolver`)**: pure-Rust linear and mixed-integer solvers with sparse LU basis factorization, dual steepest-edge pricing, clique and bound tightening presolve, pseudocost/most-fractional branching, deterministic parallel tree search, a proven dual bound, and an always-reported optimality gap. Published in `mineplanning-solver` and reused at the Rust level by `minescheduling`.
 2. **Pillar conflict graph and deterministic maximal-clique cover (`build_pillar_conflicts`)**: checks pairwise 3D overlap and rib, sill/crown, and stope-substope pillar spacing in `"pillar"` (open stoping) or `"fill"` (backfilled primary/secondary) modes, then strengthens the pairwise conflict edges into a greedy maximal-clique cover $\mathcal{K}$.
 3. **Connected-component decomposition and exact / CVaR stope selection (`select_stopes`, `select_stopes_cvar`, `stope_cvar_frontier`)**: decomposes the conflict graph into independent connected components, solves each component via the in-house branch-and-bound solver (with optional level-opening access costs $C_\ell$ and Rockafellar-Uryasev lower-tail $\mathrm{CVaR}_\alpha$ over block-major streamed realisations), and traces the full Pareto frontier via the $\varepsilon$-constraint loop.
-4. **Exact stope-and-level reserve tables (`evaluate_stope_reserves`)**: builds closed 3D triangulated solids (`wireframes.Mesh`) for all selected stopes and their dilution skins, queries exact solid-against-block inclusion fractions $\phi_b \in [0, 1]$ via `wireframes`, and aggregates designed core versus dilution skin reserves by stope, level, and structural domain.
+4. **Exact stope-and-level reserve tables (`evaluate_stope_reserves`)**: builds closed 3D triangulated solids (`mt.Mesh`) for all selected stopes and their dilution skins, queries exact solid-against-block inclusion fractions $\phi_b \in [0, 1]$ via `wireframes`, and aggregates designed core versus dilution skin reserves as `mt.Table` reports by stope, level, and structural domain.
 
 ## 2. Python API and Usage Sketch
 
 ### 2.1 Signatures (`mineplanning._mineplanning.pyi`)
 
 ```python
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
+import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
-from mineplanning import BlockGrid, EconomicModel, ReserveTable, StopeCandidatePool, StopeFramework, StopeRules
+from mineplanning import EconomicModel, StopeCandidatePool, StopeFramework, StopeRules
 
 class PillarRules:
     def __init__(
@@ -96,12 +97,16 @@ class StopeSelectionResult:
     @property
     def cvar(self) -> float | None: ...
     @property
-    def by_stope(self) -> ReserveTable: ...
+    def by_stope(self) -> mt.Table: ...
     @property
-    def by_level(self) -> ReserveTable: ...
+    def by_level(self) -> mt.Table: ...
     @property
-    def by_domain(self) -> ReserveTable: ...
-    def to_solids(self) -> tuple[object, ...]: ...      # tuple of wireframes.Mesh solids
+    def by_domain(self) -> mt.Table: ...
+    @property
+    def shared_faces(self) -> NDArray[np.uint32]: ...   # shape (F, 2): touching selected stopes (d_mn == 0) for minescheduling
+    @property
+    def vertical_arcs(self) -> NDArray[np.uint32]: ...  # shape (E_vert, 2): adjacent-level selected stope pairs for minescheduling
+    def to_solids(self) -> tuple[mt.Mesh, ...]: ...     # tuple of mt.Mesh solids
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> StopeSelectionResult: ...
@@ -118,10 +123,10 @@ def select_stopes(
     pool: StopeCandidatePool,
     conflicts: ConflictGraph,
     econ: EconomicModel,
-    density: NDArray[np.float64],
-    grades: dict[str, NDArray[np.float64]],
+    model_or_density: mt.BlockModel | mt.Grid | NDArray[np.float64],
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
     *,
-    level_opening_costs: dict[int, float] | None = None,
+    level_opening_costs: Mapping[int, float] | None = None,
     mip: MipSettings | None = None,
     exact_fractions: bool = True,
 ) -> StopeSelectionResult: ...
@@ -132,13 +137,13 @@ def select_stopes_cvar(
     pool: StopeCandidatePool,
     conflicts: ConflictGraph,
     econ: EconomicModel,
-    density: NDArray[np.float64],
-    grade_realisations: dict[str, NDArray[np.float64]],  # shape (S, N) or (N, S) block-major
+    model_or_density: mt.BlockModel | mt.Grid | NDArray[np.float64],
+    grade_realisations: Mapping[str, NDArray[np.float64]],  # shape (N, S) or (S, N) block-major
     *,
     lambda_ev: float = 0.5,
     alpha: float = 0.10,
     probability_target: float = 0.0,
-    level_opening_costs: dict[int, float] | None = None,
+    level_opening_costs: Mapping[int, float] | None = None,
     mip: MipSettings | None = None,
 ) -> StopeSelectionResult: ...
 ```
@@ -148,7 +153,7 @@ def select_stopes_cvar(
 ```python
 import mineplanning as mp
 
-# Continuing from M2: fw, rules, econ, density, au_gpt, pool
+# Continuing from M2: fw, rules, econ, model, pool
 pillars = mp.PillarRules(mode="pillar", rib_pillar_m=4.0, sill_pillar_m=5.0)
 conflicts = mp.build_pillar_conflicts(fw, pool, pillars)
 
@@ -158,13 +163,12 @@ sel = mp.select_stopes(
     pool,
     conflicts,
     econ,
-    density,
-    {"au": au_gpt},
+    model,
     mip=mp.MipSettings(rel_gap=1e-4, time_limit_s=60.0, seed=42),
 )
 print(sel.report.status, sel.report.incumbent, sel.report.bound, sel.report.gap_rel)
 level_reserves = sel.by_level.to_polars()
-stope_meshes = sel.to_solids()  # tuple of wireframes.Mesh
+stope_meshes = sel.to_solids()  # tuple of mt.Mesh
 ```
 
 ## 3. Algorithms, Complexity, and Numerical Robustness
@@ -193,7 +197,9 @@ Given an MIP with integer/binary variable subset $\mathcal{I} \subseteq \{0, \do
 2. **Root LP relaxation and cutting planes**:
    - Solve the root LP via `SimplexSolver`.
    - For set-packing / conflict rows, separate violated clique inequalities and Chvatal-Gomory / mixed-integer rounding cuts at the root node (up to 5 separation rounds) to tighten the root dual bound $U_{\text{root}}$.
-   - Notice that on single-level `pillar` mode stope selection, the point-clique matrix has the consecutive-ones property and is **totally unimodular (TU)**, so the root LP relaxation is already integral ($z_m^* \in \{0, 1\}$) with zero optimality gap.
+   - **Total unimodularity on single-level `"pillar"` mode and clique-cover completion**: by Fulkerson and Gross (1965), the maximal-clique vs vertex incidence matrix of an interval graph has the consecutive-ones property and is **totally unimodular (TU)**, so its root LP relaxation is already integral ($z_m^* \in \{0, 1\}$) with zero optimality gap. However, a single-pass greedy edge cover does not always emit *all* maximal cliques of an interval graph (if three pairwise-conflicting intervals have all three edges covered by three different larger cliques, the triangle $\{a, b, c\}$ can remain uncovered as a 3-clique and admit the fractional root LP point $z_a = z_b = z_c = 0.5$). Therefore:
+     - Within each single-level conflict subgraph (which is a 1D strike interval graph under `"pillar"` mode when transverse envelopes conflict on overlapping strike spans), the conflict builder sweeps the sorted strike interval endpoints $[u_{\text{start}}(m) - \Delta w_m,\; u_{\text{end}}(m) + W_{\text{rib}}]$ and emits every exact maximal clique at each interval right-endpoint transitions in $O(M_\ell \log M_\ell)$ time.
+     - For cross-level sill/crown edges and `"fill"` mode edges, the greedy maximal-clique cover (Section 3.3.2) is supplemented at the root LP node by exact violated-clique separation over the conflict neighbourhood of fractional variables ($0 < z_m^{\text{LP}} < 1$), guaranteeing zero fractional odd holes on single-level `"pillar"` instances.
 3. **Primal heuristics**:
    - At the root and every $16$ search nodes, run a deterministic LP-guided greedy rounding heuristic (sorting fractional binary variables by descending $z_m^{\text{LP}} \cdot v_m$ and fixing $z_m = 1$ while propagating conflict-clique zeroes $z_n = 0$ for all $n \in K \ni m$), followed by 1-swap / 2-swap local search to improve the primal incumbent $L^*$.
 4. **Branching and node selection**:
@@ -237,7 +243,12 @@ Over $S$ realisations streamed in block-major chunks (`grade_realisations`):
 
 ### 3.5 Exact Solid-Block Fraction Reserves (`wireframes` Integration)
 
-For every selected stope $m$, `crates/stope` builds two closed 3D triangulated `wireframes.Mesh` solids: the designed core solid $S_m^{\text{core}}$ and the full diluted solid $S_m^{\text{diluted}}$, by lofting the section wall quadrilaterals $[f_k, h_k] \times [v_{\text{floor}}, v_{\text{roof}}]$ across sections $k = u_{\text{start}} \dots u_{\text{end}}$ and capping the ends. Calling `wireframes_query::block_fractions(&mesh, &grid)` (analytic clamped-column divergence integration) returns exact block fractions $\phi_b^{\text{core}}$ and $\phi_b^{\text{diluted}} \in [0, 1]$, with skin fraction $\phi_b^{\text{skin}} = \phi_b^{\text{diluted}} - \phi_b^{\text{core}} \ge 0$.
+For every selected stope $m$, `crates/stope` builds two closed 3D triangulated `mt.Mesh` solids: the designed core solid $S_m^{\text{core}}$ and the full diluted solid $S_m^{\text{diluted}}$, by lofting the section wall quadrilaterals $[f_k, h_k] \times [v_{\text{floor}}, v_{\text{roof}}]$ across sections $k = u_{\text{start}} \dots u_{\text{end}}$ and capping the ends. Calling `wireframes::block_fraction(mesh, model)` (analytic clamped-column divergence integration) returns exact block fractions $\phi_b^{\text{core}}$ and $\phi_b^{\text{diluted}} \in [0, 1]$, with skin fraction $\phi_b^{\text{skin}} = \phi_b^{\text{diluted}} - \phi_b^{\text{core}} \ge 0$.
+
+To prepare the direct handoff to `minescheduling` (M2 and M4), `StopeSelectionResult` also populates:
+- `by_stope` (`mt.Table`): columns `stope_id` (`int32`), `level` (`int32`), `u_start` (`float64`), `u_end` (`float64`), `centroid_x` (`float64`), `centroid_y` (`float64`), `centroid_z` (`float64`), `designed_tonnes` (`float64`), `skin_tonnes` (`float64`), `diluted_tonnes` (`float64`), grade columns, `designed_metal` (`float64`), `skin_metal` (`float64`), `diluted_metal` (`float64`), `value` (`float64`), `backfill_volume_m3` (`float64`, exact diluted solid volume in $\text{m}^3$), `cure_lag_days` (`float64`), and `is_primary` (`bool_`, two-coloured across touching faces in `"fill"` mode or `True` in `"pillar"` mode).
+- `shared_faces` (`(F, 2)` `uint32`): all pairs of selected stopes with $d_{mn} = 0$ (touching boundaries in `"fill"` mode).
+- `vertical_arcs` (`(E_vert, 2)` `uint32`): all pairs of selected stopes $(m_{\text{upper}}, m_{\text{lower}})$ on adjacent levels whose horizontal strike spans overlap.
 
 ## 4. Data Structures and Rust Crate / Module Layout
 
@@ -290,7 +301,8 @@ Test file: `python/tests/test_m4_stope_selection_and_solver.py`
 1. **Clique Formulation for Stope Envelope Optimization and Interval Graphs**:
    - Fulkerson, D. R., and Gross, O. A. (1965). Incidence matrices and interval graphs. *Pacific Journal of Mathematics*, 15(3), 835-855.
    - Grieco, N., and Dimitrakopoulos, R. (2007). Managing grade risk in stope design optimisation: probabilistic mathematical programming model and application in sublevel stoping. *Mining Technology (Transactions of the Institutions of Mining and Metallurgy: Section A)*, 116(2), 49-57.
-   - Bootsma, M. T., Alford, C., and Brazil, M. (2018). Stope layout optimization using dynamic programming and integer programming (to verify exact venue and year).
+   - Alford, C., Brazil, M., and Lee, D. H. (2007). Optimisation in underground mining. In Weintraub, A., Romero, C., Bjorndal, T., Epstein, R., and Miranda, J. (eds.), *Handbook of Operations Research in Natural Resources*, Springer, New York, 561-577.
+   - Bootsma, M. T. (2013). *Cut-Off Grade Based Sublevel Stope Mine Optimisation*. MSc Thesis, Delft University of Technology (to verify whether a 2018 journal version with Alford and Brazil exists).
 2. **CVaR Linear Programming Formulation**:
    - Rockafellar, R. T., and Uryasev, S. (2000). Optimization of conditional value-at-risk. *Journal of Risk*, 2(3), 21-41.
 3. **Dual Simplex and Forrest-Tomlin Sparse LU Updates**:

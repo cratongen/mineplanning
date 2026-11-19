@@ -3,9 +3,9 @@
 ## 1. Purpose and User-Facing Workflow
 
 Milestone 6 introduces `crates/design` (`mineplanning-design`) with the 2D and 3D gradient-constrained Dubins path engine and underground development layout generator:
-1. **Planar and 3D graded Dubins path solver (`dubins_path_2d`, `dubins_path_3d`)**: evaluates all six Dubins words (`LSL`, `LSR`, `RSL`, `RSR`, `RLR`, `LRL`) using exact `atan2` trigonometry (avoiding negative-denominator branch drops) and lifts them to 3D with the Chitsaz-LaValle low, medium, and high altitude gradient cases so every path has plan length equal to $\max(L_{\text{planar}}, |\Delta z|/g_{\max})$, honours minimum turning radius $R_{\min}$ and inside-edge maximum gradient $g_{\max}$, and lands on the exact target 3D pose $(x, y, z, \theta)$.
+1. **Planar and 3D graded Dubins path solver (`dubins_path_2d`, `dubins_path_3d`)**: evaluates all six Dubins words (`LSL`, `LSR`, `RSL`, `RSR`, `RLR`, `LRL`) using exact `atan2` trigonometry (avoiding negative-denominator branch drops) and lifts them to 3D with the Chitsaz-LaValle low, medium, and high altitude gradient cases so every path honours minimum turning radius $R_{\min}$ and inside-edge maximum gradient $g_{\max}$, has plan length equal to $\max(L_{\text{planar}}, L^*)$ (where $L^* = |\Delta z|/g_{\max}$ for centreline paths $W = 0$ and accounts for inside-edge curve grade reduction when tunnel width $W > 0$), and lands on the exact target 3D pose $(x, y, z, \theta)$.
 2. **Underground decline, level access (crosscut), and footwall ore drive layout (`design_underground_development`)**: chains graded 3D Dubins segments from the surface portal (or existing shaft/decline tie-in) through level access waypoints in level order, enforcing geotechnical standoff $D_{\text{stand}}$ from all selected stope solids, routes crosscuts to the footwall horizon, and traces footwall ore drives at offset $D_{\text{drive}}$ past every selected stope on each level.
-3. **`wireframes` centreline and tunnel solid generation**: exports centrelines as `wireframes.Polylines`, extrudes tunnel cross-section profiles (arched or rectangular width $\times$ height) along the centrelines into closed `wireframes.Mesh` solids, and builds the underground precedence network (`P1` decline sequence, `P2` level access, `P3` ore drive before stope production) for `minescheduling`.
+3. **`minetypes` centreline (`mt.Polylines`) and tunnel solid (`mt.Mesh`) generation (via `wireframes`)**: exports centrelines as `mt.Polylines`, extrudes tunnel cross-section profiles (arched or rectangular width $\times$ height) along the centrelines into closed `mt.Mesh` solids, and builds the underground precedence network (`P1` decline sequence, `P2` level access, `P3` ore drive before stope production) for `minescheduling`.
 4. **Iterative level-cost feedback into stope selection**: computes total development advance metres and cost $C_\ell$ per level $\ell$, feeding $C_\ell$ back into M4's `select_stopes(..., level_opening_costs=...)` until the selected stope set converges.
 
 ## 2. Python API and Usage Sketch
@@ -13,10 +13,11 @@ Milestone 6 introduces `crates/design` (`mineplanning-design`) with the 2D and 3
 ### 2.1 Signatures (`mineplanning._mineplanning.pyi`)
 
 ```python
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
+import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
-from mineplanning import EconomicModel, MipSettings, ConflictGraph, ReserveTable, StopeCandidatePool, StopeFramework, StopeRules, StopeSelectionResult
+from mineplanning import EconomicModel, MipSettings, ConflictGraph, StopeCandidatePool, StopeFramework, StopeRules, StopeSelectionResult
 
 class DubinsPath3D:
     @property
@@ -71,17 +72,21 @@ class DevelopmentRules:
 
 class DevelopmentLayout:
     @property
-    def segments(self) -> ReserveTable: ...
+    def segments(self) -> mt.Table: ...
     @property
-    def by_level(self) -> ReserveTable: ...
+    def by_level(self) -> mt.Table: ...
     @property
     def level_opening_costs(self) -> dict[int, float]: ...
     @property
-    def precedence_arcs(self) -> NDArray[np.uint32]: ...  # shape (E_ug, 2)
+    def precedence_arcs(self) -> NDArray[np.uint32]: ...      # shape (E_ug, 2) combined DAG
+    @property
+    def dev_precedence_arcs(self) -> NDArray[np.uint32]: ...  # shape (E_dev, 2): [succ_dev_idx, pred_dev_idx] for minescheduling
+    @property
+    def dev_to_stope_arcs(self) -> NDArray[np.uint32]: ...    # shape (E_acc, 2): [stope_idx, dev_idx] for minescheduling
     @property
     def min_stope_clearance_m(self) -> float: ...
-    def to_polylines(self) -> object: ...                 # wireframes.Polylines
-    def to_tunnel_mesh(self) -> object: ...               # wireframes.Mesh
+    def to_polylines(self) -> mt.Polylines: ...               # mt.Polylines
+    def to_tunnel_mesh(self) -> mt.Mesh: ...                  # mt.Mesh
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> DevelopmentLayout: ...
@@ -109,8 +114,8 @@ def optimize_stopes_with_development(
     conflicts: ConflictGraph,
     dev_rules: DevelopmentRules,
     econ: EconomicModel,
-    density: NDArray[np.float64],
-    grades: dict[str, NDArray[np.float64]],
+    model_or_density: mt.BlockModel | mt.Grid | NDArray[np.float64],
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
     *,
     max_iterations: int = 5,
     mip: MipSettings | None = None,
@@ -122,7 +127,7 @@ def optimize_stopes_with_development(
 ```python
 import mineplanning as mp
 
-# Continuing from M2 and M4: fw, rules, pool, conflicts, econ, density, au_gpt
+# Continuing from M2 and M4: fw, rules, pool, conflicts, econ, model
 dev_rules = mp.DevelopmentRules(
     portal_pose=(-120.0, -80.0, 120.0, 45.0),
     min_radius_m=25.0,
@@ -141,13 +146,12 @@ sel, layout = mp.optimize_stopes_with_development(
     conflicts,
     dev_rules,
     econ,
-    density,
-    {"au": au_gpt},
+    model,
     max_iterations=4,
 )
 print("Min stope clearance (m):", layout.min_stope_clearance_m)
 dev_table = layout.by_level.to_polars()
-centrelines = layout.to_polylines()
+centrelines = layout.to_polylines()  # mt.Polylines
 ```
 
 ## 3. Algorithms, Complexity, and Numerical Robustness
@@ -193,20 +197,22 @@ Given elevation change $\Delta z = z_1 - z_0$, maximum inside-edge gradient $g_{
 1. **Inside-edge gradient adjustment on curves**:
    When a tunnel of width $W$ turns at centreline radius $R_c \ge r$, the inside wall has radius $R_i = R_c - W/2$, so an inside-edge gradient of $g_{\max}$ limits the centreline vertical gradient on curved segments to:
    $$g_{\text{curve}}(R_c) = g_{\max} \frac{R_c - W/2}{R_c}$$
-   (When $W = 0$ or on straight segments, $g_{\text{curve}} = g_{\max}$.) Define the required plan length $L^* = |\Delta z| / g_{\text{eff}}$ so that vertical elevation progresses linearly with effective grade capacity along the path and never exceeds $g_{\max}$ on the inside edge. For centreline-referenced paths ($W = 0$), $L^* = |\Delta z| / g_{\max}$.
+   (When $W = 0$ or on straight segments, $g_{\text{curve}} = g_{\max}$.) For a planar Dubins word $(t, p, q)$ at turn radius $R_c$ with curved arc length $L_{\text{arc}}(R_c)$ (equal to $R_c(t + q)$ for `CSC` words or $R_c(t + p + q)$ for `CCC` words) and straight segment length $L_{\text{str}}(R_c)$ (equal to $R_c p$ for `CSC` words or $0$ for `CCC` words), the maximum vertical drop achievable at full inside-edge gradient $g_{\max}$ is:
+   $$\Delta z_{\max}(R_c) = g_{\text{curve}}(R_c)\,L_{\text{arc}}(R_c) + g_{\max}\,L_{\text{str}}(R_c) = g_{\max}\!\left(L(R_c) - \frac{W}{2}\theta_{\text{turn}}(R_c)\right)$$
+   where $\theta_{\text{turn}}(R_c) = L_{\text{arc}}(R_c) / R_c$ is the total turning angle in radians. Thus the minimum grade-feasible plan length for a word with turning angle $\theta_{\text{turn}}$ (plus $2\pi k$ if $k$ helical loops are inserted) is:
+   $$L^* = \frac{|\Delta z|}{g_{\max}} + \frac{W}{2}\bigl(\theta_{\text{turn}} + 2\pi k\bigr)$$
+   For centreline-referenced paths ($W = 0$), this reduces identically to $L^* = |\Delta z| / g_{\max}$.
 2. **Three altitude regimes (Chitsaz and LaValle, 2007)**:
    Let $L = L(r)$ be the shortest planar Dubins length at radius $r$:
-   - **Case 1: Low altitude ($L \ge L^*$)**:
-     Keep the planar Dubins path of length $L$. Elevation $z(s)$ varies affinely with chainage $s \in [0, L]$ at uniform gradient $|\Delta z| / L \le g_{\max}$. Plan length is $L = \max(L, L^*)$.
-   - **Case 2: High altitude ($L^* - L \ge 2\pi r$)**:
-     Keep the planar Dubins path of length $L$ and insert $k = \lfloor (L^* - L) / (2\pi r) \rfloor \ge 1$ full $360^\circ$ helical loops at the start pose (turning in the same sense as the first arc of the planar word) with enlarged loop radius:
-     $$R_\ell = \frac{L^* - L}{2\pi k} \in [r,\; 2r)$$
-     Because a full $360^\circ$ circle of any radius $R_\ell \ge r$ returns to its exact start pose $(x_0, y_0, \psi_0)$ with curvature $1/R_\ell \le 1/r$, the total plan length is:
-     $$L + 2\pi k R_\ell = L + (L^* - L) = L^*$$
-     and the end pose $(x_1, y_1, z_1, \psi_1)$ is hit exactly at constant gradient $g_{\max}$.
-   - **Case 3: Medium altitude ($0 < L^* - L < 2\pi r$)**:
-     Because the shortest Dubins path length $L(R)$ is continuous and increasing in the turn radius $R \ge r$ on each fixed word family, scan $R$ upward from $r$ in geometric steps of $1\%$ ($R_{m+1} = 1.01 R_m$) up to $50 r$ to bracket an admissible word with $L(R_m) \le L^* \le L(R_{m+1})$, then bisect $R \in [R_m, R_{m+1}]$ to tolerance $10^{-11}$ (45 halvings) so $L(R^*) = L^*$.
-     - If no bracket exists below $50 r$ (fewer than $2\%$ of random pose pairs, where start and end headings are nearly colinear), fall back to winding one full loop of radius $r$ (`altitude_case = "fallback_loop"`, plan length $L + 2\pi r > L^*$, gradient $< g_{\max}$).
+   - **Case 1: Low altitude ($\Delta z_{\max}(r) \ge |\Delta z|$, i.e. $L \ge L^*(k=0)$)**:
+     Keep the planar Dubins path of length $L$. Scale vertical gradient uniformly by $\eta = |\Delta z| / \Delta z_{\max}(r) \le 1$ so straight segments run at $\eta g_{\max}$ and curved segments run at $\eta g_{\text{curve}}(r)$. Plan length is $L = \max(L, L^*)$.
+   - **Case 2: High altitude ($\frac{|\Delta z| - \Delta z_{\max}(r)}{g_{\max}} \ge 2\pi(r - W/2)$)**:
+     Keep the planar Dubins path of length $L$ and insert $k = \left\lfloor \frac{|\Delta z| - \Delta z_{\max}(r)}{2\pi g_{\max}(r - W/2)} \right\rfloor \ge 1$ full $360^\circ$ helical loops at the start pose (turning in the same sense as the first arc of the planar word) with enlarged loop radius:
+     $$R_\ell = \frac{W}{2} + \frac{|\Delta z| - \Delta z_{\max}(r)}{2\pi k g_{\max}} \in [r,\; 2r - W/2)$$
+     Because a full $360^\circ$ circle of radius $R_\ell \ge r$ returns to its exact start pose $(x_0, y_0, \psi_0)$ with curvature $1/R_\ell \le 1/r$ and achieves vertical change $2\pi R_\ell g_{\text{curve}}(R_\ell) = 2\pi g_{\max}(R_\ell - W/2)$, the total vertical change is $\Delta z_{\max}(r) + 2\pi k g_{\max}(R_\ell - W/2) = |\Delta z|$, the total plan length is $L + 2\pi k R_\ell = L^*$, and the end pose $(x_1, y_1, z_1, \psi_1)$ is hit at exact inside-edge gradient $g_{\max}$.
+   - **Case 3: Medium altitude ($0 < |\Delta z| - \Delta z_{\max}(r) < 2\pi g_{\max}(r - W/2)$)**:
+     Because $\Delta z_{\max}(R)$ is continuous and increasing in the turn radius $R \ge r$ on each fixed word family, scan $R$ upward from $r$ in geometric steps of $1\%$ ($R_{m+1} = 1.01 R_m$) up to $50 r$ to bracket an admissible word with $\Delta z_{\max}(R_m) \le |\Delta z| \le \Delta z_{\max}(R_{m+1})$, then bisect $R \in [R_m, R_{m+1}]$ to tolerance $10^{-11}$ (45 halvings) so $\Delta z_{\max}(R^*) = |\Delta z|$ (and $L(R^*) = L^*$).
+     - If no bracket exists below $50 r$ (fewer than $2\%$ of random pose pairs, where start and end headings are nearly colinear), fall back to winding one full loop of radius $r$ (`altitude_case = "fallback_loop"`, plan length $L + 2\pi r > L^*$, inside-edge gradient $< g_{\max}$).
 
 ### 3.3 Waypoint Placement, Stope Standoff, and Iterative Level-Cost Feedback
 
@@ -265,8 +271,9 @@ Test file: `python/tests/test_m6_underground_development.py`
    - Shkel, A. M., and Lumelsky, V. (2001). Classification of the Dubins set. *Robotics and Autonomous Systems*, 34(4), 179-202.
    - Chitsaz, H., and LaValle, S. M. (2007). Time-optimal paths for a Dubins airplane. *Proceedings of the 46th IEEE Conference on Decision and Control (CDC)*, 2379-2384.
 2. **Underground Decline and Network Optimization**:
-   - Brazil, M., Lee, D. H., Leu, M., Rubinstein, J. H., Thomas, D. A., and Wormald, N. C. (2003). Network optimization of underground mine design. *Australasian Institute of Mining and Metallurgy (AusIMM) Proceedings*, 308(1), 57-65 (to verify exact volume/pages).
-   - Brazil, M., Grossman, P. A., Lee, D. H., Rubinstein, J. H., Thomas, D. A., and Wormald, N. C. (2008). Decline design in underground mines using constrained path optimization. *Mining Technology (Transactions of the Institutions of Mining and Metallurgy: Section A)*, 117(2), 93-99.
+   - Brazil, M., Lee, D. H., Rubinstein, J. H., Thomas, D. A., Weng, J. F., and Wormald, N. C. (2000). Network optimisation of underground mine design. *The Australasian Institute of Mining and Metallurgy (AusIMM) Proceedings*, 305(1), 57-65.
+   - Brazil, M., Lee, D. H., Van Leuven, M., Rubinstein, J. H., Thomas, D. A., and Wormald, N. C. (2003). Optimising declines in underground mines. *Mining Technology (Transactions of the Institutions of Mining and Metallurgy: Section A)*, 112(3), 164-170.
+   - Brazil, M., Grossman, P. A., Lee, D. H., Rubinstein, J. H., Thomas, D. A., and Wormald, N. C. (2008). Decline design in underground mines using constrained path optimisation. *Mining Technology (Transactions of the Institutions of Mining and Metallurgy: Section A)*, 117(2), 93-99.
 
 ## 7. Risks and What Is Deliberately Left Out
 

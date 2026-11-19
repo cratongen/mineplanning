@@ -14,9 +14,10 @@ Milestone 8 introduces `crates/slope` (`mineplanning-slope`) to verify the geote
 
 ```python
 from typing import Literal, Sequence
+import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
-from mineplanning import BlockGrid, DesignedPit, ReserveTable, SlopeSectorTable, ValidationReport
+from mineplanning import DesignedPit, SlopeSectorTable, ValidationReport
 
 class DomainStrength:
     @staticmethod
@@ -127,7 +128,7 @@ class SectionSlopeResult:
     @property
     def janbu_f0(self) -> float: ...
     @property
-    def slice_table(self) -> ReserveTable: ...          # W_i, alpha_i, N_i, S_i, E_i, X_i, u_i per slice
+    def slice_table(self) -> mt.Table: ...              # W_i, alpha_i, N_i, S_i, E_i, X_i, u_i per slice
     @property
     def rejected_counts(self) -> dict[str, int]: ...
     @property
@@ -143,7 +144,7 @@ class SlopeCheckResult:
     @property
     def sections(self) -> tuple[SectionSlopeResult, ...]: ...
     @property
-    def by_sector(self) -> ReserveTable: ...
+    def by_sector(self) -> mt.Table: ...
     @property
     def validation(self) -> ValidationReport: ...
     def to_json(self) -> str: ...
@@ -162,11 +163,11 @@ def check_section_2d(
 
 def check_pit_slopes(
     designed_pit: DesignedPit,
-    grid: BlockGrid,
-    domain: NDArray[np.uint32],
+    model: mt.BlockModel | mt.Grid | mt.Geometry,
     slopes: SlopeSectorTable,
     strengths: Sequence[DomainStrength],
     *,
+    domain: NDArray[np.int32] | NDArray[np.uint32] | str = "domain",
     params: SlopeCheckParams | None = None,
     uncertainty: Sequence[StrengthUncertainty] = (),
     acceptance: Sequence[SlopeAcceptance] = (),
@@ -178,7 +179,7 @@ def check_pit_slopes(
 ```python
 import mineplanning as mp
 
-# Continuing from M1 and M7: designed, grid, domain, slopes
+# Continuing from M1 and M7: designed, model, slopes
 strengths = [
     mp.DomainStrength.mohr_coulomb(
         1,
@@ -205,8 +206,7 @@ acceptance = [
 
 check = mp.check_pit_slopes(
     designed,
-    grid,
-    domain,
+    model,
     slopes,
     strengths,
     uncertainty=uncertainty,
@@ -244,7 +244,9 @@ For a trial pair $(F, \lambda)$ with interslice shear function $X_i = \lambda f(
      $$R_m(F, \lambda) = -P_w (y_w - y_O) + \sum_{i=1}^n \Bigl[ -W_i (\bar{x}_i - x_O) + (N_i \sin\alpha_i - S_i \cos\alpha_i)(\bar{y}_{\text{base},i} - y_O) + (N_i \cos\alpha_i + S_i \sin\alpha_i)(\bar{x}_i - x_O) \Bigr]$$
 3. **Bracketed bisection for $F_f(\lambda)$, $F_m(\lambda)$, and $\lambda^*$ (Shield 2)**:
    - For a fixed $\lambda$, scan $F$ downward from $F = 20.0$ to $F = 0.05$ on a 60-point geometric grid, stopping above the first pole where $\min_i D_i \le 0$. Locate the largest admissible sign-change bracket of $R_f(F, \lambda)$ (for $F_f(\lambda)$) and of $R_m(F, \lambda)$ (for $F_m(\lambda)$) and bisect each in 50 halvings to $10^{-11}$.
-   - **Exact $\lambda = 0$ identities**: at $\lambda = 0$, $D_i = \cos\alpha_i + (\tan\phi'_i / F)\sin\alpha_i = m_{\alpha, i}$, so $F_m(0)$ about the circle centre equals Bishop simplified and $F_f(0)$ equals Janbu simplified uncorrected, with Janbu's correction factor $f_0 = 1 + 0.50\bigl[d/L - 1.4(d/L)^2\bigr]$.
+   - **Exact $\lambda = 0$ identities**: at $\lambda = 0$, $D_i = \cos\alpha_i + (\tan\phi'_i / F)\sin\alpha_i = m_{\alpha, i}$, so $F_m(0)$ about the circle centre equals Bishop simplified and $F_f(0)$ equals Janbu simplified uncorrected. Janbu's empirical correction factor (Janbu, 1973; Fredlund and Krahn, 1977) is:
+     $$f_0 = 1 + b_1\left[\frac{d}{L} - 1.4\left(\frac{d}{L}\right)^2\right], \qquad b_1 = \begin{cases} 0.69 & \text{if } \phi' = 0 \text{ ($c$-only)} \\ 0.31 & \text{if } c' = 0 \text{ ($\phi$-only)} \\ 0.50 & \text{if } c' > 0 \text{ and } \phi' > 0 \text{ ($c$-$\phi$)} \end{cases}$$
+     where $L$ is the chord length from slip entry to exit and $d$ is the maximum depth of the slip surface perpendicular to that chord (clamped to $d/L \le 0.35$).
    - **Outer $\lambda^*$ root**: scan $\lambda$ outward from $0$ in steps of $\Delta\lambda = 0.05$ up to $|\lambda| \le \lambda_{\max} = 3.0$, locate the first bracket $[\lambda_a, \lambda_b]$ where $\Delta F(\lambda) = F_m(\lambda) - F_f(\lambda)$ changes sign with both roots admissible, and bisect $\lambda^*$ in 40 halvings until $|F_m(\lambda^*) - F_f(\lambda^*)| < 10^{-8}$.
    - Reject the trial surface if $\min_i D_i(F^*, \lambda^*) < m_{\alpha,\min} = 0.2$ (`rejected_counts["m_alpha"] += 1`) or if no crossing exists (`rejected_counts["no_root"] += 1`).
    - **Self-check (Shield 5)**: evaluate $R_m(F^*, \lambda^*)$ at a second shifted moment point $O' = O + (10\text{ m}, 10\text{ m})$; since both $\sum F_x = 0$, $\sum F_y = 0$, and $\sum M_O = 0$ hold at $(F^*, \lambda^*)$, $|F^*(O') - F^*(O)| < 10^{-6}$ holds for every circular and non-circular surface.
@@ -293,7 +295,7 @@ Test file: `python/tests/test_m8_slope_stability.py`
 3. **`test_slice_mass_and_force_equilibrium_balance`**:
    - **Mass and force/moment balance assertion**: on a 2-layer designed pit section cut from M7:
      - Total sliding slice weight $\sum_{i=1}^n W_i$ equals the exact polygon-layer area integral $\sum_m \gamma_m \operatorname{area}(\text{SlipPolygon} \cap \text{Domain}_m)$ within $10^{-6}$ relative error (and within $10^{-12}$ on piecewise-linear layer boundaries).
-     - At the converged $(F^*, \lambda^*)$ reported in `result.slice_table`, the global horizontal force balance $|E_0 - E_n + \sum_{i=1}^n (N_i \sin\alpha_i - S_i \cos\alpha_i)| \le 10^{-7} \sum_i W_i$, the global vertical force balance $|\sum_{i=1}^n (N_i \cos\alpha_i + S_i \sin\alpha_i - W_i)| \le 10^{-7} \sum_i W_i$, and the global moment residual $|R_m(F^*, \lambda^*)| \le 10^{-7} \sum_i W_i H_{\text{wall}}$ all hold simultaneously.
+     - At the converged $(F^*, \lambda^*)$ reported in `result.slice_table`, the global horizontal force balance $|E_0 - E_n + \sum_{i=1}^n (N_i \sin\alpha_i - S_i \cos\alpha_i)| \le 10^{-7} \sum_i W_i$, the global vertical force balance $|\sum_{i=1}^n (N_i \cos\alpha_i + S_i \sin\alpha_i - W_i)| \le 10^{-7} \sum_i W_i$, and the global moment residual $|R_m(F^*, \lambda^*)| \le 10^{-7} \sum_i W_i H_{\text{wall}}$ all hold simultaneously, **and** every individual slice $i \in \{1, \dots, n\}$ satisfies both slice horizontal equilibrium $|(E_{i-1} - E_i) + N_i \sin\alpha_i - S_i \cos\alpha_i| \le 10^{-11} W_i$ and slice vertical equilibrium $|(X_{i-1} - X_i) + N_i \cos\alpha_i + S_i \sin\alpha_i - W_i| \le 10^{-11} W_i$ where $X_i = \lambda^* f(\xi_i) E_i$.
 4. **`test_hoek_brown_anisotropy_and_monte_carlo_copula`**:
    - Verify Balmer's tangent point lies on the generalized Hoek-Brown envelope ($\mathrm{GSI}=35, m_i=10$) to $10^{-5}$ and matches the infinite-slope closed form on a $L/z = 800$ slab within $1.5\%$.
    - Verify Gaussian-copula Monte Carlo PoF on a cohesionless slope ($c'=0$, normal $\phi'$) matches the analytical normal CDF $\Phi((\beta - \mu_\phi)/\sigma_\phi)$ within 4 standard errors, negative correlation $\rho = -0.5$ yields strictly lower PoF than $\rho = 0.0$ when $\bar{F} > 1$, zero failures return `pof == 3.0 / mc_samples` with `pof_is_upper_bound == True`, and results are bit-identical across `RAYON_NUM_THREADS=1, 2, 8`.

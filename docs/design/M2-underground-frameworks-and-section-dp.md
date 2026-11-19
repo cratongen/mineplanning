@@ -14,15 +14,16 @@ By decoupling candidate generation (M2) from conflict-graph MIP selection (M4), 
 ### 2.1 Signatures (`mineplanning._mineplanning.pyi`)
 
 ```python
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
+import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
-from mineplanning import BlockGrid, EconomicModel, ReserveTable
+from mineplanning import EconomicModel
 
 class StopeFramework:
     @staticmethod
     def planar(
-        grid: BlockGrid,
+        model: mt.BlockModel | mt.Grid | mt.Geometry,
         *,
         origin: tuple[float, float, float],
         strike_deg: float,
@@ -37,7 +38,7 @@ class StopeFramework:
 
     @staticmethod
     def model_derived(
-        grid: BlockGrid,
+        model: mt.BlockModel | mt.Grid | mt.Geometry,
         *,
         mid_surface_coords: NDArray[np.float64],
         mid_surface_normals: NDArray[np.float64],
@@ -135,8 +136,8 @@ class StopeCandidatePool:
     def candidates(self) -> tuple[StopeCandidate, ...]: ...
     @property
     def viable_candidates(self) -> tuple[StopeCandidate, ...]: ...
-    def to_table(self, *, include_rejected: bool = False) -> ReserveTable: ...
-    def rejection_summary(self) -> ReserveTable: ...
+    def to_table(self, *, include_rejected: bool = False) -> mt.Table: ...
+    def rejection_summary(self) -> mt.Table: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> StopeCandidatePool: ...
@@ -145,30 +146,39 @@ def generate_stope_candidates(
     framework: StopeFramework,
     rules: StopeRules,
     econ: EconomicModel,
-    density: NDArray[np.float64],
-    grades: dict[str, NDArray[np.float64]],
+    model_or_density: mt.BlockModel | mt.Grid | NDArray[np.float64],
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
     *,
-    domain: NDArray[np.uint32] | None = None,
+    domain: NDArray[np.int32] | NDArray[np.uint32] | str | None = None,
 ) -> StopeCandidatePool: ...
 ```
 
 ### 2.2 Short Usage Sketch
 
 ```python
+import minetypes as mt
 import numpy as np
 import mineplanning as mp
 
-grid = mp.BlockGrid(origin=(0.0, 0.0, 0.0), block_size=(2.0, 1.0, 5.0), dims=(20, 30, 12))
-density = np.full(grid.n_blocks, 2.85, dtype=np.float64)
-au_gpt = np.zeros(grid.n_blocks, dtype=np.float64)
+geom = mt.Geometry(origin=(0.0, 0.0, 0.0), size=(2.0, 1.0, 5.0), count=(20, 30, 12))
+density = np.full(geom.n_cells, 2.85, dtype=np.float64)
+au_gpt = np.zeros(geom.n_cells, dtype=np.float64)
 # Synthetic dipping vein across w (y-axis)
-coords = grid.coords
+coords = geom.centroids()
 vein_mask = np.abs(coords[:, 1] - (12.0 + 0.25 * coords[:, 2])) <= 2.5
 au_gpt[vein_mask] = 6.5
 au_gpt[~vein_mask] = 0.4  # low-grade host rock halo
 
+model = mt.BlockModel(
+    origin=geom.origin,
+    size=geom.size,
+    count=geom.count,
+    attributes={"density": density, "au": au_gpt},
+    length_unit="m",
+)
+
 fw = mp.StopeFramework.planar(
-    grid,
+    model,
     origin=(0.0, 0.0, 0.0),
     strike_deg=90.0,
     dip_deg=76.0,
@@ -204,7 +214,7 @@ econ = mp.EconomicModel(
     ]
 )
 
-pool = mp.generate_stope_candidates(fw, rules, econ, density, {"au": au_gpt})
+pool = mp.generate_stope_candidates(fw, rules, econ, model)
 table = pool.to_table(include_rejected=False)
 rejections = pool.rejection_summary()
 ```
@@ -246,11 +256,14 @@ For a fixed level $i_v \in \{0, \dots, N_v - 1\}$, floating strike start section
 1. **Valid wall pairs per section**:
    Let $\mathcal{P}$ be the list of lattice index pairs $(i_f, i_h)$ with $0 \le i_f < i_h \le N_w$ whose true thickness satisfies $W_{\min} \le t(i_f, i_h) \le W_{\max}$. The number of valid pairs is $P = |\mathcal{P}| \le N_w(N_w + 1)/2$.
    Using 1D prefix sums of cell tonnage $T_{k, c}$ and metal $M_{k, c}$ along $w \in \{0, \dots, N_w - 1\}$ on section $k$, the core and skin tonnages and metals for any pair $(i_f, i_h) \in \mathcal{P}$ are evaluated in $O(1)$ time.
-2. **Additive section proxy weight**:
+2. **Additive section weight and multi-multiplier Lagrangian sweep**:
    - Under `objective == "net_above_cutoff"`, the exact section contribution is additive:
      $$v_k(i_f, i_h) = \bigl(M_{k,\text{diluted}}(i_f, i_h) - g_c T_{k,\text{diluted}}(i_f, i_h)\bigr) \cdot p_{\text{net}}$$
      where $p_{\text{net}} = \sigma_g y (P - r)$ is the net payable value per unit metal from `EconomicModel`.
-   - Under `objective == "total_subject_to_cutoff"`, the true stope value is $v(S) = M_{\text{diluted}}(S) p_{\text{net}} - T_{\text{diluted}}(S) c_{\text{stope}}$ subject to the global shape constraint $\bar{g}_{\text{diluted}}(S) \ge g_c$. Because the global cut-off ratio couples sections, the DP maximizes the additive Lagrangian surrogate $\tilde{v}_k(i_f, i_h) = M_{k,\text{diluted}}(i_f, i_h) - g_c T_{k,\text{diluted}}(i_f, i_h)$ (and also evaluates the direct dollar margin $M_{k,\text{diluted}} p_{\text{net}} - T_{k,\text{diluted}} c_{\text{stope}}$), keeping the highest-value cutoff-feasible wall sequence.
+   - Under `objective == "total_subject_to_cutoff"`, the true stope value is $v(S) = M_{\text{diluted}}(S) p_{\text{net}} - T_{\text{diluted}}(S) c_{\text{stope}}$ subject to the global shape constraint $\bar{g}_{\text{diluted}}(S) \ge g_c$ (equivalently $\sum_{k} (M_{k,\text{diluted}} - g_c T_{k,\text{diluted}}) \ge 0$). Because the global cut-off ratio couples sections, running a single DP with only the direct dollar margin ($M_{k,\text{diluted}} p_{\text{net}} - T_{k,\text{diluted}} c_{\text{stope}}$) or only the excess-metal surrogate ($M_{k,\text{diluted}} - g_c T_{k,\text{diluted}}$) is a Lagrangian relaxation at $\mu = 0$ and $\mu \to \infty$ respectively: when the unconstrained dollar-maximizing path falls below $g_c$ ($g_{\text{breakeven}} < g_c$), a single surrogate can miss the true constrained optimum if an intermediate trade-off between dollar margin and cut-off grade is needed. Therefore:
+     1. First run the section DP with the direct dollar margin ($\mu = 0$): $v_k^{(0)} = M_{k,\text{diluted}} p_{\text{net}} - T_{k,\text{diluted}} c_{\text{stope}}$. If the resulting path satisfies $\bar{g}_{\text{diluted}}(S^{(0)}) \ge g_c$, it is provably the exact global optimum for that window.
+     2. Otherwise, also run the section DP at the excess-metal surrogate ($\mu \to \infty$): $v_k^{(\infty)} = M_{k,\text{diluted}} - g_c T_{k,\text{diluted}}$. If $\bar{g}_{\text{diluted}}(S^{(\infty)}) < g_c$, no wall sequence in $\mathcal{P}^{n_u}$ can meet $g_c$, and $S^{(\infty)}$ is recorded as rejected (`"below_cutoff"`).
+     3. When $S^{(0)}$ fails $g_c$ but $S^{(\infty)}$ passes $g_c$, run a 7-step bisection on the Lagrangian multiplier $\mu > 0$ with section weight $v_k^{(\mu)} = (M_{k,\text{diluted}} p_{\text{net}} - T_{k,\text{diluted}} c_{\text{stope}}) + \mu (M_{k,\text{diluted}} - g_c T_{k,\text{diluted}})$, and retain the highest-dollar-value path among all tested multipliers that satisfies $\bar{g}_{\text{diluted}}(S) \ge g_c$.
 3. **DP recurrence and backtracking**:
    For local section $s = 0$ ($k = u_0$):
    $$V_0(i_f, i_h) = v_{u_0}(i_f, i_h) \quad \forall (i_f, i_h) \in \mathcal{P}$$
@@ -339,8 +352,9 @@ Test file: `python/tests/test_m2_stope_candidates.py`
 
 1. **`test_section_dp_matches_exhaustive_brute_force`**:
    - Seeded $5 \times 6$ synthetic level cross-section grid ($N_u = 5$ sections along strike, $N_w = 6$ transverse cells of $\Delta w = 1.0$ m, level height $H = 10.0$ m, `seed=202602`).
-   - Run `generate_stope_candidates` with $W_{\min} = 2.0$ m, $W_{\max} = 4.0$ m, $\delta = 1$ cell, and compare against an exhaustive Python enumeration of all $P^{n_u}$ wall sequences filtering by $|i_f(k) - i_f(k-1)| \le 1$ and $|i_h(k) - i_h(k-1)| \le 1$.
+   - Run `generate_stope_candidates` with $W_{\min} = 2.0$ m, $W_{\max} = 4.0$ m, $\delta = 1$ cell under `objective="net_above_cutoff"` (exact additive objective) and under `objective="total_subject_to_cutoff"` with $g_c = g_{\text{breakeven}}$, and compare against an exhaustive Python enumeration of all $P^{n_u}$ wall sequences filtering by $|i_f(k) - i_f(k-1)| \le 1$ and $|i_h(k) - i_h(k-1)| \le 1$.
    - Assert the DP returns the exact same optimal wall sequence and total value to within $10^{-12}$ for every origin $u_0$ and length $n_u \in \{2, 3, 4, 5\}$.
+   - Also test a case with $g_c > g_{\text{breakeven}}$ where the unconstrained dollar optimum ($\mu = 0$) violates $g_c$ while a cutoff-feasible path exists, and verify that the Lagrangian $\mu$-bisection recovers a cutoff-feasible stope with value at least that of the $\mu \to \infty$ excess-metal surrogate.
 2. **`test_true_thickness_planar_vs_model_derived`**:
    - On a planar framework dipping at $\alpha = 30^\circ$ ($\sin 30^\circ = 0.5$) with horizontal span $w_k = 6.0$ m, assert $t_k = 3.0$ m. With $W_{\min} = 4.0$ m, assert horizontal span $6.0$ m is excluded because $t_k = 3.0 < 4.0$, whereas horizontal span $8.0$ m ($t_k = 4.0$ m) is accepted.
    - On a model-derived framework with normal span $w_k = 4.0$ m, assert $t_k = 4.0$ m regardless of vein dip.
@@ -361,7 +375,7 @@ Test file: `python/tests/test_m2_stope_candidates.py`
    - Ataee-pour, M. (2000). *A Heuristic Algorithm to Determine the Optimum Stope Limit*. PhD Thesis, University of Wollongong.
    - Grieco, N., and Dimitrakopoulos, R. (2007). Managing grade risk in stope design optimisation: probabilistic mathematical programming model and application in sublevel stoping. *Mining Technology (Transactions of the Institutions of Mining and Metallurgy: Section A)*, 116(2), 49-57.
    - Bai, X., Marcotte, D., and Simon, R. (2013). Underground stope optimization with network flow method. *Computers & Geosciences*, 52, 361-371.
-   - Erdogan, G., Cigla, M., Topal, E., and Yavuz, M. (2017). Comparison and implementation of four currently available underground stope boundary optimization algorithms. *International Journal of Mining, Reclamation and Environment*, 31(6), 389-403 (to verify exact page range).
+   - Erdogan, G., Cigla, M., Topal, E., and Yavuz, M. (2017). Implementation and comparison of four stope boundary optimization algorithms in an existing underground mine. *International Journal of Mining, Reclamation and Environment*, 31(6), 389-403.
 2. **Dilution and Equivalent Linear Overbreak/Slough (ELOS)**:
    - Clark, L. M., and Pakalnis, R. C. (1997). An empirical design approach for estimating unplanned dilution from open stope hangingwalls and footwalls. *CIM Annual General Meeting*, Vancouver.
 
