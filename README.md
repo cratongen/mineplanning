@@ -309,6 +309,11 @@ Recorded from the owner interview of 2026-11-19:
    (super-elevation, drainage ditches, safety bunds, curve widening) is out of
    scope.
 
+**Design approval (2026-11-19).** The owner approved the design documents in
+`docs/design/` after the critical review in `docs/design/REVIEW.md`. The open
+points of that review are settled with its recommended answers. Implementation
+may start from M1.
+
 ## Performance
 
 No performance numbers are reported before code and benchmarks exist. Every
