@@ -34,13 +34,18 @@ Planned repository layout (arrives in Milestone 1):
 
 - `crates/` - Rust workspace (packages `mineplanning-<short>`):
   - `core`: block grid views, economic functions, cut-off rules, slope-sector
-    table, reserve tables, memory sizing, and error types.
+    table, reserve tables, memory sizing, and error types (published as a Rust
+    crate and reused by `minescheduling`).
+  - `solver`: precedence graph (`PrecedenceGraph` with Tarjan's SCC cycle
+    validation), Hochbaum pseudoflow maximum-closure solver, pure-Rust revised
+    dual simplex LP solver, and pure-Rust branch-and-bound MIP solver (published
+    as a Rust crate and reused by `minescheduling` at the Rust level only).
   - `pit`: slope-cone precedence builder with bench-by-bench transitive
-    reduction, Hochbaum pseudoflow maximum-closure solver, warm-started nested
-    shells, and pushback selection with minimum mining width.
+    reduction, ultimate pit wrapper, warm-started nested shells, and pushback
+    selection with minimum mining width.
   - `stope`: coordinate frameworks, section dynamic programming for mineable
     stope shapes, dilution skins, pillar conflict graphs, clique cover, and
-    shape selection.
+    shape selection via `mineplanning-solver`.
   - `design`: 2D wavefront offset and boolean kernel, parametric pit benches,
     berms, and ramps, 3D graded Dubins paths for underground declines, level
     accesses, and ore drives, dump projection, and shell-versus-design

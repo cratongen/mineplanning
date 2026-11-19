@@ -37,10 +37,11 @@ API follows `boitata`'s conventions:
 
 ## Stack
 
-- **Core**: Rust workspace (`crates/core`, `crates/pit`, `crates/stope`,
-  `crates/design`, `crates/slope`, `crates/py`), parallelized on CPU with
-  `rayon` using deterministic reductions so results never depend on thread
-  count.
+- **Core**: Rust workspace (`crates/core`, `crates/solver`, `crates/pit`,
+  `crates/stope`, `crates/design`, `crates/slope`, `crates/py`), parallelized on
+  CPU with `rayon` using deterministic reductions so results never depend on
+  thread count. `mineplanning-core` and `mineplanning-solver` are published as
+  Rust crates and reused by `minescheduling` at the Rust level only.
 - **Bindings**: `pyo3` (`abi3-py311`) built with `maturin`.
 - **Runtime dependencies**: `numpy` is the sole required Python dependency;
   `matplotlib` is an optional extra (`pip install "mineplanning[plot]"`).
@@ -130,14 +131,15 @@ Open-pit and underground milestones are interleaved. Every milestone ships with
 its Rust implementation, `pyo3` binding, `.pyi` stub, NumPy-style docstring,
 runnable example, and the acceptance check below.
 
-### M1: Workspace skeleton, economic block value, slope-sector table, and precedence cones (Open pit)
+### M1: Workspace skeleton, precedence graph, economic block value, and slope-cone builder (Open pit)
 
-- **Scope**: initialize the Rust workspace (`crates/core`, `crates/pit`,
-  `crates/py`), `mise.toml`, `pyproject.toml`, and `python/mineplanning/`. Implement
-  block grid indexing, multi-destination economic block value and cut-off
-  functions, the shared `SlopeSectorTable` with cosine/linear/stepped azimuth
-  interpolation, and the bench-by-bench transitively reduced slope-cone
-  precedence builder.
+- **Scope**: initialize the Rust workspace (`crates/core`, `crates/solver`,
+  `crates/pit`, `crates/py`), `mise.toml`, `pyproject.toml`, and
+  `python/mineplanning/`. Implement the shared `PrecedenceGraph` with Tarjan's
+  strongly connected components cycle validator in `crates/solver`, block grid
+  indexing, multi-destination economic block value and cut-off functions, the
+  shared `SlopeSectorTable` with cosine/linear/stepped azimuth interpolation,
+  and the bench-by-bench transitively reduced slope-cone precedence builder.
 - **Acceptance check**: on a synthetic multi-domain block model, transitive
   reduction produces the exact same reachability closure as the unreduced dense
   cone while dropping redundant multi-bench arcs, azimuth interpolation wraps
@@ -161,11 +163,12 @@ runnable example, and the acceptance check below.
 
 ### M3: Hochbaum pseudoflow ultimate pit and warm-started nested shells (Open pit)
 
-- **Scope**: implement Hochbaum's pseudoflow maximum-closure solver (highest-
-  and lowest-label FIFO buckets and dual-thread race) with strict
-  minimal-closure tie-breaking at $\varepsilon = 10^{-9}\max(1, \max_i |w_i|)$,
-  and warm-started nested shell generation across increasing or decreasing
-  revenue factor sequences.
+- **Scope**: implement Hochbaum's pseudoflow maximum-closure solver in
+  `crates/solver` (highest- and lowest-label FIFO buckets and dual-thread race)
+  with strict minimal-closure tie-breaking at
+  $\varepsilon = 10^{-9}\max(1, \max_i |w_i|)$, and warm-started nested shell
+  generation in `crates/pit` across increasing or decreasing revenue factor
+  sequences.
 - **Acceptance check**: on 60 seeded 2D sections and a $4 \times 4 \times 3$ 3D
   block model, both pseudoflow label rules match the brute-force minimal
   maximum closure and an independent max-flow solution identically, zero-value
@@ -174,26 +177,30 @@ runnable example, and the acceptance check below.
   satisfy $\text{Pit}(\lambda_k) \subseteq \text{Pit}(\lambda_{k+1})$ and equal
   cold-start solves at every factor.
 
-### M4: Pillar conflict graph, stope selection, and stope/level reserves (Underground)
+### M4: In-house simplex, branch-and-bound, pillar conflict graph, stope selection, and reserves (Underground)
 
-- **Scope**: implement pairwise overlap and rib/sill/crown pillar distance
-  checks (`pillar` and `fill` modes), deterministic greedy maximal-clique
-  covering, connected-component decomposition, non-overlapping stope selection,
-  optional CVaR risk-aware selection over realisations, and exact
-  stope-and-level reserve tables using `wireframes` block fractions.
+- **Scope**: implement the pure-Rust revised dual simplex and branch-and-bound
+  MIP solver in `crates/solver` (with proven dual bound and reported optimality
+  gap, reusable by `minescheduling`); implement pairwise overlap and
+  rib/sill/crown pillar distance checks (`pillar` and `fill` modes),
+  deterministic greedy maximal-clique covering, connected-component
+  decomposition, exact non-overlapping stope selection via the in-house
+  branch-and-bound solver, optional CVaR risk-aware selection over realisations,
+  and exact stope-and-level reserve tables using `wireframes` block fractions.
 - **Acceptance check**: every selected stope pair respects minimum rib, sill,
   and crown pillar distances with zero forbidden overlaps; in single-level
-  pillar mode the clique selection matches both the 1D interval dynamic
-  programme and brute-force independent-set enumeration; and total selected
-  stope tonnes and contained metal equal the sum of exact block-fraction tonnes
-  and metal extracted from the input block model.
+  pillar mode the clique branch-and-bound selection matches both the 1D
+  interval dynamic programme and brute-force independent-set enumeration with
+  zero gap; and total selected stope tonnes and contained metal equal the sum of
+  exact block-fraction tonnes and metal extracted from the input block model.
 
 ### M5: Pushback selection with minimum mining width and pit reserves (Open pit)
 
 - **Scope**: implement pushback/phase partitioning from nested shells with
   precedence-closed cone filling, minimum mining floor width and minimum
-  pushback width enforcement, and reserve tables aggregated by bench, phase,
-  and destination.
+  pushback width enforcement (morphological opening with shrinking deferral and
+  optional per-bench minimum-width MIP via `crates/solver`), and reserve tables
+  aggregated by bench, phase, and destination.
 - **Acceptance check**: every phase is closed under all slope precedence arcs
   from earlier phases, every phase floor satisfies the declared minimum width
   opening check, and total ultimate-pit rock tonnes, ore tonnes, and contained
@@ -218,11 +225,12 @@ runnable example, and the acceptance check below.
 
 - **Scope**: implement the 2D time-parametrized wavefront offset and Clipper-style
   plan boolean kernel, bottom-up and top-down bench face and berm projection
-  from a shell or phase, haul ramp insertion with inside-edge gradient control,
-  single-lane bottom taper, and flat or graded switchbacks, string cleanup,
-  topography daylight clipping and constrained Delaunay triangulation via
-  `wireframes`, dump repose-cone projection, replayable design recipes, and
-  shell-versus-design reconciliation tables.
+  from a shell or phase (toes, crests, berms), spiral or switchback haul ramp
+  insertion with inside-edge gradient control and single-lane bottom taper,
+  string cleanup, pinned-string editing and recipe regeneration, closed
+  triangulated pit surface generation and topography daylight clipping via
+  `wireframes`, dump repose-cone projection, and shell-versus-design
+  reconciliation tables.
 - **Acceptance check**: on a synthetic pit shell with a spiral haul ramp, the
   design validator reports zero face-angle, berm-width, ramp-width,
   turn-radius, or inside-gradient violations; replaying the recorded recipe
@@ -246,24 +254,33 @@ runnable example, and the acceptance check below.
   point within `1e-6` on non-circular surfaces; and at $\lambda = 0$ the solver
   reproduces exact Bishop moment and Janbu force identities within `1e-7`.
 
-## Open decisions
+## Decisions
 
-Each decision below remains open and will be settled by a user interview (one
-question at a time, recommended answer first) before its milestone starts:
+Recorded from the owner interview of 2026-11-19:
 
-1. **Stope optimizer formulation** (settle before M2/M4): choose the candidate
-   generation and selection combination (section dynamic programming plus
-   clique-cover integer programming, 1D/2D dynamic programming approximations,
-   or heuristic local search) and the required exactness guarantees.
-2. **Whether an LP/MIP solver (`HiGHS`) may be a dependency** (settle before
-   M4/M5): decide whether `highs` may be linked for the stope conflict-clique
-   selection problem and the minimum-mining-width pushback assignment MIP, or
-   whether `mineplanning` must stay free of external C/C++ solver dependencies and
-   use an in-house branch-and-bound / Lagrangian solver.
-3. **Level of detail of ramp design** (settle before M6/M7): decide how far
-   automatic ramp and switchback layout goes (screening centreline and bench
-   footprint step-out versus full 3D roadbed triangulation, super-elevation,
-   drainage/bund offsets, and interactive pinned-vertex editing recipes).
+1. **In-house pure-Rust LP/MIP solver**: all linear and mixed-integer solvers
+   are built in-house in pure Rust. No HiGHS or other C/C++ solver dependency is
+   linked, keeping wheel builds free of a C/C++ toolchain.
+2. **Shared solver crates in `mineplanning`**: the shared optimization building
+   blocks (`PrecedenceGraph`, Hochbaum pseudoflow maximum-closure solver,
+   revised dual simplex LP solver, and branch-and-bound MIP solver) live in
+   this workspace (`mineplanning-core` and `mineplanning-solver`), are published
+   as Rust crates, and are reused by `minescheduling` at the Rust level only.
+   Each Python package stays standalone.
+3. **Stope optimizer formulation**: candidate stope shapes are generated per
+   section by dynamic programming over the stope coordinate framework (level,
+   strike span, dip, true mining width, wall continuity, and dilution skins),
+   and a non-overlapping, pillar-respecting subset is selected over the
+   clique-strengthened conflict graph by the in-house branch-and-bound solver
+   with a proven dual bound and reported optimality gap.
+4. **Full parametric pit and ramp design**: automatic pit design expands a
+   shell or phase bench by bench into toes, crests, berms, and a spiral or
+   switchback haul ramp of given width and inside-edge gradient, builds a
+   closed triangulated pit surface through `wireframes`, and records pinned
+   strings and design recipes that the user can edit and regenerate for
+   reserves and shell-versus-design reconciliation. Detailed road engineering
+   (super-elevation, drainage ditches, safety bunds, curve widening) is out of
+   scope.
 
 ## Performance
 
