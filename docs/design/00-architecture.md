@@ -86,7 +86,7 @@ Per the owner's 2026-11-19 decision, all optimization solvers in `mineplanning-s
 
 ### 3.1 Canonical Block Grid Convention (`mt.Geometry`, `mt.Grid`, `mt.BlockModel`)
 
-`mineplanning` adopts the family-wide `minetypes` grid convention fixed in `/home/user/Projects/cratongen/minetypes/docs/design/00-architecture.md`:
+`mineplanning` adopts the family-wide `minetypes` grid convention fixed in `../minetypes/docs/design/00-architecture.md`:
 - **`origin: (x0, y0, z0)` is the minimum corner of cell `(0, 0, 0)`** in world coordinates (the pivot point about which `rotation = (azimuth, dip, rake)` is applied).
 - **`size: (dx, dy, dz)`** $= (\Delta x, \Delta y, \Delta z) > 0$ in metres (or declared `length_unit`).
 - **`count: (nx, ny, nz)`** $= (n_x, n_y, n_z)$ with total parent cells $N = n_x n_y n_z$.
