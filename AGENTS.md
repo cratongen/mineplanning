@@ -4,11 +4,15 @@
 
 `mineplanning` (`import mineplanning as mp`) is a Rust-core, Python-exposed library for open-pit and underground
 mine planning, committed equally from the start. It has zero dependency on
-`boitata`. It accepts block models as NumPy arrays (from `boitata` or
-`orebodies`) and 3D solids, surfaces, and strings from `wireframes`, and it outputs
-pits, phases, bench-phase panels, stopes, and development layouts for the
-sibling scheduling library (`minescheduling`). The primary user is the author,
-and the library is published under the MIT license.
+`boitata`. It requires `minetypes` (`import minetypes as mt`), accepting block
+models (`mt.BlockModel`, `mt.Grid`, or raw NumPy arrays from `boitata` or
+`orebodies`), 3D solids and surfaces (`mt.Mesh`, operated on via `wireframes`),
+3D strings (`mt.Polylines`), and attribute tables (`mt.Table`), and it outputs
+pits, phases, bench-phase panels, stopes, development layouts, and reserve
+tables (`mt.Table`) for the sibling scheduling library (`minescheduling`).
+Operations on shared `minetypes` types are exposed as top-level functions in
+`mineplanning` rather than methods on `minetypes` classes. The primary user is
+the author, and the library is published under the MIT license.
 
 ## Commands
 
@@ -33,9 +37,11 @@ mise run compat     # wheel install check across pip, uv, pixi, and conda (plann
 Planned repository layout (arrives in Milestone 1):
 
 - `crates/` - Rust workspace (packages `mineplanning-<short>`):
-  - `core`: block grid views, economic functions, cut-off rules, slope-sector
-    table, reserve tables, memory sizing, and error types (published as a Rust
-    crate and reused by `minescheduling`).
+  - `core`: `minetypes` block grid views (origin at the minimum corner of cell
+    `(0, 0, 0)`, $x$ fastest, 3D arrays shaped `(nz, ny, nx)`), economic
+    functions, cut-off rules, slope-sector table, reserve tables (`mt.Table`),
+    memory sizing, and error types (published as a Rust crate and reused by
+    `minescheduling`).
   - `solver`: precedence graph (`PrecedenceGraph` with Tarjan's SCC cycle
     validation), Hochbaum pseudoflow maximum-closure solver, pure-Rust revised
     dual simplex LP solver, and pure-Rust branch-and-bound MIP solver (published
@@ -71,11 +77,13 @@ Planned repository layout (arrives in Milestone 1):
   check (for example: pseudoflow pit matches brute-force closure on a small
   model, nested shells are monotonic, and pit or stope tonnes and metal balance
   against the input block model).
-- Match `boitata`'s Python API style: flat top-level namespace, keyword-only
-  optional arguments, immutable value types with `to_json` / `from_json` and
-  `copyreg` pickle support, `.to_polars()` / `.to_pandas()` / `.to_pyarrow()`
-  on reserve tables, `plot` functions accepting `ax=None` and returning
-  `(fig, ax)`, `numpy` as the sole required runtime dependency, and
+- Match `boitata` and `minetypes` Python API style: flat top-level namespace
+  with operations on `minetypes` objects exposed as functions rather than
+  methods on those types, keyword-only optional arguments, immutable value types
+  with `to_json` / `from_json` and `copyreg` pickle support, `mt.Table` reserve
+  tables exposing `.to_polars()` / `.to_pandas()` / `.to_pyarrow()`, `plot`
+  functions accepting `ax=None` and returning `(fig, ax)`, `numpy` and
+  `minetypes` (`>=0.1,<0.2`) as the sole required runtime dependencies, and
   `matplotlib` gated behind `mineplanning[plot]`.
 - Results must not depend on thread count. Parallel reductions and racing
   solvers use deterministic tie-breaking and seeded per-index RNG streams.
@@ -113,8 +121,9 @@ Planned repository layout (arrives in Milestone 1):
 - Never add AI attribution or co-author trailers (`Co-Authored-By`, "Generated
   with Claude Code") to commits or PR descriptions.
 - Never use em dashes in prose, docstrings, comments, or commit messages.
-- Never add `boitata` as a build or runtime dependency; exchange block grids
-  through NumPy arrays and geometry through `wireframes`.
+- Never add `boitata` as a build or runtime dependency; exchange block models,
+  grids, meshes, strings, and tables through `minetypes` (and raw NumPy arrays)
+  and 3D mesh operations through `wireframes`.
 - Never hardcode fixed RAM ceilings on precedence graphs or stope pools.
 - Never silently clamp or auto-correct invalid geotechnical inputs (such as
   missing slope-sector tables, missing pillar widths, or negative denominator

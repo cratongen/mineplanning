@@ -4,32 +4,45 @@
 mine planning. Both mining methods are committed equally from the start and
 interleaved across the roadmap.
 
-## Standalone design and sibling interoperability
+## Shared types (`minetypes`) and sibling interoperability
 
-`mineplanning` is standalone and has zero dependency on `boitata`:
+`mineplanning` has zero dependency on `boitata` and exchanges spatial and tabular
+data across the `cratongen` family through the shared `minetypes` package
+(`import minetypes as mt`), while still accepting raw NumPy arrays at its boundaries:
 
-- **Block models and realisations**: passed in as NumPy arrays (compatible out
-  of the box with `boitata` block models and `orebodies` simulated realisations).
-- **Solids, surfaces, and strings**: read, constructed, sliced, and booleaned
-  through the sibling geometry library `wireframes` (`Mesh`, `Polylines`,
-  `PointSet`).
+- **Block models, grids, and realisations**: passed in as `mt.BlockModel` or
+  `mt.Grid` (or raw NumPy arrays, compatible out of the box with `boitata` and
+  `orebodies`). The canonical grid convention follows `minetypes`: `origin` is
+  the **minimum corner** of cell `(0, 0, 0)` (with `first_centroid = origin + 0.5 * size`
+  and `Grid.from_centroids(...)` available for centroid-origin inputs), 1D linear
+  index runs $x$ fastest (`p = ix + nx * (iy + ny * iz)`), and 3D C-contiguous
+  NumPy views have shape `(nz, ny, nx)`.
+- **Solids, surfaces, strings, and tables**: meshes (`mt.Mesh`), polylines and
+  polygons (`mt.Polylines`), and attribute/reserve tables (`mt.Table`) are
+  `minetypes` types. Operations on shared types are exposed as top-level
+  functions in `mineplanning` (and `wireframes` for 3D mesh booleans, clipping,
+  and block fractions) rather than as methods on `minetypes` classes.
 - **Scheduling handoff**: `mineplanning` computes spatial extraction geometries,
   precedence graphs, bench-phase panels, designed pit shells, underground stope
-  shapes, development centrelines, and reserve tables, and hands them to the
-  sibling scheduling library (`minescheduling`) for time-phased production
+  shapes, development centrelines, and `mt.Table` reserve tables, and hands them
+  to the sibling scheduling library (`minescheduling`) for time-phased production
   scheduling.
 
 ## Python API style
 
 Published as `mineplanning` and imported as `import mineplanning as mp`, the Python
-API follows `boitata`'s conventions:
+API follows the `cratongen` family conventions:
 
 - Flat top-level namespace backed by the compiled `mineplanning._mineplanning` extension
-  and typed with a complete `_mineplanning.pyi` stub.
+  and typed with a complete `_mineplanning.pyi` stub. Operations on `mt.BlockModel`,
+  `mt.Grid`, `mt.Mesh`, `mt.Polylines`, and `mt.Table` are exposed as functions
+  in `mineplanning` (`mp.evaluate_economics`, `mp.build_slope_precedence`,
+  `mp.solve_ultimate_pit`, `mp.design_pit`, and so on).
 - Immutable configuration, geometry, and result containers with `.with_*`
   methods, `to_json` / `from_json` serialization, and `copyreg` pickle support.
-- Tabular reserve and reconciliation reports exposing `.column_names` and
-  conversions via `.to_polars()`, `.to_pandas()`, and `.to_pyarrow()`.
+- Tabular reserve, rejection, and reconciliation reports returned as `mt.Table`
+  (exposing `.column_names`, zero-copy 1D NumPy columns, and conversions via
+  `.to_polars()`, `.to_pandas()`, and `.to_pyarrow()`).
 - Plotting functions in `mp.plot` accepting `ax=None` and returning
   `(fig, ax)`, datasets in `mp.datasets`, invariant helpers in
   `mp.checks`, and typed exceptions rooted at `MineplanningError`
@@ -38,13 +51,15 @@ API follows `boitata`'s conventions:
 ## Stack
 
 - **Core**: Rust workspace (`crates/core`, `crates/solver`, `crates/pit`,
-  `crates/stope`, `crates/design`, `crates/slope`, `crates/py`), parallelized on
-  CPU with `rayon` using deterministic reductions so results never depend on
-  thread count. `mineplanning-core` and `mineplanning-solver` are published as
-  Rust crates and reused by `minescheduling` at the Rust level only.
+  `crates/stope`, `crates/design`, `crates/slope`, `crates/py`) linking the
+  `minetypes` Rust layout crate and parallelized on CPU with `rayon` using
+  deterministic reductions so results never depend on thread count.
+  `mineplanning-core` and `mineplanning-solver` are published as Rust crates and
+  reused by `minescheduling` at the Rust level only.
 - **Bindings**: `pyo3` (`abi3-py311`) built with `maturin`.
-- **Runtime dependencies**: `numpy` is the sole required Python dependency;
-  `matplotlib` is an optional extra (`pip install "mineplanning[plot]"`).
+- **Runtime dependencies**: `numpy` and `minetypes` (`>=0.1,<0.2`) are the sole
+  required Python dependencies; `matplotlib` is an optional extra
+  (`pip install "mineplanning[plot]"`).
 - **Tooling and testing**: `mise` for task execution and toolchain pinning,
   `uv` for Python environments, `mkdocs` for documentation, `criterion` for
   benchmarks, and `proptest` for property tests.
@@ -106,12 +121,12 @@ API follows `boitata`'s conventions:
    main declines, level accesses (crosscuts), and footwall ore drives from
    portal to stope horizons, enforcing minimum curvature radius, maximum inside
    gradient, and geotechnical standoff from selected stopes, outputting
-   `wireframes.Polylines` centrelines and extruded tunnel `wireframes.Mesh` solids.
+   `mt.Polylines` centrelines and extruded tunnel `mt.Mesh` solids.
 3. **Reserves by stope and level**: exact solid-against-block-model fraction
    evaluation (via `wireframes`) for selected stopes, separating designed core
-   tonnes and metal from dilution skin tonnes and metal, aggregated by stope,
-   level, and structural domain, plus development advance metres by heading
-   type and level.
+   tonnes and metal from dilution skin tonnes and metal, aggregated as `mt.Table`
+   reports by stope, level, and structural domain, plus development advance
+   metres by heading type and level.
 
 ## Non-goals
 
@@ -135,11 +150,13 @@ runnable example, and the acceptance check below.
 
 - **Scope**: initialize the Rust workspace (`crates/core`, `crates/solver`,
   `crates/pit`, `crates/py`), `mise.toml`, `pyproject.toml`, and
-  `python/mineplanning/`. Implement the shared `PrecedenceGraph` with Tarjan's
-  strongly connected components cycle validator in `crates/solver`, block grid
-  indexing, multi-destination economic block value and cut-off functions, the
-  shared `SlopeSectorTable` with cosine/linear/stepped azimuth interpolation,
-  and the bench-by-bench transitively reduced slope-cone precedence builder.
+  `python/mineplanning/` wired to `minetypes`. Implement the shared
+  `PrecedenceGraph` with Tarjan's strongly connected components cycle validator
+  in `crates/solver`, `mt.Grid` / `mt.BlockModel` indexing (origin at minimum
+  corner of cell `(0, 0, 0)`, $x$ fastest, 3D arrays shaped `(nz, ny, nx)`),
+  multi-destination economic block value and cut-off functions, the shared
+  `SlopeSectorTable` with cosine/linear/stepped azimuth interpolation, and the
+  bench-by-bench transitively reduced slope-cone precedence builder.
 - **Acceptance check**: on a synthetic multi-domain block model, transitive
   reduction produces the exact same reachability closure as the unreduced dense
   cone while dropping redundant multi-bench arcs, azimuth interpolation wraps
@@ -213,13 +230,15 @@ runnable example, and the acceptance check below.
   `crates/design` (all six LSL/LSR/RSL/RSR/RLR/LRL words plus Chitsaz-LaValle
   low, medium, and high altitude gradient loops), decline chains through level
   access waypoints avoiding stope keep-out solids, level crosscuts, footwall
-  ore drives, `wireframes` string and tunnel-solid generation, and iterative
-  level-cost feedback into stope selection.
+  ore drives, `mt.Polylines` string and `mt.Mesh` tunnel-solid generation (via
+  `wireframes`), and iterative level-cost feedback into stope selection.
 - **Acceptance check**: across 400 seeded 3D start/end pose pairs, every generated
   decline and access centreline lands on the exact target pose and elevation,
   never exceeds curvature $1/R_{\min}$ or inside-edge gradient $g_{\max}$,
   maintains at least the declared standoff distance from all selected stope
-  solids, and has plan length equal to $\max(L_{\text{planar}}, |\Delta z|/g_{\max})$.
+  solids, and has plan length equal to $\max(L_{\text{planar}}, L^*)$ where
+  $L^*$ is the minimum grade-feasible plan length accounting for inside-edge
+  curvature scaling ($L^* = |\Delta z|/g_{\max}$ when tunnel width $W = 0$).
 
 ### M7: Parametric pit and dump design and shell-versus-design reconciliation (Open pit)
 
@@ -266,18 +285,26 @@ Recorded from the owner interview of 2026-11-19:
    revised dual simplex LP solver, and branch-and-bound MIP solver) live in
    this workspace (`mineplanning-core` and `mineplanning-solver`), are published
    as Rust crates, and are reused by `minescheduling` at the Rust level only.
-   Each Python package stays standalone.
-3. **Stope optimizer formulation**: candidate stope shapes are generated per
+   Neither Python package imports the other.
+3. **Required `minetypes` dependency and function-based operations**: block
+   models (`mt.BlockModel`, `mt.Grid`), meshes (`mt.Mesh`), 3D strings
+   (`mt.Polylines`), and tables (`mt.Table`) come from the shared `minetypes`
+   package (`minetypes >=0.1,<0.2`), while functions also accept raw NumPy
+   arrays. Grid origin is the minimum corner of cell `(0, 0, 0)`, 1D indexing
+   runs $x$ fastest, and 3D array views have shape `(nz, ny, nx)`. Operations
+   on shared `minetypes` objects are exposed as top-level functions in
+   `mineplanning` rather than methods on `minetypes` classes.
+4. **Stope optimizer formulation**: candidate stope shapes are generated per
    section by dynamic programming over the stope coordinate framework (level,
    strike span, dip, true mining width, wall continuity, and dilution skins),
    and a non-overlapping, pillar-respecting subset is selected over the
    clique-strengthened conflict graph by the in-house branch-and-bound solver
    with a proven dual bound and reported optimality gap.
-4. **Full parametric pit and ramp design**: automatic pit design expands a
+5. **Full parametric pit and ramp design**: automatic pit design expands a
    shell or phase bench by bench into toes, crests, berms, and a spiral or
    switchback haul ramp of given width and inside-edge gradient, builds a
-   closed triangulated pit surface through `wireframes`, and records pinned
-   strings and design recipes that the user can edit and regenerate for
+   closed triangulated pit surface (`mt.Mesh`) through `wireframes`, and records
+   pinned strings and design recipes that the user can edit and regenerate for
    reserves and shell-versus-design reconciliation. Detailed road engineering
    (super-elevation, drainage ditches, safety bunds, curve widening) is out of
    scope.
