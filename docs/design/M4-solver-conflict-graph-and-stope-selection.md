@@ -1,0 +1,309 @@
+# M4: In-House Simplex, Branch-and-Bound, Pillar Conflict Graph, Stope Selection, and Reserves
+
+## 1. Purpose and User-Facing Workflow
+
+Milestone 4 implements the pure-Rust LP and MIP engines in `crates/solver` (`mineplanning-solver`) required by the owner's 2026-11-19 decisions and completes the underground stope optimization workflow in `crates/stope` (`mineplanning-stope`):
+1. **In-house revised dual simplex LP solver (`SimplexSolver`) and branch-and-bound MIP solver (`BranchAndBoundSolver`)**: pure-Rust linear and mixed-integer solvers with sparse LU basis factorization, dual steepest-edge pricing, clique and bound tightening presolve, pseudocost/most-fractional branching, deterministic parallel tree search, a proven dual bound, and an always-reported optimality gap. Published in `mineplanning-solver` and reused at the Rust level by `minescheduling`.
+2. **Pillar conflict graph and deterministic maximal-clique cover (`build_pillar_conflicts`)**: checks pairwise 3D overlap and rib, sill/crown, and stope-substope pillar spacing in `"pillar"` (open stoping) or `"fill"` (backfilled primary/secondary) modes, then strengthens the pairwise conflict edges into a greedy maximal-clique cover $\mathcal{K}$.
+3. **Connected-component decomposition and exact / CVaR stope selection (`select_stopes`, `select_stopes_cvar`, `stope_cvar_frontier`)**: decomposes the conflict graph into independent connected components, solves each component via the in-house branch-and-bound solver (with optional level-opening access costs $C_\ell$ and Rockafellar-Uryasev lower-tail $\mathrm{CVaR}_\alpha$ over block-major streamed realisations), and traces the full Pareto frontier via the $\varepsilon$-constraint loop.
+4. **Exact stope-and-level reserve tables (`evaluate_stope_reserves`)**: builds closed 3D triangulated solids (`wireframes.Mesh`) for all selected stopes and their dilution skins, queries exact solid-against-block inclusion fractions $\phi_b \in [0, 1]$ via `wireframes`, and aggregates designed core versus dilution skin reserves by stope, level, and structural domain.
+
+## 2. Python API and Usage Sketch
+
+### 2.1 Signatures (`mineplanning._mineplanning.pyi`)
+
+```python
+from typing import Literal, Sequence
+import numpy as np
+from numpy.typing import NDArray
+from mineplanning import BlockGrid, EconomicModel, ReserveTable, StopeCandidatePool, StopeFramework, StopeRules
+
+class PillarRules:
+    def __init__(
+        self,
+        *,
+        mode: Literal["pillar", "fill"] = "pillar",
+        rib_pillar_m: float,
+        sill_pillar_m: float,
+        substope_pillar_m: float = 0.0,
+    ) -> None: ...
+    @property
+    def mode(self) -> str: ...
+    @property
+    def rib_pillar_m(self) -> float: ...
+    @property
+    def sill_pillar_m(self) -> float: ...
+    @property
+    def substope_pillar_m(self) -> float: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> PillarRules: ...
+
+class MipSettings:
+    def __init__(
+        self,
+        *,
+        rel_gap: float = 1e-4,
+        abs_gap: float = 1e-6,
+        time_limit_s: float = 600.0,
+        threads: int = 1,
+        seed: int = 42,
+    ) -> None: ...
+    @property
+    def rel_gap(self) -> float: ...
+    @property
+    def abs_gap(self) -> float: ...
+    @property
+    def time_limit_s(self) -> float: ...
+    @property
+    def threads(self) -> int: ...
+    @property
+    def seed(self) -> int: ...
+
+class MipReport:
+    @property
+    def status(self) -> Literal["optimal", "time_limit", "infeasible"]: ...
+    @property
+    def incumbent(self) -> float: ...
+    @property
+    def bound(self) -> float: ...
+    @property
+    def gap_abs(self) -> float: ...
+    @property
+    def gap_rel(self) -> float: ...
+    @property
+    def nodes_explored(self) -> int: ...
+    @property
+    def solve_time_s(self) -> float: ...
+
+class ConflictGraph:
+    @property
+    def candidate_ids(self) -> NDArray[np.uint32]: ...
+    @property
+    def edges(self) -> NDArray[np.uint32]: ...          # shape (E, 2)
+    @property
+    def cliques(self) -> tuple[NDArray[np.uint32], ...]: ...
+    @property
+    def n_components(self) -> int: ...
+
+class StopeSelectionResult:
+    @property
+    def selected_ids(self) -> NDArray[np.uint32]: ...
+    @property
+    def report(self) -> MipReport: ...
+    @property
+    def expected_value(self) -> float: ...
+    @property
+    def cvar(self) -> float | None: ...
+    @property
+    def by_stope(self) -> ReserveTable: ...
+    @property
+    def by_level(self) -> ReserveTable: ...
+    @property
+    def by_domain(self) -> ReserveTable: ...
+    def to_solids(self) -> tuple[object, ...]: ...      # tuple of wireframes.Mesh solids
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> StopeSelectionResult: ...
+
+def build_pillar_conflicts(
+    framework: StopeFramework,
+    pool: StopeCandidatePool,
+    pillars: PillarRules,
+) -> ConflictGraph: ...
+
+def select_stopes(
+    framework: StopeFramework,
+    rules: StopeRules,
+    pool: StopeCandidatePool,
+    conflicts: ConflictGraph,
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    grades: dict[str, NDArray[np.float64]],
+    *,
+    level_opening_costs: dict[int, float] | None = None,
+    mip: MipSettings | None = None,
+    exact_fractions: bool = True,
+) -> StopeSelectionResult: ...
+
+def select_stopes_cvar(
+    framework: StopeFramework,
+    rules: StopeRules,
+    pool: StopeCandidatePool,
+    conflicts: ConflictGraph,
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    grade_realisations: dict[str, NDArray[np.float64]],  # shape (S, N) or (N, S) block-major
+    *,
+    lambda_ev: float = 0.5,
+    alpha: float = 0.10,
+    probability_target: float = 0.0,
+    level_opening_costs: dict[int, float] | None = None,
+    mip: MipSettings | None = None,
+) -> StopeSelectionResult: ...
+```
+
+### 2.2 Short Usage Sketch
+
+```python
+import mineplanning as mp
+
+# Continuing from M2: fw, rules, econ, density, au_gpt, pool
+pillars = mp.PillarRules(mode="pillar", rib_pillar_m=4.0, sill_pillar_m=5.0)
+conflicts = mp.build_pillar_conflicts(fw, pool, pillars)
+
+sel = mp.select_stopes(
+    fw,
+    rules,
+    pool,
+    conflicts,
+    econ,
+    density,
+    {"au": au_gpt},
+    mip=mp.MipSettings(rel_gap=1e-4, time_limit_s=60.0, seed=42),
+)
+print(sel.report.status, sel.report.incumbent, sel.report.bound, sel.report.gap_rel)
+level_reserves = sel.by_level.to_polars()
+stope_meshes = sel.to_solids()  # tuple of wireframes.Mesh
+```
+
+## 3. Algorithms, Complexity, and Numerical Robustness
+
+### 3.1 In-House Pure-Rust Revised Dual Simplex Solver (`crates/solver/src/simplex.rs`)
+
+The LP solver solves standard-form problems in computational form with boxed variables:
+$$\max_{\mathbf{x}} \; \mathbf{c}^\top \mathbf{x} \quad \text{subject to} \quad A\mathbf{x} + \mathbf{s} = \mathbf{b}, \quad \mathbf{l} \le (\mathbf{x}, \mathbf{s}) \le \mathbf{u}$$
+where $A \in \mathbb{R}^{m \times n}$ is stored in compressed sparse column (CSC) and compressed sparse row (CSR) formats:
+1. **Equilibration scaling**: scale rows and columns by geometric-mean powers of two ($2^{k}$) so all non-zero matrix entries sit near $1.0$ without introducing binary mantissa rounding error during scaling.
+2. **Sparse LU basis factorization with Forrest-Tomlin updates**:
+   - Factorize the $m \times m$ basis matrix $B = L U$ using Markowitz pivot ordering with threshold pivoting ($|u_{kk}| \ge u_{\text{tol}} \max_{i} |u_{ik}|$, $u_{\text{tol}} = 0.1$) to bound fill-in and condition number.
+   - Maintain the basis factorization across simplex pivots using Forrest-Tomlin rank-1 updates, and refactorize from scratch every $60$ pivots or whenever the FTRAN/BTRAN residual $\|B\mathbf{d} - \mathbf{a}\|_\infty > 10^{-8}$.
+3. **Dual simplex phase I and phase II with Harris ratio test and steepest-edge pricing**:
+   - Dual simplex is the primary engine because adding clique rows or branching on variable bounds in branch-and-bound leaves the dual basis feasible and allows immediate warm-start without a Phase I reset.
+   - **Pricing**: maintain dual steepest-edge weights $\gamma_i = \|B^{-1} \mathbf{e}_i\|_2^2$ updated recursively at each pivot, selecting the leaving basic variable $i^* = \arg\max_i (\Delta_i^2 / \gamma_i)$ where $\Delta_i$ is the primal bound violation exceeding primal feasibility tolerance $\epsilon_p = 10^{-7}$.
+   - **Harris two-pass ratio test**: select the entering non-basic variable $j^*$ within dual feasibility tolerance $\epsilon_d = 10^{-7}$ that maximizes pivot magnitude $| \bar{a}_{i^* j} |$ within the expanded Harris dual step window, preventing tiny pivots and stalling.
+   - **Bound-flipping (long-step) dual simplex**: when non-basic variables have finite lower and upper bounds $[l_j, u_j]$ (as in binary $z_m \in [0, 1]$ and CVaR multipliers), flip variables across their bounds along the dual ray before taking the basis pivot.
+   - **Perturbation anti-cycling**: if objective improvement stalls for $50$ consecutive degenerate pivots, apply deterministic lexicographic dual cost perturbation $\tilde{c}_j = c_j - 10^{-10} \cdot \text{hash}(j)$ and remove the perturbation upon termination to verify exact unperturbed optimality.
+
+### 3.2 In-House Pure-Rust Branch-and-Bound MIP Solver (`crates/solver/src/bnb.rs`)
+
+Given an MIP with integer/binary variable subset $\mathcal{I} \subseteq \{0, \dots, n-1\}$ and closed contract settings `MipSettings { rel_gap, abs_gap, time_limit_s, threads, seed }`:
+1. **Presolve and clique strengthening**:
+   - Bound tightening, fixed-variable elimination, and duplicate clique absorption.
+2. **Root LP relaxation and cutting planes**:
+   - Solve the root LP via `SimplexSolver`.
+   - For set-packing / conflict rows, separate violated clique inequalities and Chvatal-Gomory / mixed-integer rounding cuts at the root node (up to 5 separation rounds) to tighten the root dual bound $U_{\text{root}}$.
+   - Notice that on single-level `pillar` mode stope selection, the point-clique matrix has the consecutive-ones property and is **totally unimodular (TU)**, so the root LP relaxation is already integral ($z_m^* \in \{0, 1\}$) with zero optimality gap.
+3. **Primal heuristics**:
+   - At the root and every $16$ search nodes, run a deterministic LP-guided greedy rounding heuristic (sorting fractional binary variables by descending $z_m^{\text{LP}} \cdot v_m$ and fixing $z_m = 1$ while propagating conflict-clique zeroes $z_n = 0$ for all $n \in K \ni m$), followed by 1-swap / 2-swap local search to improve the primal incumbent $L^*$.
+4. **Branching and node selection**:
+   - **Reliability pseudocost branching**: initialize variable up/down pseudocosts with strong branching on the top $8$ most-fractional variables at early depth, then branch on $j^* = \arg\max_{j \in \mathcal{I}} \bigl(0.8 \min(\Psi_j^-, \Psi_j^+) + 0.2 \max(\Psi_j^-, \Psi_j^+)\bigr)$, breaking ties by smallest variable index $j$.
+   - **Best-bound with diving search**: maintain a global priority queue of open nodes ordered by descending dual bound $U(\text{node})$ (ties broken by ascending node creation ID), diving down the child branch to warm-start the dual simplex basis in one FTRAN/BTRAN step before popping the highest-bound open node.
+5. **Termination and reported gap**:
+   - At any point, the proven global upper bound is $U^* = \max_{\text{open } q} U(q)$ (or $L^*$ when the queue is empty) and the incumbent is $L^*$.
+   - Absolute gap is $\text{gap}_{\text{abs}} = \max(0.0,\; U^* - L^*)$, and relative gap is $\text{gap}_{\text{rel}} = \text{gap}_{\text{abs}} / \max(10^{-12},\; |U^*|)$.
+   - Stop when $\text{gap}_{\text{rel}} \le \texttt{rel\_gap}$ or $\text{gap}_{\text{abs}} \le \texttt{abs\_gap}$ (`status = "optimal"`) or when elapsed time reaches `time_limit_s` (`status = "time_limit"`). Every solve returns `MipReport` with `incumbent`, `bound`, `gap_abs`, and `gap_rel`.
+
+### 3.3 Pillar Conflict Graph, Greedy Clique Cover, and Component Decomposition
+
+1. **Pairwise pillar distance $d_{mn}$**:
+   For two viable candidates $S_m, S_n$, let $d_{mn}$ be the minimum Euclidean distance between their mined envelopes (negative if their interiors overlap, $0$ if they share a boundary face without interior overlap, and $> 0$ if separated):
+   - Same level ($v_m = v_n$): compare against rib pillar width $W_{\text{rib}}$ (`rib_pillar_m`).
+   - Adjacent levels ($|v_m - v_n| = 1$): compare against sill/crown pillar width $W_{\text{sill}}$ (`sill_pillar_m`).
+   - Both `rib_pillar_m` and `sill_pillar_m` are required inputs on `PillarRules` ($> 0$ in `"pillar"` mode; $\ge 0$ in `"fill"` mode).
+   - Two candidates conflict if and only if:
+     $$\text{conflict}(m, n) \iff d_{mn} < 0 \;\lor\; (0 < d_{mn} < W_p) \;\lor\; (d_{mn} = 0 \land \text{mode} = \texttt{"pillar"})$$
+     In `"fill"` mode, touching shapes ($d_{mn} = 0$) are compatible because primary stopes are backfilled before adjacent secondary stopes are mined, while thin unmineable rock slivers ($0 < d_{mn} < W_p$) remain forbidden.
+2. **Deterministic greedy maximal-clique cover**:
+   - Sort conflict edges $(m, n)$ lexicographically by `(min(m, n), max(m, n))`.
+   - Mark all edges uncovered. Iterate through the sorted edges: for each uncovered edge $(u, v)$, initialize clique $K = \{u, v\}$, find all common conflict neighbours $C = N(u) \cap N(v)$, sort $C$ by descending degree in the conflict graph (ties broken by ascending node ID), and greedily add each $w \in C$ that is adjacent to every current member of $K$. Mark all edges inside $K \times K$ covered.
+   - Remove any clique $K$ that is a subset of another generated clique $K'$.
+3. **Exact three-step reduction and decomposition**:
+   - **Step 1 (Value filter)**: drop any candidate with $v_m \le 0$.
+   - **Step 2 (Connected components)**: build the undirected graph whose edges are the conflict edges plus (when `level_opening_costs` is active) edges coupling candidates on the same level $\ell$. Partition into connected components $C_1, \dots, C_r$ via breadth-first search.
+   - **Step 3 (Per-component MIP)**: solve each component independently with `BranchAndBoundSolver`:
+     $$\max_{z, y} \sum_{m \in C_a} v_m z_m - \sum_{\ell \in L(C_a)} C_\ell y_\ell \quad \text{s.t.} \quad \sum_{m \in K} z_m \le 1 \;\; \forall K \in \mathcal{K}(C_a), \quad z_m \le y_{\ell(m)}, \quad z_m, y_\ell \in \{0, 1\}$$
+     Sum the component incumbents and component dual bounds to form the global incumbent and global dual bound. Candidates not selected receive `RejectReason::LostInSelection { winner }` naming the highest-value selected neighbour in their conflict clique.
+
+### 3.4 CVaR Risk-Aware Stope Selection and $\varepsilon$-Constraint Frontier
+
+Over $S$ realisations streamed in block-major chunks (`grade_realisations`):
+1. Evaluate $v_{m,s}$ for each viable candidate $m \in \{1, \dots, M\}$ and scenario $s \in \{1, \dots, S\}$ in one block-major matrix-vector pass $V = \Phi G$ requiring $O(\text{nnz}(\Phi) + M S)$ memory.
+2. If `probability_target` $> 0$, reject any candidate whose pass fraction across the $S$ scenarios is below `probability_target` with `RejectReason::ProbabilityTargetFailed`.
+3. Solve the Rockafellar-Uryasev (2000) linear MIP with binary $z_m \in \{0, 1\}$, free VaR variable $\eta \in \mathbb{R}$, and shortfall variables $u_s \ge 0$:
+   $$\max_{z, \eta, u} \; \lambda \frac{1}{S} \sum_{s=1}^S V_s(z) + (1 - \lambda)\left(\eta - \frac{1}{\alpha S} \sum_{s=1}^S u_s\right)$$
+   $$\text{s.t.} \quad \sum_{m \in K} z_m \le 1 \;\; \forall K \in \mathcal{K}, \quad V_s(z) = \sum_{m=1}^M v_{m,s} z_m, \quad u_s + V_s(z) - \eta \ge 0 \;\; \forall s, \quad u_s \ge 0$$
+4. For the Pareto trade-off report (`stope_cvar_frontier`), run the $\varepsilon$-constraint loop (up to 25 points): maximize expected value $\frac{1}{S}\sum_s V_s(z)$ subject to $\eta - \frac{1}{\alpha S}\sum_s u_s \ge \varepsilon_q$, incrementing $\varepsilon_{q+1} = \mathrm{CVaR}_\alpha(z^{(q)}) + 10^{-3} \Delta_{\mathrm{CVaR}}$, which recovers unsupported non-dominated binary solutions that a linear $\lambda$ sweep misses.
+
+### 3.5 Exact Solid-Block Fraction Reserves (`wireframes` Integration)
+
+For every selected stope $m$, `crates/stope` builds two closed 3D triangulated `wireframes.Mesh` solids: the designed core solid $S_m^{\text{core}}$ and the full diluted solid $S_m^{\text{diluted}}$, by lofting the section wall quadrilaterals $[f_k, h_k] \times [v_{\text{floor}}, v_{\text{roof}}]$ across sections $k = u_{\text{start}} \dots u_{\text{end}}$ and capping the ends. Calling `wireframes_query::block_fractions(&mesh, &grid)` (analytic clamped-column divergence integration) returns exact block fractions $\phi_b^{\text{core}}$ and $\phi_b^{\text{diluted}} \in [0, 1]$, with skin fraction $\phi_b^{\text{skin}} = \phi_b^{\text{diluted}} - \phi_b^{\text{core}} \ge 0$.
+
+## 4. Data Structures and Rust Crate / Module Layout
+
+```text
+crates/
+├── solver/
+│   └── src/
+│       ├── lib.rs
+│       ├── graph.rs        # PrecedenceGraph (M1)
+│       ├── pseudoflow.rs   # PseudoflowWorkspace (M3)
+│       ├── lu.rs           # Sparse LU factorization with Markowitz pivoting & Forrest-Tomlin update
+│       ├── simplex.rs      # SimplexSolver, LpModel, LpSolution, dual steepest-edge, Harris ratio
+│       └── bnb.rs          # BranchAndBoundSolver, MipModel, MipSettings, MipReport, clique cuts
+└── stope/
+    └── src/
+        ├── lib.rs
+        ├── framework.rs    # (M2)
+        ├── rules.rs        # (M2)
+        ├── dilution.rs     # (M2)
+        ├── section_dp.rs   # (M2)
+        ├── conflict.rs     # PillarRules, ConflictGraph, greedy maximal-clique cover, components
+        ├── select.rs       # select_stopes, select_stopes_cvar, epsilon-constraint frontier
+        └── reserves.rs     # wireframes lofted stope solids, exact block-fraction reserve tables
+```
+
+## 5. Acceptance Tests and Mass/Metal Balance Assertions
+
+Test file: `python/tests/test_m4_stope_selection_and_solver.py`
+
+1. **`test_single_level_pillar_mode_matches_1d_dp_and_brute_force_with_zero_gap`**:
+   - On 20 seeded single-level strike instances (`seed=202604`) with 15 to 25 overlapping stope candidates and rib pillar $W_{\text{rib}} = 4.0$ m:
+     - Assert the point-clique constraint matrix has the consecutive-ones property.
+     - Assert `select_stopes` solves at the root LP relaxation (`report.nodes_explored <= 1`, `report.gap_abs < 1e-9`) and matches both the 1D weighted-interval dynamic programme and exhaustive independent-set enumeration to $10^{-11}$, while edge-only LP relaxation admits fractional $z = 0.5$ triangles with strictly larger LP objective.
+2. **`test_fill_mode_counterexample_and_multi_level_pillar_compliance`**:
+   - Construct the 3-shape `"fill"` mode counterexample where shapes 1 and 3 touch ($d_{13} = 0$, compatible in `"fill"` mode) while shape 2 sits separated from 3 by $0 < d_{23} < W_{\text{rib}}$ (incompatible thin sliver). Assert the 1D prefix DP fails by picking an invalid pair, whereas `select_stopes` with `BranchAndBoundSolver` returns the exact valid optimum.
+   - Across a 3-level $\times$ 10-section 3D model, assert every selected stope pair $(m, n)$ satisfies $d_{mn} \ge W_{\text{rib}}$ on the same level and $d_{mn} \ge W_{\text{sill}}$ on adjacent levels with zero forbidden overlaps.
+3. **`test_component_decomposition_and_cvar_frontier`**:
+   - On 40 seeded multi-component conflict graphs (with and without `level_opening_costs`), assert component-wise selection equals whole-graph MIP selection and brute-force enumeration to $10^{-11}$.
+   - On a 6-shape, 30-realisation stochastic instance, assert `select_stopes_cvar` with $\lambda = 1.0$ matches expected-value selection, $S = 1$ matches deterministic selection for any $\lambda \in [0, 1]$, $\lambda = 0.0$ selects the low-variance stope combination maximizing the worst-$10\%$ tail mean, and the $\varepsilon$-constraint frontier finds all 3 non-dominated points (including the unsupported middle point missed by a 101-point $\lambda$ sweep).
+4. **`test_exact_block_fraction_stope_reserves_mass_metal_balance`**:
+   - **Mass and metal balance assertion**: for the selected stope set on the 3-level 3D block model:
+     - Since selected stopes have pairwise disjoint diluted solids ($d_{mn} \ge 0$), their block inclusion fractions satisfy $\sum_{m \in \text{selected}} \phi_{m,b}^{\text{diluted}} \le 1.0 + 10^{-12}$ for every block $b$.
+     - Total selected designed tonnes plus skin tonnes equals total diluted tonnes:
+       $$\sum_m T_m^{\text{designed}} + \sum_m T_m^{\text{skins}} = \sum_m T_m^{\text{diluted}} = \sum_{b=0}^{N-1} \left(\sum_{m \in \text{selected}} \phi_{m,b}^{\text{diluted}}\right) \rho_b V_b$$
+       within $10^{-11}$ relative tolerance.
+     - Total selected contained metal in `sel.by_stope`, `sel.by_level`, and `sel.by_domain` all sum to the exact block-fraction metal sum $\sum_{b} \left(\sum_{m} \phi_{m,b}^{\text{diluted}}\right) \rho_b V_b g_b$ within $10^{-11}$ relative tolerance.
+
+## 6. Published Benchmark Problems and References
+
+1. **Clique Formulation for Stope Envelope Optimization and Interval Graphs**:
+   - Fulkerson, D. R., and Gross, O. A. (1965). Incidence matrices and interval graphs. *Pacific Journal of Mathematics*, 15(3), 835-855.
+   - Grieco, N., and Dimitrakopoulos, R. (2007). Managing grade risk in stope design optimisation: probabilistic mathematical programming model and application in sublevel stoping. *Mining Technology (Transactions of the Institutions of Mining and Metallurgy: Section A)*, 116(2), 49-57.
+   - Bootsma, M. T., Alford, C., and Brazil, M. (2018). Stope layout optimization using dynamic programming and integer programming (to verify exact venue and year).
+2. **CVaR Linear Programming Formulation**:
+   - Rockafellar, R. T., and Uryasev, S. (2000). Optimization of conditional value-at-risk. *Journal of Risk*, 2(3), 21-41.
+3. **Dual Simplex and Forrest-Tomlin Sparse LU Updates**:
+   - Forrest, J. J. H., and Tomlin, J. A. (1972). Updated triangular factors of the basis to maintain sparsity in the product form simplex method. *Mathematical Programming*, 2(1), 263-278.
+   - Harris, P. M. J. (1973). Pivot selection methods of the Devex LP code. *Mathematical Programming*, 5(1), 1-28.
+   - Forrest, J. J. H., and Goldfarb, D. (1992). Steepest-edge simplex algorithms for linear programming. *Mathematical Programming*, 57(1), 341-374.
+
+## 7. Risks and What Is Deliberately Left Out
+
+### 7.1 Risks and Mitigations
+- **In-house MIP performance on dense conflict graphs**: without clique strengthening, pairwise conflict edge LPs have weak $0.5$ relaxations on odd cycles and cause combinatorial branching blow-up. Mitigation: greedy maximal-clique covering turns every local overlap cluster into a single set-packing row $\sum_{m \in K} z_m \le 1$, making single-level subproblems totally unimodular and reducing multi-level branch-and-bound trees to a handful of nodes, while connected-component decomposition splits independent lenses and levels into separate tiny MIPs.
+- **Degeneracy cycling in dual simplex on set-packing LPs**: set-packing constraints have many tied zero reduced costs. Mitigation: Harris two-pass ratio test combined with deterministic lexicographic cost perturbation after $50$ stalled pivots prevents cycling.
+
+### 7.2 Deliberately Left Out
+- **External C/C++ LP/MIP solvers (HiGHS, CBC, GLPK, CPLEX, Gurobi)**: excluded by the owner's 2026-11-19 decision so the entire workspace remains 100% pure Rust with no C/C++ build step.
+- **Heuristic-only stope selection without a dual bound**: every stope selection run solves the clique MIP and reports `incumbent`, `bound`, and `gap_rel`.
