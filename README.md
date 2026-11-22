@@ -4,29 +4,37 @@
 mine planning. Both mining methods are committed equally from the start and
 interleaved across the roadmap.
 
-## Shared types (`minetypes`) and sibling interoperability
+## Protocol handoff
 
-`mineplanning` has zero dependency on `boitata` and exchanges spatial and tabular
-data across the `cratongen` family through the shared `minetypes` package
-(`import minetypes as mt`), while still accepting raw NumPy arrays at its boundaries:
+`mineplanning` has zero dependency on `boitata`. It exchanges block models,
+meshes, strings, and tables with the rest of the `cratongen` family through the
+`__minetypes__` protocol and through NumPy arrays.
 
-- **Block models, grids, and realisations**: passed in as `mt.BlockModel` or
-  `mt.Grid` (or raw NumPy arrays, compatible out of the box with `boitata` and
-  `orebodies`). The canonical grid convention follows `minetypes`: `origin` is
-  the **minimum corner** of cell `(0, 0, 0)` (with `first_centroid = origin + 0.5 * size`
-  and `Grid.from_centroids(...)` available for centroid-origin inputs), 1D linear
-  index runs $x$ fastest (`p = ix + nx * (iy + ny * iz)`), and 3D C-contiguous
-  NumPy views have shape `(nz, ny, nx)`.
-- **Solids, surfaces, strings, and tables**: meshes (`mt.Mesh`), polylines and
-  polygons (`mt.Polylines`), and attribute/reserve tables (`mt.Table`) are
-  `minetypes` types. Operations on shared types are exposed as top-level
-  functions in `mineplanning` (and `wireframes` for 3D mesh booleans, clipping,
-  and block fractions) rather than as methods on `minetypes` classes.
+`numpy` is the only required Python dependency.
+
+`minetypes` is the written spec of that protocol and an optional reference implementation.
+
+- **Block models and grids**: any object whose `__minetypes__()` dict has
+  `"kind": "block_model"`, or NumPy arrays (`origin`, `size`, `count`, and the
+  column arrays). The same call accepts a `"kind": "grid"` object plus those
+  columns. Objects from `boitata` and `orebodies` qualify when they implement
+  the protocol. The grid rule is the protocol rule in the `minetypes` spec,
+  section 3.3: `origin` is the **minimum corner** of cell `(0, 0, 0)`,
+  `first_centroid = origin + 0.5 * size`, the linear index runs $x$ fastest
+  (`p = ix + nx * (iy + ny * iz)`), and 3D C-contiguous views have shape
+  `(nz, ny, nx)`. A caller who stored the first centroid subtracts half a cell
+  from `origin`. The optional reference implementation exposes
+  `Grid.from_centroids` for that shift.
+- **Solids, surfaces, strings, and tables**: this library returns objects whose
+  protocol kinds are `mesh`, `polylines`, and `table`. Mesh booleans, clipping,
+  and block fractions are top-level functions (`wireframes` or `mineplanning`).
+  Tables also expose `__arrow_c_stream__`.
 - **Scheduling handoff**: `mineplanning` computes spatial extraction geometries,
   precedence graphs, bench-phase panels, designed pit shells, underground stope
-  shapes, development centrelines, and `mt.Table` reserve tables, and hands them
-  to the sibling scheduling library (`minescheduling`) for time-phased production
-  scheduling.
+  shapes, development centrelines, and `table` reserve reports, and hands them
+  to `minescheduling`. The two Python packages do not import each other.
+  `minescheduling` depends on the Rust crates `mineplanning-core` and
+  `mineplanning-solver`. That sharing is a Rust crate dependency.
 
 ## Python API style
 
@@ -34,15 +42,15 @@ Published as `mineplanning` and imported as `import mineplanning as mp`, the Pyt
 API follows the `cratongen` family conventions:
 
 - Flat top-level namespace backed by the compiled `mineplanning._mineplanning` extension
-  and typed with a complete `_mineplanning.pyi` stub. Operations on `mt.BlockModel`,
-  `mt.Grid`, `mt.Mesh`, `mt.Polylines`, and `mt.Table` are exposed as functions
-  in `mineplanning` (`mp.evaluate_economics`, `mp.build_slope_precedence`,
-  `mp.solve_ultimate_pit`, `mp.design_pit`, and so on).
+  and typed with a complete `_mineplanning.pyi` stub. `mp.evaluate_economics`,
+  `mp.build_slope_precedence`, `mp.solve_ultimate_pit`, `mp.design_pit`, and the
+  other entry points are functions. Each one accepts a `block_model` protocol
+  object or NumPy arrays.
 - Immutable configuration, geometry, and result containers with `.with_*`
   methods, `to_json` / `from_json` serialization, and `copyreg` pickle support.
-- Tabular reserve, rejection, and reconciliation reports returned as `mt.Table`
-  (exposing `.column_names`, zero-copy 1D NumPy columns, and conversions via
-  `.to_polars()`, `.to_pandas()`, and `.to_pyarrow()`).
+- Tabular reserve, rejection, and reconciliation reports are protocol `table`
+  objects (`.column_names`, 1D NumPy columns, `__arrow_c_stream__`, and
+  `.to_polars()`, `.to_pandas()`, `.to_pyarrow()`).
 - Plotting functions in `mp.plot` accepting `ax=None` and returning
   `(fig, ax)`, datasets in `mp.datasets`, invariant helpers in
   `mp.checks`, and typed exceptions rooted at `MineplanningError`
@@ -51,15 +59,15 @@ API follows the `cratongen` family conventions:
 ## Stack
 
 - **Core**: Rust workspace (`crates/core`, `crates/solver`, `crates/pit`,
-  `crates/stope`, `crates/design`, `crates/slope`, `crates/py`) linking the
-  `minetypes` Rust layout crate and parallelized on CPU with `rayon` using
-  deterministic reductions so results never depend on thread count.
-  `mineplanning-core` and `mineplanning-solver` are published as Rust crates and
-  reused by `minescheduling` at the Rust level only.
+  `crates/stope`, `crates/design`, `crates/slope`, `crates/py`), parallelized
+  on CPU with `rayon` using deterministic reductions so results do not depend
+  on thread count. `mineplanning-core` and `mineplanning-solver` are published
+  as Rust crates. `minescheduling` depends on those two crates. That dependency
+  is Rust only. The `pyo3` layer reads protocol arrays with `PyReadonlyArray`.
+  Linking the `minetypes` Rust crate for those views is optional.
 - **Bindings**: `pyo3` (`abi3-py311`) built with `maturin`.
-- **Runtime dependencies**: `numpy` and `minetypes` (`>=0.1,<0.2`) are the sole
-  required Python dependencies; `matplotlib` is an optional extra
-  (`pip install "mineplanning[plot]"`).
+- **Runtime dependencies**: `numpy` is the only required Python dependency.
+  `matplotlib` is an optional extra (`pip install "mineplanning[plot]"`).
 - **Tooling and testing**: `mise` for task execution and toolchain pinning,
   `uv` for Python environments, `mkdocs` for documentation, `criterion` for
   benchmarks, and `proptest` for property tests.
@@ -121,11 +129,11 @@ API follows the `cratongen` family conventions:
    main declines, level accesses (crosscuts), and footwall ore drives from
    portal to stope horizons, enforcing minimum curvature radius, maximum inside
    gradient, and geotechnical standoff from selected stopes, outputting
-   `mt.Polylines` centrelines and extruded tunnel `mt.Mesh` solids.
+   protocol `polylines` centrelines and extruded tunnel `mesh` solids.
 3. **Reserves by stope and level**: exact solid-against-block-model fraction
    evaluation (via `wireframes`) for selected stopes, separating designed core
-   tonnes and metal from dilution skin tonnes and metal, aggregated as `mt.Table`
-   reports by stope, level, and structural domain, plus development advance
+   tonnes and metal from dilution skin tonnes and metal, aggregated as protocol
+   `table` reports by stope, level, and structural domain, plus development advance
    metres by heading type and level.
 
 ## Non-goals
@@ -150,9 +158,9 @@ runnable example, and the acceptance check below.
 
 - **Scope**: initialize the Rust workspace (`crates/core`, `crates/solver`,
   `crates/pit`, `crates/py`), `mise.toml`, `pyproject.toml`, and
-  `python/mineplanning/` wired to `minetypes`. Implement the shared
+  `python/mineplanning/` wired to the protocol readers. Implement the shared
   `PrecedenceGraph` with Tarjan's strongly connected components cycle validator
-  in `crates/solver`, `mt.Grid` / `mt.BlockModel` indexing (origin at minimum
+  in `crates/solver`, `block_model` and `grid` indexing (origin at the minimum
   corner of cell `(0, 0, 0)`, $x$ fastest, 3D arrays shaped `(nz, ny, nx)`),
   multi-destination economic block value and cut-off functions, the shared
   `SlopeSectorTable` with cosine/linear/stepped azimuth interpolation, and the
@@ -230,7 +238,7 @@ runnable example, and the acceptance check below.
   `crates/design` (all six LSL/LSR/RSL/RSR/RLR/LRL words plus Chitsaz-LaValle
   low, medium, and high altitude gradient loops), decline chains through level
   access waypoints avoiding stope keep-out solids, level crosscuts, footwall
-  ore drives, `mt.Polylines` string and `mt.Mesh` tunnel-solid generation (via
+  ore drives, protocol `polylines` strings and `mesh` tunnel solids (via
   `wireframes`), and iterative level-cost feedback into stope selection.
 - **Acceptance check**: across 400 seeded 3D start/end pose pairs, every generated
   decline and access centreline lands on the exact target pose and elevation,
@@ -286,14 +294,15 @@ Recorded from the owner interview of 2026-11-19:
    this workspace (`mineplanning-core` and `mineplanning-solver`), are published
    as Rust crates, and are reused by `minescheduling` at the Rust level only.
    Neither Python package imports the other.
-3. **Required `minetypes` dependency and function-based operations**: block
-   models (`mt.BlockModel`, `mt.Grid`), meshes (`mt.Mesh`), 3D strings
-   (`mt.Polylines`), and tables (`mt.Table`) come from the shared `minetypes`
-   package (`minetypes >=0.1,<0.2`), while functions also accept raw NumPy
-   arrays. Grid origin is the minimum corner of cell `(0, 0, 0)`, 1D indexing
-   runs $x$ fastest, and 3D array views have shape `(nz, ny, nx)`. Operations
-   on shared `minetypes` objects are exposed as top-level functions in
-   `mineplanning` rather than methods on `minetypes` classes.
+3. **Protocol, with `minetypes` as the optional spec (2026-11-22)**: this
+   replaces item 3 of the 2026-11-19 decisions. Functions accept any
+   `block_model` protocol object or NumPy arrays and return protocol kinds
+   `table`, `mesh`, and `polylines`. The grid rule from review C1 is a protocol
+   rule (`minetypes` spec, section 3.3): `origin` is the minimum corner of cell
+   `(0, 0, 0)`, 1D indexing runs $x$ fastest, and 3D array views have shape
+   `(nz, ny, nx)`. `minetypes` is that written spec and an optional reference
+   implementation. `numpy` is the only required Python dependency. Operations
+   are top-level functions in `mineplanning`.
 4. **Stope optimizer formulation**: candidate stope shapes are generated per
    section by dynamic programming over the stope coordinate framework (level,
    strike span, dip, true mining width, wall continuity, and dilution skins),
@@ -303,7 +312,7 @@ Recorded from the owner interview of 2026-11-19:
 5. **Full parametric pit and ramp design**: automatic pit design expands a
    shell or phase bench by bench into toes, crests, berms, and a spiral or
    switchback haul ramp of given width and inside-edge gradient, builds a
-   closed triangulated pit surface (`mt.Mesh`) through `wireframes`, and records
+   closed triangulated pit surface (protocol kind `mesh`) through `wireframes`, and records
    pinned strings and design recipes that the user can edit and regenerate for
    reserves and shell-versus-design reconciliation. Detailed road engineering
    (super-elevation, drainage ditches, safety bunds, curve widening) is out of

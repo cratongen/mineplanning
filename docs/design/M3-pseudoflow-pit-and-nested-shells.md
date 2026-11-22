@@ -15,10 +15,14 @@ Because `mineplanning-solver` is shared with `minescheduling` at the Rust level,
 
 ```python
 from typing import Literal, Mapping, Sequence
-import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
 from mineplanning import EconomicModel, PrecedenceGraph
+
+# BlockModel: any __minetypes__ object with kind "block_model", or NumPy arrays.
+# Grid: kind "grid", or origin, size, and count arrays.
+# Table: a value this library returns (kind "table").
+# minetypes is the optional reference spec for the dict.
 
 class SolveRecord:
     @property
@@ -49,7 +53,7 @@ class PitResult:
     def destination_idx(self) -> NDArray[np.int32]: ...
     @property
     def record(self) -> SolveRecord: ...
-    def to_table(self) -> mt.Table: ...
+    def to_table(self) -> Table: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> PitResult: ...
@@ -61,7 +65,7 @@ class NestedShellsResult:
     def shells(self) -> tuple[PitResult, ...]: ...
     @property
     def shell_of_block(self) -> NDArray[np.int32]: ...  # 0..m-1 index of first shell containing block, -1 if unmined
-    def to_table(self) -> mt.Table: ...
+    def to_table(self) -> Table: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> NestedShellsResult: ...
@@ -74,7 +78,7 @@ def pseudoflow_max_closure(
 ) -> tuple[NDArray[np.bool_], float, SolveRecord]: ...
 
 def solve_ultimate_pit(
-    model: mt.BlockModel | mt.Grid | mt.Geometry,
+    model: BlockModel | Grid,
     graph: PrecedenceGraph,
     econ: EconomicModel,
     density: NDArray[np.float64] | str = "density",
@@ -85,7 +89,7 @@ def solve_ultimate_pit(
 ) -> PitResult: ...
 
 def solve_nested_shells(
-    model: mt.BlockModel | mt.Grid | mt.Geometry,
+    model: BlockModel | Grid,
     graph: PrecedenceGraph,
     econ: EconomicModel,
     density: NDArray[np.float64] | str = "density",

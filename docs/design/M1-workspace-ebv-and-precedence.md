@@ -2,13 +2,13 @@
 
 ## 1. Purpose and User-Facing Workflow
 
-Milestone 1 establishes the `mineplanning` workspace (`crates/core`, `crates/solver`, `crates/pit`, `crates/py`), the `mise.toml` toolchain tasks, the `minetypes` integration, and the foundational open-pit inputs:
-1. **`minetypes` block model and grid views (`mt.BlockModel`, `mt.Grid`, `mt.Geometry`)**: regular 3D block model geometry and indexing without `boitata` dependencies, following the canonical family convention (`origin` at the minimum corner of cell `(0, 0, 0)`, $x$ fastest linear index `p = ix + nx * (iy + ny * iz)`, 3D arrays shaped `(nz, ny, nx)`). `mp.BlockGrid` is a type alias / adapter for `mt.Geometry` / `mt.Grid`.
-2. **`EconomicModel`, `Destination`, and `evaluate_economics`**: on-the-fly multi-destination economic block value (EBV) and cut-off grade evaluation (breakeven and marginal cut-offs) directly from `mt.BlockModel` / `mt.Grid` (or raw grade and density arrays) at any revenue factor $\lambda$.
+Milestone 1 establishes the `mineplanning` workspace (`crates/core`, `crates/solver`, `crates/pit`, `crates/py`), the `mise.toml` toolchain tasks, the protocol readers, and the foundational open-pit inputs:
+1. **`block_model` and `grid` protocol inputs**: regular 3D block model geometry and indexing with no `boitata` dependency, following the protocol grid rule (`origin` at the minimum corner of cell `(0, 0, 0)`, $x$ fastest linear index `p = ix + nx * (iy + ny * iz)`, 3D arrays shaped `(nz, ny, nx)`). The same fields arrive as NumPy arrays.
+2. **`EconomicModel`, `Destination`, and `evaluate_economics`**: on-the-fly multi-destination economic block value (EBV) and cut-off grade evaluation (breakeven and marginal cut-offs) from any `block_model` protocol object or from raw grade and density arrays, at any revenue factor $\lambda$.
 3. **`SlopeSectorTable`**: the shared geotechnical domain-by-azimuth slope table with cosine, linear, or stepped azimuth interpolation, used identically by the M1 precedence builder and the M7 parametric pit designer.
 4. **`PrecedenceGraph` and `build_slope_precedence`**: bench-by-bench transitively reduced slope-cone precedence generation with conservative domain-contact splitting and Tarjan's strongly connected components (SCC) cycle verification.
 
-In a typical workflow, the planner loads or constructs an `mt.BlockModel` (or `mt.Grid`), constructs a `SlopeSectorTable` from geotechnical domain studies, builds a transitively reduced `PrecedenceGraph` via `mp.build_slope_precedence`, and defines an `EconomicModel` with mill, leach, and waste destinations ready for ultimate pit and nested shell optimization in M3 or direct handoff to `minescheduling`.
+In a typical workflow, the planner passes a `block_model` protocol object or NumPy arrays, constructs a `SlopeSectorTable` from geotechnical domain studies, builds a transitively reduced `PrecedenceGraph` via `mp.build_slope_precedence`, and defines an `EconomicModel` with mill, leach, and waste destinations ready for ultimate pit and nested shell optimization in M3 or direct handoff to `minescheduling`.
 
 ## 2. Python API and Usage Sketch
 
@@ -16,12 +16,13 @@ In a typical workflow, the planner loads or constructs an `mt.BlockModel` (or `m
 
 ```python
 from typing import Literal, Mapping, Sequence
-import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
 
-BlockGrid = mt.Geometry
-ReserveTable = mt.Table
+# BlockModel: any __minetypes__ object with kind "block_model", or NumPy arrays.
+# Grid: kind "grid", or origin, size, and count arrays.
+# Table: a value this library returns (kind "table").
+# minetypes is the optional reference spec for the dict.
 
 class Destination:
     def __init__(
@@ -59,7 +60,7 @@ class BlockValuation:
     def contained_metal(self) -> NDArray[np.float64]: ...
     @property
     def recovered_metal(self) -> NDArray[np.float64]: ...
-    def to_table(self) -> mt.Table: ...
+    def to_table(self) -> Table: ...
 
 class EconomicModel:
     def __init__(self, destinations: Sequence[Destination]) -> None: ...
@@ -68,7 +69,7 @@ class EconomicModel:
     def with_revenue_factor(self, revenue_factor: float) -> EconomicModel: ...
     def evaluate(
         self,
-        model: mt.BlockModel | mt.Grid | mt.Geometry,
+        model: BlockModel | Grid,
         density: NDArray[np.float64] | str = "density",
         grades: Mapping[str, NDArray[np.float64]] | None = None,
         *,
@@ -79,7 +80,7 @@ class EconomicModel:
     def from_json(json_str: str) -> EconomicModel: ...
 
 def evaluate_economics(
-    model: mt.BlockModel | mt.Grid | mt.Geometry,
+    model: BlockModel | Grid,
     econ: EconomicModel,
     density: NDArray[np.float64] | str = "density",
     grades: Mapping[str, NDArray[np.float64]] | None = None,
@@ -133,7 +134,7 @@ class PrecedenceGraph:
     def from_json(json_str: str) -> PrecedenceGraph: ...
 
 def build_slope_precedence(
-    model: mt.BlockModel | mt.Grid | mt.Geometry,
+    model: BlockModel | Grid,
     slopes: SlopeSectorTable,
     *,
     domain: NDArray[np.int32] | NDArray[np.uint32] | str = "domain",
@@ -147,7 +148,6 @@ def build_slope_precedence(
 ### 2.2 Short Usage Sketch
 
 ```python
-import minetypes as mt
 import numpy as np
 import mineplanning as mp
 
@@ -156,13 +156,25 @@ density = np.full(n_blocks, 2.75, dtype=np.float64)
 cu_pct = np.random.default_rng(42).lognormal(mean=-0.8, sigma=0.5, size=n_blocks)
 domain = np.ones(n_blocks, dtype=np.int32)
 
-model = mt.BlockModel(
-    origin=(1000.0, 2000.0, 100.0),  # minimum corner of cell (0, 0, 0)
-    size=(10.0, 10.0, 10.0),
-    count=(40, 40, 15),
-    attributes={"density": density, "cu": cu_pct, "domain": domain},
-    length_unit="m",
-)
+class Blocks:
+    """Any object with this method is accepted. A minetypes.BlockModel is one when that package is installed."""
+
+    def __minetypes__(self) -> dict:
+        return {
+            "protocol": 1,
+            "kind": "block_model",
+            "layout": "regular",
+            "origin": np.array([1000.0, 2000.0, 100.0]),  # minimum corner of cell (0, 0, 0)
+            "size": np.array([10.0, 10.0, 10.0]),
+            "count": np.array([40, 40, 15]),
+            "columns": {"density": density, "cu": cu_pct, "domain": domain},
+            "units": {},
+            "categories": {},
+            "crs": None,
+            "length_unit": "m",
+        }
+
+model = Blocks()
 
 slopes = mp.SlopeSectorTable(
     [

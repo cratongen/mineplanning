@@ -151,3 +151,18 @@ When `select_stopes_cvar` runs on a large candidate pool ($M > 5\,000$) over $S 
 `mineplanning/docs/design/` now reflects the `minetypes` contract (`mt.BlockModel`, `mt.Grid`, `mt.Mesh`, `mt.Polylines`, `mt.Table`) and the reconciled underground handoff arrays (`shared_faces`, `vertical_arcs`, `dev_precedence_arcs`, `dev_to_stope_arcs`). In `../minescheduling/docs/design/` (which was read-only for this task), the documents still describe raw NumPy array inputs without mentioning `mt.BlockModel` or `mt.Table`. Should a follow-up pass update `minescheduling/docs/design/` to match?
 - **(Recommended) Yes, run a matching doc update on `minescheduling`**: update `minescheduling`'s `README.md`, `AGENTS.md`, and `docs/design/` so its signatures accept `mt.BlockModel` and `mt.Table` (alongside raw arrays) and return `mt.Table` period reports, matching `minetypes/docs/design/00-architecture.md` §8.
 - **Defer until `minescheduling` M1 starts**: leave `minescheduling/docs/design/` as-is and adopt `minetypes` when `minescheduling` M1 code is dispatched.
+
+---
+
+## 7. Protocol decision (2026-11-22)
+
+Sections 1 to 6 above are the 2026-11-19 review. They stay as the record of that pass, including C1, C3, question 2, and question 3.
+
+On 2026-11-22 the owner set the interop contract for this library. `numpy` is the only required Python package.
+
+1. Callers pass any `block_model` protocol object or NumPy arrays. Results are objects this library produces. Their `__minetypes__()` kinds are `table`, `mesh`, and `polylines`. Tables implement `__arrow_c_stream__`.
+2. `minetypes` is the optional reference spec and reference implementation of that protocol (`../minetypes/docs/design/00-architecture.md`).
+3. The grid fix in C1 is now a protocol rule (spec section 3.3): `origin` is the minimum corner of cell `(0, 0, 0)`, the linear index runs $x$ fastest, and 3D views have shape `(nz, ny, nx)`.
+4. `minescheduling` depends on the Rust crates `mineplanning-core` and `mineplanning-solver`. That sharing is a Rust crate dependency. The two Python packages do not import each other.
+5. Question 2's recommended layout rule stands, stated on the protocol: M1, M3, and M5 accept `layout` of `regular` or `masked`; M4 and M7 accept `subblocked` (`parent`, `offset`, `scale`).
+6. Question 3 asked for a `minescheduling` document pass. That pass belongs to the `minescheduling` repo. The handoff this repo describes is the protocol above.

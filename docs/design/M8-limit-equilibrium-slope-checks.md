@@ -14,10 +14,14 @@ Milestone 8 introduces `crates/slope` (`mineplanning-slope`) to verify the geote
 
 ```python
 from typing import Literal, Sequence
-import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
 from mineplanning import DesignedPit, SlopeSectorTable, ValidationReport
+
+# BlockModel: any __minetypes__ object with kind "block_model", or NumPy arrays.
+# Grid: kind "grid", or origin, size, and count arrays.
+# Table: a value this library returns (kind "table").
+# minetypes is the optional reference spec for the dict.
 
 class DomainStrength:
     @staticmethod
@@ -128,7 +132,7 @@ class SectionSlopeResult:
     @property
     def janbu_f0(self) -> float: ...
     @property
-    def slice_table(self) -> mt.Table: ...              # W_i, alpha_i, N_i, S_i, E_i, X_i, u_i per slice
+    def slice_table(self) -> Table: ...              # W_i, alpha_i, N_i, S_i, E_i, X_i, u_i per slice
     @property
     def rejected_counts(self) -> dict[str, int]: ...
     @property
@@ -144,7 +148,7 @@ class SlopeCheckResult:
     @property
     def sections(self) -> tuple[SectionSlopeResult, ...]: ...
     @property
-    def by_sector(self) -> mt.Table: ...
+    def by_sector(self) -> Table: ...
     @property
     def validation(self) -> ValidationReport: ...
     def to_json(self) -> str: ...
@@ -163,7 +167,7 @@ def check_section_2d(
 
 def check_pit_slopes(
     designed_pit: DesignedPit,
-    model: mt.BlockModel | mt.Grid | mt.Geometry,
+    model: BlockModel | Grid,
     slopes: SlopeSectorTable,
     strengths: Sequence[DomainStrength],
     *,

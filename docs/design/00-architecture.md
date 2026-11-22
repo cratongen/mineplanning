@@ -4,15 +4,19 @@
 
 `mineplanning` (`import mineplanning as mp`) is a pure-Rust, Python-exposed library for open-pit and underground mine planning. Open-pit and underground workflows are interleaved across the roadmap with equal commitment.
 
-`mineplanning` has zero runtime or build dependency on `boitata`. It requires the shared `minetypes` package (`import minetypes as mt`, `minetypes >=0.1,<0.2`) and `numpy`: it accepts block models (`mt.BlockModel`, `mt.Grid`, or raw contiguous NumPy arrays, compatible out of the box with `boitata` and `orebodies`), 3D solids and surfaces (`mt.Mesh`, operated on via `wireframes`), 3D strings (`mt.Polylines`), and attribute tables (`mt.Table`), and it exports spatial extraction geometries, precedence graphs, bench-phase panels, stope solids, development layouts, and `mt.Table` reserve tables to `minescheduling`. Operations on `minetypes` objects are exposed as top-level functions in `mineplanning` rather than methods on `minetypes` classes.
+`mineplanning` has zero runtime or build dependency on `boitata`. `numpy` is the only required Python dependency.
 
-Five owner decisions from 2026-11-19 shape this architecture:
+Callers pass any `block_model` protocol object (an object whose `__minetypes__()` dict has `"kind": "block_model"`) or NumPy arrays. A `"kind": "grid"` object plus column arrays is the same input. Objects from `boitata` and `orebodies` qualify when they implement the protocol. Results are objects this library produces, with protocol kinds `table`, `mesh`, and `polylines`. `minetypes` is the written spec of that dict and an optional reference implementation.
+
+Mesh booleans, clipping, and block fractions are top-level functions (`wireframes` or `mineplanning`). The library exports spatial extraction geometries, precedence graphs, bench-phase panels, stope solids, development layouts, and `table` reserve reports to `minescheduling`.
+
+Five owner decisions from 2026-11-19 shape this architecture. Decision 3 was replaced on 2026-11-22:
 
 1. **In-house pure-Rust LP/MIP solver**: all linear and mixed-integer solvers are implemented in pure Rust inside this workspace. No HiGHS, COIN-OR, GLPK, or other C/C++ solver is linked. Wheel builds require only the Rust toolchain and `maturin`.
 2. **Shared solver crates in `mineplanning`**: the shared optimization engines (`PrecedenceGraph`, Hochbaum pseudoflow maximum-closure solver, revised dual simplex LP solver, and branch-and-bound MIP solver) live in `crates/core` (`mineplanning-core`) and `crates/solver` (`mineplanning-solver`). Both crates are published to crates.io and reused by `minescheduling` at the Rust level only. Neither Python wheel (`mineplanning` or `minescheduling`) imports the other.
-3. **Shared `minetypes` types and function-based API**: `mineplanning` depends on `minetypes` (`crates/minetypes` in Rust, `minetypes` in Python). Block models (`mt.BlockModel`, `mt.Grid`), meshes (`mt.Mesh`), polylines/polygons (`mt.Polylines`), and tables (`mt.Table`) are `minetypes` types, while functions continue to accept raw NumPy arrays. Grid origin is the minimum corner of cell `(0, 0, 0)`, 1D linear indexing runs $x$ fastest, and 3D array views have shape `(nz, ny, nx)`. Operations are exposed as functions in `mineplanning` rather than methods on `minetypes` classes.
+3. **Protocol, with `minetypes` as the optional spec (2026-11-22)**: functions accept any `block_model` protocol object or NumPy arrays and return protocol kinds `table`, `mesh`, and `polylines`. The grid rule fixed in `REVIEW.md` C1 is a protocol rule (`minetypes` spec, section 3.3): `origin` is the minimum corner of cell `(0, 0, 0)`, 1D linear indexing runs $x$ fastest, and 3D array views have shape `(nz, ny, nx)`. `minetypes` is that written spec and an optional reference implementation. The `pyo3` layer reads the arrays with `PyReadonlyArray`. Linking the `minetypes` Rust crate for those views is optional. Operations are top-level functions in `mineplanning`.
 4. **Stope optimizer formulation**: candidate stope shapes are generated per section by dynamic programming over a 3D stope coordinate framework, and a non-overlapping, pillar-respecting set is selected over the clique-strengthened conflict graph by the in-house branch-and-bound solver with a proven dual bound and reported optimality gap.
-5. **Full parametric pit and ramp design**: pit design expands a shell or phase bench by bench into toes, crests, berms, and a spiral or switchback haul ramp of given width and inside-edge gradient, builds a closed triangulated pit surface (`mt.Mesh`) through `wireframes`, and records pinned strings and replayable design recipes for editing, regeneration, and shell-versus-design reconciliation. Road engineering details (super-elevation, drainage ditches, safety bunds, curve widening) are excluded.
+5. **Full parametric pit and ramp design**: pit design expands a shell or phase bench by bench into toes, crests, berms, and a spiral or switchback haul ramp of given width and inside-edge gradient, builds a closed triangulated pit surface (protocol kind `mesh`) through `wireframes`, and records pinned strings and replayable design recipes for editing, regeneration, and shell-versus-design reconciliation. Road engineering details (super-elevation, drainage ditches, safety bunds, curve widening) are excluded.
 
 ## 2. Workspace and Crate Layout
 
@@ -50,16 +54,15 @@ mineplanning/
 
 | Crate | Package Name | Published | Dependencies (workspace + family) | Responsibility |
 | --- | --- | --- | --- | --- |
-| `crates/core` | `mineplanning-core` | yes | `minetypes` | `minetypes` grid/block-model adapters (`Geometry`, `Grid`, `BlockModelView`), `EconomicModel`, `Destination`, `CutoffPolicy`, `SlopeSectorTable`, `TableOwned` / `mt.Table` reserve builders, `ValidationReport`, `MemoryBudget`, `SplitMix64` / `Xoshiro256PlusPlus` RNG, and `MineplanningError`. |
+| `crates/core` | `mineplanning-core` | yes | none in the family | Protocol readers for `grid` and `block_model` (own views over the caller's arrays; linking the `minetypes` Rust crate for those views is optional), `EconomicModel`, `Destination`, `CutoffPolicy`, `SlopeSectorTable`, owned `table` reserve builders, `ValidationReport`, `MemoryBudget`, `SplitMix64` / `Xoshiro256PlusPlus` RNG, and `MineplanningError`. |
 | `crates/solver` | `mineplanning-solver` | yes | `core` | `PrecedenceGraph` (CSR adjacency + Tarjan SCC cycle check), Hochbaum pseudoflow maximum-closure solver (highest-label, lowest-label, dual-thread race, warm-start forest transfer), pure-Rust revised dual simplex LP solver (`SimplexSolver`), and pure-Rust branch-and-bound MIP solver (`BranchAndBoundSolver`). |
-| `crates/pit` | `mineplanning-pit` | yes | `core`, `solver` | Bench-by-bench transitively reduced slope-cone precedence builder, ultimate pit wrapper, warm-started nested shells over revenue factors, pushback/phase partitioning with morphological opening, shrinking deferral, optional per-bench minimum-width MIP, and pit reserve tables (`mt.Table`). |
-| `crates/stope` | `mineplanning-stope` | yes | `core`, `solver` | Model-derived and planar coordinate frameworks, true thickness and dilution skin evaluation, section dynamic programming candidate generator, multi-reason rejection taxonomy, rib/sill/crown pillar conflict graph, greedy maximal-clique cover, connected-component decomposition, exact and CVaR stope selection via `mineplanning-solver`, and stope/level reserve tables (`mt.Table`). |
-| `crates/design` | `mineplanning-design` | yes | `core`, `solver`, `pit`, `stope` | 2D wavefront offset and Clipper-style integer plan boolean kernel, 2D and 3D graded Dubins path solver, underground declines/crosscuts/ore drives with stope standoff, parametric pit bench/berm/ramp projection, pinned strings and replayable `DesignRecipe`, dump repose-cone projection, `wireframes` closed `mt.Mesh` surface construction, and shell-versus-design reconciliation. |
+| `crates/pit` | `mineplanning-pit` | yes | `core`, `solver` | Bench-by-bench transitively reduced slope-cone precedence builder, ultimate pit wrapper, warm-started nested shells over revenue factors, pushback/phase partitioning with morphological opening, shrinking deferral, optional per-bench minimum-width MIP, and pit reserve tables (protocol kind `table`). |
+| `crates/stope` | `mineplanning-stope` | yes | `core`, `solver` | Model-derived and planar coordinate frameworks, true thickness and dilution skin evaluation, section dynamic programming candidate generator, multi-reason rejection taxonomy, rib/sill/crown pillar conflict graph, greedy maximal-clique cover, connected-component decomposition, exact and CVaR stope selection via `mineplanning-solver`, and stope/level reserve tables (protocol kind `table`). |
+| `crates/design` | `mineplanning-design` | yes | `core`, `solver`, `pit`, `stope` | 2D wavefront offset and Clipper-style integer plan boolean kernel, 2D and 3D graded Dubins path solver, underground declines/crosscuts/ore drives with stope standoff, parametric pit bench/berm/ramp projection, pinned strings and replayable `DesignRecipe`, dump repose-cone projection, `wireframes` closed `mesh` surface construction, and shell-versus-design reconciliation. |
 | `crates/slope` | `mineplanning-slope` | yes | `core`, `design` | Vertical section cutting normal to designed wall sectors, method-of-slices general limit equilibrium (Morgenstern-Price, Spencer, Bishop simplified, Janbu simplified), circular and non-circular slip search, Mohr-Coulomb, generalized Hoek-Brown, and bedding-anisotropic strength models, tension cracks, and Gaussian-copula Monte Carlo probability of failure. |
-| `crates/py` | `mineplanning-py` | no | all above | `pyo3` (`abi3-py311`) bindings, zero-copy `minetypes` object and NumPy array extraction, `mt.Table` / `mt.Mesh` / `mt.Polylines` construction, JSON and pickle serialization glue, and exception mapping. |
+| `crates/py` | `mineplanning-py` | no | all above | `pyo3` (`abi3-py311`) bindings, `PyReadonlyArray` extraction of protocol objects and NumPy arrays, construction of `table` / `mesh` / `polylines` results, JSON and pickle serialization glue, and exception mapping. |
 
 External Rust dependencies are restricted to:
-- `minetypes` for zero-copy spatial and tabular view structs (`Geometry`, `Grid`, `BlockModelView`, `MeshView`, `PolylinesView`, `TableView`, `Categories`, `same_crs`, `same_length_unit`).
 - `rayon` for data-parallel loops with thread-count-independent reductions.
 - `thiserror` for error traits in `mineplanning-core`.
 - `serde` and `serde_json` (with `float_roundtrip`) for deterministic JSON serialization of configs, recipes, and results.
@@ -82,17 +85,31 @@ Per the owner's 2026-11-19 decision, all optimization solvers in `mineplanning-s
      - **Large coupled CVaR stope selection instances** (`select_stopes_cvar` in M4 when $M > 5\,000$ candidates and $S \ge 100$ realisations): the $S$ global scenario shortfall rows $u_s + \sum_{m=1}^M v_{m,s} z_m - \eta \ge 0$ couple all connected components into a single dense LP basis of $K + S$ rows where every binary $z_m$ has $S$ non-zeros. On large multi-lens deposits, simplex pivots on the dense $S$-row coupling block will be slow; when $M \cdot S > 2 \times 10^5$, `select_stopes_cvar` should either decompose by level/lens first or use Benders / L-shaped scenario cuts rather than factoring the full dense $M \times S$ block in every basis reinversion.
      - **Full-pit 3D minimum-width MIP**: `width_method="mip"` in M5 is solved bench by bench ($2\text{D}$ slice $I_z$) inside the shrinking deferral loop, never as a coupled 3D MIP across all $N$ blocks simultaneously. On benches where $|I_z| > 5\,000$ blocks, `width_method="morphology"` (exact $O(|I_z| \cdot |\mathcal{D}|)$ binary erosion and dilation) is the recommended default.
 
-## 3. Data Model and Array Conventions (`minetypes` Contract)
+## 3. Data Model and Array Conventions (protocol)
 
-### 3.1 Canonical Block Grid Convention (`mt.Geometry`, `mt.Grid`, `mt.BlockModel`)
+Every accepted object implements `__minetypes__(self) -> dict`. The dict carries `"protocol": 1` and `"kind"`. `mineplanning` accepts kind `block_model`, then kind `grid` paired with NumPy columns, then raw arrays. It returns kinds `table`, `mesh`, and `polylines`. A higher protocol number raises `InvalidInput`. Field names and dtypes are the `minetypes` spec (`../minetypes/docs/design/00-architecture.md`, section 4.1). `minetypes` is that spec and an optional reference implementation.
 
-`mineplanning` adopts the family-wide `minetypes` grid convention fixed in `../minetypes/docs/design/00-architecture.md`:
+Kind-specific keys used here:
+
+| Kind | Keys |
+| --- | --- |
+| `grid` | `origin`, `size`, `count`, `rotation` |
+| `block_model` | the `grid` keys, plus `layout` of `regular`, `masked` (`index`), or `subblocked` (`parent`, `offset`, `scale`), and `columns` |
+| `mesh` | `coords` `(V, 3)` `float64`, `triangles` `(F, 3)` `uint32` |
+| `polylines` | `coords`, `part_offsets`, `feature_offsets`, `closed` |
+| `table` | `columns` (1D arrays), `units`, `categories` |
+
+Shared keys on every dict: `columns`, `units`, `categories`, `crs`, `length_unit`. Tables also implement `__arrow_c_stream__`. Open-pit precedence, ultimate pit, nested shells, and pushbacks (M1, M3, M5) accept `layout` of `regular` or `masked`. A `subblocked` model raises `InvalidInput` there; the caller regularizes to SMU support first. Stope reserves (M4) and pit-design reconciliation (M7) accept `subblocked` models so the solid fraction uses `parent`, `offset`, and `scale`.
+
+### 3.1 Canonical Block Grid (protocol rule)
+
+The grid rule below is the C1 fix, now a protocol rule. It is the rule in the `minetypes` spec, section 3.3:
 - **`origin: (x0, y0, z0)` is the minimum corner of cell `(0, 0, 0)`** in world coordinates (the pivot point about which `rotation = (azimuth, dip, rake)` is applied).
 - **`size: (dx, dy, dz)`** $= (\Delta x, \Delta y, \Delta z) > 0$ in metres (or declared `length_unit`).
 - **`count: (nx, ny, nz)`** $= (n_x, n_y, n_z)$ with total parent cells $N = n_x n_y n_z$.
 - **Centroid of cell `(ix, iy, iz)`** for $0 \le i_x < n_x$, $0 \le i_y < n_y$, $0 \le i_z < n_z$:
   $$\mathbf{c}(i_x, i_y, i_z) = \mathbf{o} + \mathbf{F}^{\mathsf{T}} \begin{bmatrix} (i_x + 0.5)\Delta x \\ (i_y + 0.5)\Delta y \\ (i_z + 0.5)\Delta z \end{bmatrix}$$
-  For unrotated grids ($\mathbf{F} = \mathbf{I}_3$), $\mathbf{c}(i_x, i_y, i_z) = (x_0 + (i_x + 0.5)\Delta x,\; y_0 + (i_y + 0.5)\Delta y,\; z_0 + (i_z + 0.5)\Delta z)$, and the first centroid is `first_centroid = (x0 + 0.5 * dx, y0 + 0.5 * dy, z0 + 0.5 * dz)`. Callers with centroid-origin specifications construct grids via `mt.Grid.from_centroids(first_centroid, size, count, ...)`.
+  For unrotated grids ($\mathbf{F} = \mathbf{I}_3$), $\mathbf{c}(i_x, i_y, i_z) = (x_0 + (i_x + 0.5)\Delta x,\; y_0 + (i_y + 0.5)\Delta y,\; z_0 + (i_z + 0.5)\Delta z)$, and the first centroid is `first_centroid = (x0 + 0.5 * dx, y0 + 0.5 * dy, z0 + 0.5 * dz)`. A caller who stored the first centroid sets `origin = first_centroid - F^T (0.5 * size)`. The optional reference implementation exposes `Grid.from_centroids` for that shift.
 - **1D linear cell index runs $x$ fastest, then $y$, then $z$ slowest**:
   $$p(i_x, i_y, i_z) = i_x + n_x (i_y + n_y i_z) = (i_z \cdot n_y + i_y) \cdot n_x + i_x, \qquad 0 \le p < N = n_x n_y n_z$$
   Inverting $p$:
@@ -101,19 +118,19 @@ Per the owner's 2026-11-19 decision, all optimization solvers in `mineplanning-s
   Because a C-contiguous 3D NumPy array of shape `(nz, ny, nx)` places element `arr[iz, iy, ix]` at linear offset `(iz * ny + iy) * nx + ix`, a 1D attribute column of length $N = n_x n_y n_z$ in $x$-fastest order reshapes to `(nz, ny, nx)` and back to `(N,)` in $O(1)$ time at zero copy. Any 3D array passed with shape other than `(nz, ny, nx)` is rejected with `InvalidInput`.
   Here $i_z = 0$ is the lowest elevation bench (spanning $[z_0, z_0 + \Delta z]$ with mid-bench centroid elevation $z_c(0) = z_0 + 0.5\Delta z$) and $i_z = n_z - 1$ is the highest elevation bench.
 
-### 3.2 `minetypes` Types, Array Inputs, and Missing-Value Rules
+### 3.2 Protocol Inputs, Array Inputs, and Missing-Value Rules
 
-Every entry point in `mineplanning` accepts `mt.BlockModel` or `mt.Grid` directly (reading `density`, grade columns, and `domain` from `model.attributes` and checking `model.crs` and `model.units`) while also accepting a `mt.Geometry` / `mt.Grid` paired with raw 1D `(N,)` or 3D `(nz, ny, nx)` NumPy arrays:
+Every entry point reads `density`, grade columns, and `domain` from the protocol `columns` dict and checks `crs` and `length_unit`. The same entry point accepts a `grid` protocol object (`origin`, `size`, `count`, `rotation`) paired with raw 1D `(N,)` or 3D `(nz, ny, nx)` NumPy columns. The `pyo3` layer builds its own views with `PyReadonlyArray`. It does not mutate the caller's arrays.
 
-| Quantity | `minetypes` Container / NumPy dtype | Rust View / Type | Shape | Rules |
+| Quantity | Protocol kind / NumPy dtype | Rust view | Shape | Rules |
 | --- | --- | --- | --- | --- |
-| Block model / grid | `mt.BlockModel` or `mt.Grid` | `minetypes::BlockModelView<'a>` / `Grid` | $N$ rows; 3D view `(nz, ny, nx)` | `origin` at minimum corner of cell `(0, 0, 0)`, $x$ fastest. Checks `crs` and `length_unit` compatibility across inputs. |
-| Triangle meshes | `mt.Mesh` | `minetypes::MeshView<'a>` | `coords: (V, 3) float64`, `triangles: (F, 3) uint32` | Closed pit shells, designed pit surfaces, stope solids, and extruded tunnels are returned and accepted as `mt.Mesh`. |
-| 3D strings / rings | `mt.Polylines` | `minetypes::PolylinesView<'a>` | `coords: (V, 3) float64`, `part_offsets: (P+1,) uint32` | Bench toes, crests, ramp edges, and decline/drive centrelines are returned and accepted as `mt.Polylines`. |
-| Reserve & report tables | `mt.Table` | `minetypes::TableView<'a>` / `TableOwned` | $R$ rows | All reserve, rejection, panel, and reconciliation tables are returned as `mt.Table` (supporting `.to_polars()`, `.to_pandas()`, `.to_pyarrow()`, Arrow C stream, and `.mtz` IO). |
-| Density ($\rho_i$) | `float64` column on `mt.BlockModel` or `NDArray[np.float64]` | `f64` | `(N,)` or `(nz, ny, nx)` | Tonnes per cubic metre ($\text{t/m}^3$); $\rho_i = 0$ or `NaN` denotes air/mined-out above topography; $\rho_i < 0$ or `±Inf` is an `InvalidInput` error. |
-| Grades ($g_{i,a}$) | `float64` column on `mt.BlockModel` or `NDArray[np.float64]` | `f64` | `(N,)`, `(nz, ny, nx)`, or `(N, S)` | Finite and $\ge 0$ for every rock block with $\rho_i > 0$. `NaN` on an air block ($\rho_i = 0$ or `NaN`) is ignored; `NaN` or $< 0$ on a rock block with $\rho_i > 0$ raises `InvalidInput`. |
-| Geotechnical / structural domain ($\delta_i$) | `int32` column on `mt.BlockModel` (`-1` = missing/air) or `uint32` array | `i32` / `u32` | `(N,)` or `(nz, ny, nx)` | Following `minetypes`, category/domain columns use `int32` with `-1` for missing/air (raw `uint32` arrays are also accepted). Every domain present on a rock block ($\rho_i > 0$) must exist in `SlopeSectorTable` / `DomainStrength`; `-1` on a rock block raises `InvalidInput`. |
+| Block model / grid | kind `block_model` or `grid`, or NumPy arrays | owned view over the protocol arrays | $N$ rows; 3D view `(nz, ny, nx)` | `origin` at minimum corner of cell `(0, 0, 0)`, $x$ fastest. Checks `crs` and `length_unit` compatibility across inputs. |
+| Triangle meshes | kind `mesh` | owned `coords` / `triangles` view | `coords: (V, 3) float64`, `triangles: (F, 3) uint32` | Closed pit shells, designed pit surfaces, stope solids, and extruded tunnels are returned and accepted as kind `mesh`. |
+| 3D strings / rings | kind `polylines` | owned `coords` / offset view | `coords: (V, 3) float64`, `part_offsets: (P+1,) uint32` | Bench toes, crests, ramp edges, and decline/drive centrelines are returned and accepted as kind `polylines`. |
+| Reserve & report tables | kind `table` | owned column views | $R$ rows | All reserve, rejection, panel, and reconciliation tables are returned as kind `table` (`.to_polars()`, `.to_pandas()`, `.to_pyarrow()`, `__arrow_c_stream__`). `.mtz` read and write live in the optional `minetypes` package. |
+| Density ($\rho_i$) | `float64` column or `NDArray[np.float64]` | `f64` | `(N,)` or `(nz, ny, nx)` | Tonnes per cubic metre ($\text{t/m}^3$); $\rho_i = 0$ or `NaN` denotes air/mined-out above topography; $\rho_i < 0$ or `±Inf` is an `InvalidInput` error. |
+| Grades ($g_{i,a}$) | `float64` column or `NDArray[np.float64]` | `f64` | `(N,)`, `(nz, ny, nx)`, or `(N, S)` | Finite and $\ge 0$ for every rock block with $\rho_i > 0$. `NaN` on an air block ($\rho_i = 0$ or `NaN`) is ignored; `NaN` or $< 0$ on a rock block with $\rho_i > 0$ raises `InvalidInput`. |
+| Geotechnical / structural domain ($\delta_i$) | `int32` column (`-1` = missing/air) or `uint32` array | `i32` / `u32` | `(N,)` or `(nz, ny, nx)` | The protocol missing-value rule (`minetypes` spec, section 4.2) stores category codes as `int32` with `-1` for missing or air. Raw `uint32` arrays are also accepted. Every domain present on a rock block ($\rho_i > 0$) must exist in `SlopeSectorTable` / `DomainStrength`; `-1` on a rock block raises `InvalidInput`. |
 | Precedence arcs | `NDArray[np.uint32]` | `u32` | `(E, 2)` | Each row `[from_block, to_predecessor]` means block `from_block` cannot be mined before `to_predecessor` above it. |
 | Boolean pit/shell mask | `NDArray[np.bool_]` | `bool` / `u8` | `(N,)` | `True` if block $i$ is inside the pit or shell. |
 | Phase / pushback index | `NDArray[np.int32]` | `i32` | `(N,)` | `0..K-1` for assigned phase; `-1` for blocks outside all phases. |
@@ -125,7 +142,7 @@ Every entry point in `mineplanning` accepts `mt.BlockModel` or `mt.Grid` directl
 2. **Wall azimuth ($\theta$)**: direction of the **horizontal outward wall normal** (pointing away from the pit excavation into the wall rock), measured in degrees clockwise from grid north ($+y$): $0^\circ = +y$, $90^\circ = +x$, $180^\circ = -y$, $270^\circ = -x$, normalized to $[0^\circ, 360^\circ)$ via `(theta.rem_euclid(360.0))`. A precedence offset vector $(\Delta x, \Delta y, \Delta z)$ from block $i$ to predecessor $j$ above it points into the wall at azimuth $\theta = \operatorname{atan2}(\Delta x, \Delta y) \bmod 360^\circ$, which equals the outward normal azimuth of the wall face that block $i$ and predecessor $j$ define.
 3. **Internal planar headings ($\psi$)**: Dubins path algebra uses standard counter-clockwise radians from $+x$, converted at the boundary via $\psi = (90^\circ - \theta) \cdot \pi / 180^\circ$.
 4. **Polygon orientation**: closed plan rings (`BenchString`) wind counter-clockwise (positive signed area by the shoelace formula with the closing edge always included). Left of a directed edge is the interior of a pit ring; right is the outward wall direction.
-5. **3D solid meshes (`mt.Mesh`)**: triangle vertices wind counter-clockwise seen from outside; signed volume is positive. Operations on `mt.Mesh` and `mt.Polylines` are called as functions (`wireframes` or `mineplanning` functions), never as methods attached to `minetypes` classes.
+5. **3D solid meshes (kind `mesh`)**: triangle vertices wind counter-clockwise seen from outside; signed volume is positive. Operations on `mesh` and `polylines` objects are functions in `wireframes` or `mineplanning`.
 
 ### 3.4 On-the-Fly Economic Block Value (No Stored EBV Columns)
 
@@ -133,16 +150,18 @@ Following the blueprint contract, `mineplanning` never takes or persists a stati
 $$f_d(a_{i,s}; \lambda) = \lambda R_d(a_{i,s}) - C_d(a_{i,s}), \qquad w_{i,s}(\lambda) = \max_{d \in \mathcal{D}} f_d(a_{i,s}; \lambda)$$
 Ties between destinations break deterministically toward the lowest-cost destination (`waste` before `leach`, `leach` before `mill`). Users may call `mp.evaluate_economics(model, econ, ...)` (or `econ.evaluate(model, ...)`) to inspect or export a `BlockValuation` view, and a raw `pseudoflow_max_closure(graph, weights)` function is exposed in `mineplanning` for low-level testing and benchmark comparison (such as MineLib pre-valued `.upit` instances).
 
-### 3.5 Tabular Outputs (`mt.Table`)
+### 3.5 Tabular Outputs (kind `table`)
 
-All reserve, rejection, panel, and reconciliation tables are returned directly as `minetypes.Table` (`mt.Table`) instances (with `mp.ReserveTable = mt.Table` kept as a type alias). Each `mt.Table` holds 1D C-contiguous read-only NumPy columns (`float64`, `int64`, `int32`, `bool_`, or `Categories`-encoded `int32` with `-1` for missing and `NaN` for float missing) plus per-column `units: Mapping[str, str]` and exposes:
+All reserve, rejection, panel, and reconciliation tables are returned as objects with `__minetypes__()["kind"] == "table"`. Each one holds 1D C-contiguous read-only NumPy columns (`float64`, `int64`, `int32`, `bool_`, or category `int32` with `-1` for missing and `NaN` for float missing) plus per-column `units: Mapping[str, str]` and exposes:
+- `__minetypes__() -> dict` with `"protocol": 1` and `"kind": "table"`
 - `.column_names -> tuple[str, ...]`
-- `table[name] -> np.ndarray` (zero-copy 1D read-only view)
+- `table[name] -> np.ndarray` (1D read-only view of the stored column)
 - `.to_dict() -> dict[str, np.ndarray]`
 - `.to_polars() -> polars.DataFrame` (lazy import)
 - `.to_pandas() -> pandas.DataFrame` (lazy import)
 - `.to_pyarrow() -> pyarrow.Table` (lazy import, plus `__arrow_c_stream__` and `__dataframe__`)
-- `mt.write(path, table)` / `mt.read(path, mmap_mode="r")` for native `.mtz` disk handoff
+
+The optional `minetypes` package reads and writes the `.mtz` file from the same dict. `mineplanning` does not call it.
 
 ## 4. Handoff to `minescheduling`
 
@@ -150,7 +169,7 @@ All reserve, rejection, panel, and reconciliation tables are returned directly a
 
 ### 4.1 Rust-Level Crate Sharing (`mineplanning-core` and `mineplanning-solver`)
 
-`minescheduling` depends directly on `mineplanning-core`, `mineplanning-solver`, and `minetypes` in its `Cargo.toml`:
+`minescheduling` depends on the Rust crates `mineplanning-core` and `mineplanning-solver`. That dependency is a Rust crate dependency. The two Python packages do not import each other.
 
 1. **`mineplanning_solver::PrecedenceGraph`**: compressed sparse row (CSR) forward and backward adjacency lists over `u32` node IDs, validated acyclic by Tarjan's strongly connected components algorithm in $O(V + E)$ time. `minescheduling` uses `PrecedenceGraph` for open-pit block precedence, bench-phase panel precedence, and time-expanded Bienstock-Zuckerberg closure graphs.
 2. **`mineplanning_solver::pseudoflow`**: Hochbaum's pseudoflow maximum-closure solver (`solve_max_closure`, `PseudoflowWorkspace`, warm-start forest state). `minescheduling` calls this directly as the pricing subproblem oracle inside Bienstock-Zuckerberg (BZ) LP decomposition for strategic open-pit, underground, and two-stage stochastic scheduling.
@@ -158,19 +177,19 @@ All reserve, rejection, panel, and reconciliation tables are returned directly a
 4. **`mineplanning_solver::bnb`**: pure-Rust branch-and-bound MIP solver (`BranchAndBoundSolver`, `MipModel`, `MipSolution`, `MipSettings`, `MipReport`). `minescheduling` uses `BranchAndBoundSolver` for 2-period local-search window MIP subproblems, underground completion-binary repair, and small exact-threshold schedule solves.
 5. **`mineplanning_core::economics`**: `EconomicModel` and `Destination` definitions so per-scenario recourse valuation in stochastic scheduling matches pit and stope evaluation identically.
 
-### 4.2 Python-Level Data Handoff (`minetypes` and NumPy Arrays)
+### 4.2 Python-Level Data Handoff (protocol and NumPy arrays)
 
-In Python, `mineplanning` and `minescheduling` have no import dependency on each other; they exchange `minetypes` objects (`mt.BlockModel`, `mt.Table`, `mt.Polylines`, `mt.Mesh`) and contiguous NumPy arrays:
+In Python, `mineplanning` and `minescheduling` do not import each other. They exchange protocol objects and contiguous NumPy arrays. `minetypes` is the optional reference spec for the dict.
 
-| Planning Output (`mineplanning`) | `minetypes` / Array Form | Consumed by (`minescheduling`) |
+| Planning Output (`mineplanning`) | Protocol kind / array form | Consumed by (`minescheduling`) |
 | --- | --- | --- |
-| Block model with pit/phase columns | `mt.BlockModel` / `mt.Grid` (with `"in_pit"`, `"shell"`, `"phase"`, `"design_fraction"` columns via `.with_columns(...)`) or raw `coords`, `tonnes`, `attributes` arrays | `schedule_openpit_dbs`, `schedule_phase_benches`, and stochastic scheduler |
+| Block model with pit/phase columns | kind `block_model` or `grid`, with columns `"in_pit"`, `"shell"`, `"phase"`, `"design_fraction"`, or raw `coords`, `tonnes`, and column arrays | `schedule_openpit_dbs`, `schedule_phase_benches`, and stochastic scheduler |
 | Precedence arcs | `PrecedenceGraph.arcs` as `(E, 2)` `uint32` NumPy array (`[i, j]` means unit `i` depends on predecessor `j`) | `schedule_openpit_dbs(precedence_arcs=...)` and stochastic scheduler |
 | Ultimate pit & nested shells | `PitResult.mask` `(N,)` `bool_`, `NestedShellsResult.shell_of_block` `(N,)` `int32` (`-1` outside all shells) | Target block filtering and benchmark shell schedules |
-| Pushback phases & bench-phase panels | `PushbackResult.phase_of_block` `(N,)` `int32` (`-1` outside phases, `0..K-1` inside), `DesignedPit.panels` (`mt.Table` with `phase`, `bench`, `tonnes`, `ore_tonnes`, grades, `value`) | `schedule_phase_benches(phase_id=...)` and panel strategic scheduling (`generate_schedule_phases` in `minescheduling` also feeds `extraction_time` back into `select_pushbacks`) |
+| Pushback phases & bench-phase panels | `PushbackResult.phase_of_block` `(N,)` `int32` (`-1` outside phases, `0..K-1` inside), `DesignedPit.panels` (kind `table` with `phase`, `bench`, `tonnes`, `ore_tonnes`, grades, `value`) | `schedule_phase_benches(phase_id=...)` and panel strategic scheduling (`generate_schedule_phases` in `minescheduling` also feeds `extraction_time` back into `select_pushbacks`) |
 | Designed block fractions | `DesignedPit.block_fractions` `(N,)` `float64` ($f_b \in [0, 1]$) | Schedule-driven phase re-scheduling on the designed set $B_D$ (`design_fraction`) |
-| Selected underground stopes & shared faces | `StopeSelectionResult.by_stope` (`mt.Table` with `stope_id: int32`, `level: int32`, `coords_x/y/z: float64`, `tonnes: float64`, grades, `value: float64`, `backfill_m3: float64`, `cure_lag_days: float64`, `is_primary: bool_`), `StopeSelectionResult.shared_faces` `(F, 2)` `uint32` (touching stope pairs with $d_{mn} = 0$ in `"fill"` mode), `StopeSelectionResult.vertical_arcs` `(E_vert, 2)` `uint32` (adjacent-level stope pairs), and `inclusion_matrix` CSR arrays | `schedule_underground_activities` (`M2`) and `schedule_underground_strategic` (`M4`) |
-| Development layout segments & access arcs | `DevelopmentLayout.segments` (`mt.Table` with `segment_id: int32`, `kind: uint8` (`0=Decline, 1=LevelAccess, 2=OreDrive`), `level: int32`, `length_m: float64`, `cost_per_m: float64`), `DevelopmentLayout.dev_precedence_arcs` `(E_dev, 2)` `uint32` (`[succ_dev, pred_dev]`), `DevelopmentLayout.dev_to_stope_arcs` `(E_acc, 2)` `uint32` (`[stope_idx, dev_idx]`), and `DevelopmentLayout.level_opening_costs` | `schedule_underground_activities` (`dev_precedence_arcs`, `dev_to_stope_arcs`) and `schedule_underground_strategic` (`LevelOpeningSpec`) |
+| Selected underground stopes & shared faces | `StopeSelectionResult.by_stope` (kind `table` with `stope_id: int32`, `level: int32`, `coords_x/y/z: float64`, `tonnes: float64`, grades, `value: float64`, `backfill_m3: float64`, `cure_lag_days: float64`, `is_primary: bool_`), `StopeSelectionResult.shared_faces` `(F, 2)` `uint32` (touching stope pairs with $d_{mn} = 0$ in `"fill"` mode), `StopeSelectionResult.vertical_arcs` `(E_vert, 2)` `uint32` (adjacent-level stope pairs), and `inclusion_matrix` CSR arrays | `schedule_underground_activities` (`M2`) and `schedule_underground_strategic` (`M4`) |
+| Development layout segments & access arcs | `DevelopmentLayout.segments` (kind `table` with `segment_id: int32`, `kind: uint8` (`0=Decline, 1=LevelAccess, 2=OreDrive`), `level: int32`, `length_m: float64`, `cost_per_m: float64`), `DevelopmentLayout.dev_precedence_arcs` `(E_dev, 2)` `uint32` (`[succ_dev, pred_dev]`), `DevelopmentLayout.dev_to_stope_arcs` `(E_acc, 2)` `uint32` (`[stope_idx, dev_idx]`), and `DevelopmentLayout.level_opening_costs` | `schedule_underground_activities` (`dev_precedence_arcs`, `dev_to_stope_arcs`) and `schedule_underground_strategic` (`LevelOpeningSpec`) |
 
 ## 5. Error Types and Validation Status
 

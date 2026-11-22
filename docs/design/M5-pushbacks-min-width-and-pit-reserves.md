@@ -14,10 +14,14 @@ Milestone 5 completes the open-pit shell-to-pushback workflow in `crates/pit` (`
 
 ```python
 from typing import Literal, Mapping, Sequence
-import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
 from mineplanning import EconomicModel, MipSettings, NestedShellsResult, PrecedenceGraph
+
+# BlockModel: any __minetypes__ object with kind "block_model", or NumPy arrays.
+# Grid: kind "grid", or origin, size, and count arrays.
+# Table: a value this library returns (kind "table").
+# minetypes is the optional reference spec for the dict.
 
 class PushbackRules:
     def __init__(
@@ -63,18 +67,18 @@ class PushbackResult:
     @property
     def component_tonnes_per_phase(self) -> tuple[NDArray[np.float64], ...]: ...
     @property
-    def by_phase(self) -> mt.Table: ...
+    def by_phase(self) -> Table: ...
     @property
-    def by_bench(self) -> mt.Table: ...
+    def by_bench(self) -> Table: ...
     @property
-    def by_panel(self) -> mt.Table: ...                 # bench x phase x destination
+    def by_panel(self) -> Table: ...                 # bench x phase x destination
     def phase_mask(self, phase: int, *, cumulative: bool = False) -> NDArray[np.bool_]: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> PushbackResult: ...
 
 def select_pushbacks(
-    model: mt.BlockModel | mt.Grid | mt.Geometry,
+    model: BlockModel | Grid,
     graph: PrecedenceGraph,
     econ: EconomicModel,
     rules: PushbackRules,

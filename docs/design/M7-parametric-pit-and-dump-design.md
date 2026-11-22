@@ -5,9 +5,9 @@
 Milestone 7 delivers full parametric open-pit and waste-dump design in `crates/design` (`mineplanning-design`), following the owner's 2026-11-19 decision:
 1. **2D time-parametrized wavefront offset and integer Clipper-style plan boolean kernel**: offsets closed bench polygons (with per-segment distances $d_j$ and mitre, round, or square joins) and open strings (with butt ends), processes edge-collapse, split, and vanish events in time order, performs extent-rebased 64-bit integer polygon booleans (`NonZero` winding rule), and runs the 8-step string cleanup pipeline.
 2. **Parametric bench, face, berm, and spiral/switchback haul ramp generator (`design_pit`)**: expands a target pit shell or pushback phase bench by bench into horizontal toe and crest strings (`BenchString`), splitting segments at geotechnical domain contacts and querying the shared `SlopeSectorTable`. Traces inside-edge gradient-controlled spiral or switchback haul ramps (with single-lane bottom bench tapers and Dubins switchbacks), iterating wall projection and ramp retracing to fixed-point convergence.
-3. **Closed triangulated pit surface (`mt.Mesh`), pinned strings, and replayable `DesignRecipe`**: builds the constrained Delaunay triangulated pit surface through all toe, crest, and ramp strings and clips it against surface topography via `wireframes`. Records every generator and user-edit step in a `DesignRecipe` so users can pin, move, insert, or delete string vertices or override segment angles/berms and regenerate the pit deterministically.
+3. **Closed triangulated pit surface (kind `mesh`), pinned strings, and replayable `DesignRecipe`**: builds the constrained Delaunay triangulated pit surface through all toe, crest, and ramp strings and clips it against surface topography via `wireframes`. Records every generator and user-edit step in a `DesignRecipe` so users can pin, move, insert, or delete string vertices or override segment angles/berms and regenerate the pit deterministically.
 4. **Dump and stockpile repose-cone projection (`design_dump`)**: projects non-horizontal dump toe footprints upward and inward in lifts using the exact per-vertex repose-cone Minkowski envelope and frustum capacity integration.
-5. **Shell-versus-design reconciliation (`DesignedPit.reconciliation`)**: computes exact block inclusion fractions $f_b \in [0, 1]$ per bench, decomposes the variance between the target shell and the designed pit into ramp tonnage ($\Delta\text{ramp}$) and bench/berm discretization tonnage ($\Delta\text{discretization}$), and outputs designed bench-phase panels $\pi_{k,z}$ as an `mt.Table` for `minescheduling`.
+5. **Shell-versus-design reconciliation (`DesignedPit.reconciliation`)**: computes exact block inclusion fractions $f_b \in [0, 1]$ per bench, decomposes the variance between the target shell and the designed pit into ramp tonnage ($\Delta\text{ramp}$) and bench/berm discretization tonnage ($\Delta\text{discretization}$), and outputs designed bench-phase panels $\pi_{k,z}$ as a protocol `table` for `minescheduling`.
 
 ## 2. Python API and Usage Sketch
 
@@ -15,10 +15,14 @@ Milestone 7 delivers full parametric open-pit and waste-dump design in `crates/d
 
 ```python
 from typing import Literal, Mapping, Sequence
-import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
 from mineplanning import EconomicModel, PitResult, PushbackResult, SlopeSectorTable, ValidationReport
+
+# BlockModel: any __minetypes__ object with kind "block_model", or NumPy arrays.
+# Grid: kind "grid", or origin, size, and count arrays.
+# Table, Mesh, Polylines: values this library returns (kinds "table", "mesh", "polylines").
+# minetypes is the optional reference spec for the dict.
 
 class RampRule:
     def __init__(
@@ -70,21 +74,21 @@ class DesignedPit:
     @property
     def strings(self) -> tuple[BenchString, ...]: ...
     @property
-    def ramp_stations(self) -> tuple[mt.Table, ...]: ...
+    def ramp_stations(self) -> tuple[Table, ...]: ...
     @property
     def recipe(self) -> DesignRecipe: ...
     @property
-    def by_bench(self) -> mt.Table: ...                 # shell vs design reconciliation per bench
+    def by_bench(self) -> Table: ...                 # shell vs design reconciliation per bench
     @property
-    def summary(self) -> mt.Table: ...                  # total pit reconciliation + achieved OSA per sector
+    def summary(self) -> Table: ...                  # total pit reconciliation + achieved OSA per sector
     @property
-    def panels(self) -> mt.Table: ...                   # bench-phase panels for minescheduling
+    def panels(self) -> Table: ...                   # bench-phase panels for minescheduling
     @property
     def block_fractions(self) -> NDArray[np.float64]: ... # shape (N,), f_b in [0, 1]
     @property
     def validation(self) -> ValidationReport: ...
-    def to_surface(self) -> mt.Mesh: ...                # mt.Mesh (closed/clipped pit surface)
-    def to_polylines(self) -> mt.Polylines: ...         # mt.Polylines (toes, crests, ramp edges)
+    def to_surface(self) -> Mesh: ...                # kind "mesh" (closed/clipped pit surface)
+    def to_polylines(self) -> Polylines: ...         # kind "polylines" (toes, crests, ramp edges)
     def with_pinned_vertices(
         self,
         *,
@@ -112,14 +116,14 @@ class DesignedDump:
     def volume_m3(self) -> float: ...
     @property
     def lift_count(self) -> int: ...
-    def to_surface(self) -> mt.Mesh: ...                # mt.Mesh
-    def to_polylines(self) -> mt.Polylines: ...         # mt.Polylines
+    def to_surface(self) -> Mesh: ...                # kind "mesh"
+    def to_polylines(self) -> Polylines: ...         # kind "polylines"
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> DesignedDump: ...
 
 def design_pit(
-    model: mt.BlockModel | mt.Grid | mt.Geometry,
+    model: BlockModel | Grid,
     slopes: SlopeSectorTable,
     econ: EconomicModel,
     *,
@@ -130,25 +134,25 @@ def design_pit(
     pushbacks: PushbackResult | None = None,
     phase: int | None = None,
     ramps: Sequence[RampRule] = (),
-    topography: mt.Mesh | None = None,                  # optional mt.Mesh
+    topography: Mesh | None = None,                  # kind "mesh", or None
     min_floor_width_m: float = 30.0,
     revenue_factor: float = 1.0,
 ) -> DesignedPit: ...
 
 def replay_pit_design(
     recipe: DesignRecipe,
-    model: mt.BlockModel | mt.Grid | mt.Geometry,
+    model: BlockModel | Grid,
     slopes: SlopeSectorTable,
     econ: EconomicModel,
     *,
     domain: NDArray[np.int32] | NDArray[np.uint32] | str = "domain",
     density: NDArray[np.float64] | str = "density",
     grades: Mapping[str, NDArray[np.float64]] | None = None,
-    topography: mt.Mesh | None = None,
+    topography: Mesh | None = None,
 ) -> DesignedPit: ...
 
 def design_dump(
-    toe_coords: mt.Polylines | NDArray[np.float64],
+    toe_coords: Polylines | NDArray[np.float64],
     *,
     repose_angle_deg: float | NDArray[np.float64],
     lift_height_m: float,
@@ -156,7 +160,7 @@ def design_dump(
     max_lifts: int | None = None,
     target_elevation_m: float | None = None,
     target_volume_m3: float | None = None,
-    topography: mt.Mesh | None = None,
+    topography: Mesh | None = None,
 ) -> DesignedDump: ...
 ```
 
@@ -187,7 +191,7 @@ designed = mp.design_pit(
 )
 assert len(designed.validation.errors) == 0
 reconcil = designed.by_bench.to_polars()
-pit_mesh = designed.to_surface()  # mt.Mesh
+pit_mesh = designed.to_surface()  # kind "mesh"
 
 # Edit and pin vertex 10 on bench 3 toe, then regenerate bench 4..top
 edited = designed.with_pinned_vertices(
@@ -249,10 +253,10 @@ replayed = mp.replay_pit_design(edited.recipe, model, slopes, econ)
      3. Re-trace the ramp centreline on the newly projected bench strings.
      4. Stop when the maximum station displacement between consecutive passes is $\le 0.5$ m; if pass 5 still moves $> 0.5$ m, raise `SolverError` ("ramp retrace did not converge within 0.5 m in 5 passes").
 
-### 3.3 Triangulated Surface (`mt.Mesh`), Pinned Strings, and Dump Projection
+### 3.3 Triangulated Surface (kind `mesh`), Pinned Strings, and Dump Projection
 
 1. **Constrained Delaunay pit surface and topography clipping**:
-   Each bench face band (between `toe[k]` and `crest[k]`) and each berm/ramp band (between `crest[k]` and `toe[k+1]`) plus the pit floor `toe[0]` is triangulated via `wireframes_build` constrained Delaunay triangulation into a manifold 3D surface `mt.Mesh`. When `topography` (`mt.Mesh`) is supplied, `wireframes_boolean::clip_by_surface` trims the top bench faces along the exact daylight intersection polyline.
+   Each bench face band (between `toe[k]` and `crest[k]`) and each berm/ramp band (between `crest[k]` and `toe[k+1]`) plus the pit floor `toe[0]` is triangulated via `wireframes_build` constrained Delaunay triangulation into a manifold 3D surface (protocol kind `mesh`). When `topography` (kind `mesh`) is supplied, `wireframes_boolean::clip_by_surface` trims the top bench faces along the exact daylight intersection polyline.
 2. **Pinned strings and `DesignRecipe` replay**:
    Every step (`FloorOpen`, `FaceOffset`, `BermOffset`, `RampCut`, `Cleanup`, `PinVertices`, `SegmentOverride`) is serialized in `DesignRecipe`. When a user pins vertices on bench $k_0$, `replay_pit_design` reproduces benches $0 \dots k_0$ with the pinned vertex coordinates locked and re-projects benches $k_0 + 1 \dots \text{top}$ upward from the modified ring, running the validator after regeneration.
 3. **Dump and stockpile repose-cone envelope (`design_dump`)**:

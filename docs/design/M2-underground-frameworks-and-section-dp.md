@@ -15,15 +15,19 @@ By decoupling candidate generation (M2) from conflict-graph MIP selection (M4), 
 
 ```python
 from typing import Literal, Mapping, Sequence
-import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
 from mineplanning import EconomicModel
 
+# BlockModel: any __minetypes__ object with kind "block_model", or NumPy arrays.
+# Grid: kind "grid", or origin, size, and count arrays.
+# Table: a value this library returns (kind "table").
+# minetypes is the optional reference spec for the dict.
+
 class StopeFramework:
     @staticmethod
     def planar(
-        model: mt.BlockModel | mt.Grid | mt.Geometry,
+        model: BlockModel | Grid,
         *,
         origin: tuple[float, float, float],
         strike_deg: float,
@@ -38,7 +42,7 @@ class StopeFramework:
 
     @staticmethod
     def model_derived(
-        model: mt.BlockModel | mt.Grid | mt.Geometry,
+        model: BlockModel | Grid,
         *,
         mid_surface_coords: NDArray[np.float64],
         mid_surface_normals: NDArray[np.float64],
@@ -136,8 +140,8 @@ class StopeCandidatePool:
     def candidates(self) -> tuple[StopeCandidate, ...]: ...
     @property
     def viable_candidates(self) -> tuple[StopeCandidate, ...]: ...
-    def to_table(self, *, include_rejected: bool = False) -> mt.Table: ...
-    def rejection_summary(self) -> mt.Table: ...
+    def to_table(self, *, include_rejected: bool = False) -> Table: ...
+    def rejection_summary(self) -> Table: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> StopeCandidatePool: ...
@@ -146,7 +150,7 @@ def generate_stope_candidates(
     framework: StopeFramework,
     rules: StopeRules,
     econ: EconomicModel,
-    model_or_density: mt.BlockModel | mt.Grid | NDArray[np.float64],
+    model_or_density: BlockModel | Grid | NDArray[np.float64],
     grades: Mapping[str, NDArray[np.float64]] | None = None,
     *,
     domain: NDArray[np.int32] | NDArray[np.uint32] | str | None = None,
@@ -156,26 +160,42 @@ def generate_stope_candidates(
 ### 2.2 Short Usage Sketch
 
 ```python
-import minetypes as mt
 import numpy as np
 import mineplanning as mp
 
-geom = mt.Geometry(origin=(0.0, 0.0, 0.0), size=(2.0, 1.0, 5.0), count=(20, 30, 12))
-density = np.full(geom.n_cells, 2.85, dtype=np.float64)
-au_gpt = np.zeros(geom.n_cells, dtype=np.float64)
-# Synthetic dipping vein across w (y-axis)
-coords = geom.centroids()
-vein_mask = np.abs(coords[:, 1] - (12.0 + 0.25 * coords[:, 2])) <= 2.5
+origin = np.array([0.0, 0.0, 0.0])
+size = np.array([2.0, 1.0, 5.0])
+count = np.array([20, 30, 12])
+nx, ny, nz = 20, 30, 12
+iz, iy, ix = np.meshgrid(np.arange(nz), np.arange(ny), np.arange(nx), indexing="ij")
+# C-order ravel is x-fastest: p = ix + nx * (iy + ny * iz).
+cy = origin[1] + (iy.ravel() + 0.5) * size[1]
+cz = origin[2] + (iz.ravel() + 0.5) * size[2]
+n_blocks = nx * ny * nz
+density = np.full(n_blocks, 2.85, dtype=np.float64)
+au_gpt = np.full(n_blocks, 0.4, dtype=np.float64)  # low-grade host rock halo
+vein_mask = np.abs(cy - (12.0 + 0.25 * cz)) <= 2.5
 au_gpt[vein_mask] = 6.5
-au_gpt[~vein_mask] = 0.4  # low-grade host rock halo
 
-model = mt.BlockModel(
-    origin=geom.origin,
-    size=geom.size,
-    count=geom.count,
-    attributes={"density": density, "au": au_gpt},
-    length_unit="m",
-)
+class Blocks:
+    """Any block_model protocol object. NumPy columns with origin, size, and count are accepted the same way."""
+
+    def __minetypes__(self) -> dict:
+        return {
+            "protocol": 1,
+            "kind": "block_model",
+            "layout": "regular",
+            "origin": origin,
+            "size": size,
+            "count": count,
+            "columns": {"density": density, "au": au_gpt},
+            "units": {},
+            "categories": {},
+            "crs": None,
+            "length_unit": "m",
+        }
+
+model = Blocks()
 
 fw = mp.StopeFramework.planar(
     model,

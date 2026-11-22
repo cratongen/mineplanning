@@ -5,7 +5,7 @@
 Milestone 6 introduces `crates/design` (`mineplanning-design`) with the 2D and 3D gradient-constrained Dubins path engine and underground development layout generator:
 1. **Planar and 3D graded Dubins path solver (`dubins_path_2d`, `dubins_path_3d`)**: evaluates all six Dubins words (`LSL`, `LSR`, `RSL`, `RSR`, `RLR`, `LRL`) using exact `atan2` trigonometry (avoiding negative-denominator branch drops) and lifts them to 3D with the Chitsaz-LaValle low, medium, and high altitude gradient cases so every path honours minimum turning radius $R_{\min}$ and inside-edge maximum gradient $g_{\max}$, has plan length equal to $\max(L_{\text{planar}}, L^*)$ (where $L^* = |\Delta z|/g_{\max}$ for centreline paths $W = 0$ and accounts for inside-edge curve grade reduction when tunnel width $W > 0$), and lands on the exact target 3D pose $(x, y, z, \theta)$.
 2. **Underground decline, level access (crosscut), and footwall ore drive layout (`design_underground_development`)**: chains graded 3D Dubins segments from the surface portal (or existing shaft/decline tie-in) through level access waypoints in level order, enforcing geotechnical standoff $D_{\text{stand}}$ from all selected stope solids, routes crosscuts to the footwall horizon, and traces footwall ore drives at offset $D_{\text{drive}}$ past every selected stope on each level.
-3. **`minetypes` centreline (`mt.Polylines`) and tunnel solid (`mt.Mesh`) generation (via `wireframes`)**: exports centrelines as `mt.Polylines`, extrudes tunnel cross-section profiles (arched or rectangular width $\times$ height) along the centrelines into closed `mt.Mesh` solids, and builds the underground precedence network (`P1` decline sequence, `P2` level access, `P3` ore drive before stope production) for `minescheduling`.
+3. **Centreline (`polylines`) and tunnel solid (`mesh`) generation (via `wireframes`)**: exports centrelines as protocol kind `polylines`, extrudes tunnel cross-section profiles (arched or rectangular width $\times$ height) along the centrelines into closed `mesh` solids, and builds the underground precedence network (`P1` decline sequence, `P2` level access, `P3` ore drive before stope production) for `minescheduling`.
 4. **Iterative level-cost feedback into stope selection**: computes total development advance metres and cost $C_\ell$ per level $\ell$, feeding $C_\ell$ back into M4's `select_stopes(..., level_opening_costs=...)` until the selected stope set converges.
 
 ## 2. Python API and Usage Sketch
@@ -14,10 +14,14 @@ Milestone 6 introduces `crates/design` (`mineplanning-design`) with the 2D and 3
 
 ```python
 from typing import Literal, Mapping, Sequence
-import minetypes as mt
 import numpy as np
 from numpy.typing import NDArray
 from mineplanning import EconomicModel, MipSettings, ConflictGraph, StopeCandidatePool, StopeFramework, StopeRules, StopeSelectionResult
+
+# BlockModel: any __minetypes__ object with kind "block_model", or NumPy arrays.
+# Grid: kind "grid", or origin, size, and count arrays.
+# Table, Mesh, Polylines: values this library returns (kinds "table", "mesh", "polylines").
+# minetypes is the optional reference spec for the dict.
 
 class DubinsPath3D:
     @property
@@ -72,9 +76,9 @@ class DevelopmentRules:
 
 class DevelopmentLayout:
     @property
-    def segments(self) -> mt.Table: ...
+    def segments(self) -> Table: ...
     @property
-    def by_level(self) -> mt.Table: ...
+    def by_level(self) -> Table: ...
     @property
     def level_opening_costs(self) -> dict[int, float]: ...
     @property
@@ -85,8 +89,8 @@ class DevelopmentLayout:
     def dev_to_stope_arcs(self) -> NDArray[np.uint32]: ...    # shape (E_acc, 2): [stope_idx, dev_idx] for minescheduling
     @property
     def min_stope_clearance_m(self) -> float: ...
-    def to_polylines(self) -> mt.Polylines: ...               # mt.Polylines
-    def to_tunnel_mesh(self) -> mt.Mesh: ...                  # mt.Mesh
+    def to_polylines(self) -> Polylines: ...               # kind "polylines"
+    def to_tunnel_mesh(self) -> Mesh: ...                  # kind "mesh"
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> DevelopmentLayout: ...
@@ -114,7 +118,7 @@ def optimize_stopes_with_development(
     conflicts: ConflictGraph,
     dev_rules: DevelopmentRules,
     econ: EconomicModel,
-    model_or_density: mt.BlockModel | mt.Grid | NDArray[np.float64],
+    model_or_density: BlockModel | Grid | NDArray[np.float64],
     grades: Mapping[str, NDArray[np.float64]] | None = None,
     *,
     max_iterations: int = 5,
@@ -151,7 +155,7 @@ sel, layout = mp.optimize_stopes_with_development(
 )
 print("Min stope clearance (m):", layout.min_stope_clearance_m)
 dev_table = layout.by_level.to_polars()
-centrelines = layout.to_polylines()  # mt.Polylines
+centrelines = layout.to_polylines()  # kind "polylines"
 ```
 
 ## 3. Algorithms, Complexity, and Numerical Robustness
