@@ -22,7 +22,6 @@ from mineplanning import EconomicModel, PitResult, PushbackResult, SlopeSectorTa
 # BlockModel: any __minetypes__ object with kind "block_model", or NumPy arrays.
 # Grid: kind "grid", or origin, size, and count arrays.
 # Table, Mesh, Polylines: values this library returns (kinds "table", "mesh", "polylines").
-# minetypes is the optional reference spec for the dict.
 
 class RampRule:
     def __init__(

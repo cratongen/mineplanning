@@ -21,7 +21,6 @@ from mineplanning import DesignedPit, SlopeSectorTable, ValidationReport
 # BlockModel: any __minetypes__ object with kind "block_model", or NumPy arrays.
 # Grid: kind "grid", or origin, size, and count arrays.
 # Table: a value this library returns (kind "table").
-# minetypes is the optional reference spec for the dict.
 
 class DomainStrength:
     @staticmethod

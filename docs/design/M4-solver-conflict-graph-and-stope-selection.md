@@ -21,7 +21,6 @@ from mineplanning import EconomicModel, StopeCandidatePool, StopeFramework, Stop
 # BlockModel: any __minetypes__ object with kind "block_model", or NumPy arrays.
 # Grid: kind "grid", or origin, size, and count arrays.
 # Table, Mesh: values this library returns (kinds "table", "mesh").
-# minetypes is the optional reference spec for the dict.
 
 class PillarRules:
     def __init__(

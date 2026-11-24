@@ -22,7 +22,6 @@ from numpy.typing import NDArray
 # BlockModel: any __minetypes__ object with kind "block_model", or NumPy arrays.
 # Grid: kind "grid", or origin, size, and count arrays.
 # Table: a value this library returns (kind "table").
-# minetypes is the optional reference spec for the dict.
 
 class Destination:
     def __init__(
@@ -157,7 +156,7 @@ cu_pct = np.random.default_rng(42).lognormal(mean=-0.8, sigma=0.5, size=n_blocks
 domain = np.ones(n_blocks, dtype=np.int32)
 
 class Blocks:
-    """Any object with this method is accepted. A minetypes.BlockModel is one when that package is installed."""
+    """Any object implementing __minetypes__ with kind 'block_model' is accepted."""
 
     def __minetypes__(self) -> dict:
         return {

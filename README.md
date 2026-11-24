@@ -12,19 +12,15 @@ meshes, strings, and tables with the rest of the `cratongen` family through the
 
 `numpy` is the only required Python dependency.
 
-`minetypes` is the written spec of that protocol and an optional reference implementation.
-
 - **Block models and grids**: any object whose `__minetypes__()` dict has
   `"kind": "block_model"`, or NumPy arrays (`origin`, `size`, `count`, and the
   column arrays). The same call accepts a `"kind": "grid"` object plus those
   columns. Objects from `boitata` and `orebodies` qualify when they implement
-  the protocol. The grid rule is the protocol rule in the `minetypes` spec,
-  section 3.3: `origin` is the **minimum corner** of cell `(0, 0, 0)`,
-  `first_centroid = origin + 0.5 * size`, the linear index runs $x$ fastest
-  (`p = ix + nx * (iy + ny * iz)`), and 3D C-contiguous views have shape
-  `(nz, ny, nx)`. A caller who stored the first centroid subtracts half a cell
-  from `origin`. The optional reference implementation exposes
-  `Grid.from_centroids` for that shift.
+  the protocol. In the grid rule, `origin` is the **minimum corner** of cell
+  `(0, 0, 0)`, `first_centroid = origin + 0.5 * size`, the linear index runs
+  $x$ fastest (`p = ix + nx * (iy + ny * iz)`), and 3D C-contiguous views have
+  shape `(nz, ny, nx)`. A caller who stored the first centroid subtracts half
+  a cell from `origin`.
 - **Solids, surfaces, strings, and tables**: this library returns objects whose
   protocol kinds are `mesh`, `polylines`, and `table`. Mesh booleans, clipping,
   and block fractions are top-level functions (`wireframes` or `mineplanning`).
@@ -64,7 +60,6 @@ API follows the `cratongen` family conventions:
   on thread count. `mineplanning-core` and `mineplanning-solver` are published
   as Rust crates. `minescheduling` depends on those two crates. That dependency
   is Rust only. The `pyo3` layer reads protocol arrays with `PyReadonlyArray`.
-  Linking the `minetypes` Rust crate for those views is optional.
 - **Bindings**: `pyo3` (`abi3-py311`) built with `maturin`.
 - **Runtime dependencies**: `numpy` is the only required Python dependency.
   `matplotlib` is an optional extra (`pip install "mineplanning[plot]"`).
@@ -294,15 +289,14 @@ Recorded from the owner interview of 2026-11-19:
    this workspace (`mineplanning-core` and `mineplanning-solver`), are published
    as Rust crates, and are reused by `minescheduling` at the Rust level only.
    Neither Python package imports the other.
-3. **Protocol, with `minetypes` as the optional spec (2026-11-22)**: this
-   replaces item 3 of the 2026-11-19 decisions. Functions accept any
-   `block_model` protocol object or NumPy arrays and return protocol kinds
-   `table`, `mesh`, and `polylines`. The grid rule from review C1 is a protocol
-   rule (`minetypes` spec, section 3.3): `origin` is the minimum corner of cell
-   `(0, 0, 0)`, 1D indexing runs $x$ fastest, and 3D array views have shape
-   `(nz, ny, nx)`. `minetypes` is that written spec and an optional reference
-   implementation. `numpy` is the only required Python dependency. Operations
-   are top-level functions in `mineplanning`.
+3. **Protocol handoff (2026-11-22)**: this replaces item 3 of the 2026-11-19
+   decisions. Functions accept any `block_model` protocol object (`__minetypes__`
+   protocol version 1) or NumPy arrays and return protocol kinds `table`,
+   `mesh`, and `polylines`. The grid rule from review C1 is a protocol rule:
+   `origin` is the minimum corner of cell `(0, 0, 0)`, 1D indexing runs $x$
+   fastest, and 3D array views have shape `(nz, ny, nx)`. `numpy` is the only
+   required Python dependency. Operations are top-level functions in
+   `mineplanning`.
 4. **Stope optimizer formulation**: candidate stope shapes are generated per
    section by dynamic programming over the stope coordinate framework (level,
    strike span, dip, true mining width, wall continuity, and dilution skins),
