@@ -1,0 +1,33 @@
+# mineplanning
+
+`mineplanning` (`import mineplanning as mp`) plans open-pit and underground
+mines. A Rust core does the work and Python calls it. NumPy is the only
+required dependency.
+
+Release 0.1 covers the inputs every later step needs:
+
+- `mp.evaluate_economics` routes each block to waste or to its best process
+  destination and returns its value, tonnes, and contained and recovered metal.
+- `mp.SlopeSectorTable` holds inter-ramp angles by geotechnical domain and
+  wall azimuth, with cosine, linear, or stepped interpolation between knots.
+- `mp.build_slope_precedence` turns that table into the arcs a pit must honour:
+  each block points to the blocks above it that come out first.
+- `mp.PrecedenceGraph` stores those arcs, rejects cycles, and computes the
+  closure of any set of blocks.
+
+## Inputs
+
+Pass any object whose `__minetypes__()` dict has kind `block_model` (regular
+or masked) or `grid`, or a plain mapping with `origin`, `size`, `count` and
+`columns`. `origin` is the minimum corner of cell `(0, 0, 0)`, the linear index
+runs x fastest (`p = ix + nx * (iy + ny * iz)`), and a 3D column has shape
+`(nz, ny, nx)`. A boitata `BlockModel` works as it is.
+
+Columns come by name from the model or as arrays. Density is in t/m3 and
+lengths in metres. A density of zero or NaN marks air.
+
+## Install
+
+```sh
+pip install mineplanning
+```

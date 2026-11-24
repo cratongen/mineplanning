@@ -1,0 +1,16 @@
+[package]
+name = "mineplanning-pit"
+description = "Slope-cone precedence for open-pit shells"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+
+[dependencies]
+mineplanning-core.workspace = true
+mineplanning-solver.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "mineplanning-solver"
+description = "Precedence graphs and, in later milestones, the in-house pit and MIP solvers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+
+[dependencies]
+mineplanning-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

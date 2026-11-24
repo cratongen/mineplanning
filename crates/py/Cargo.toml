@@ -1,0 +1,23 @@
+[package]
+name = "mineplanning-py"
+description = "Python bindings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "_mineplanning"
+crate-type = ["cdylib"]
+
+[dependencies]
+mineplanning-core.workspace = true
+mineplanning-solver.workspace = true
+mineplanning-pit.workspace = true
+numpy.workspace = true
+pyo3.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

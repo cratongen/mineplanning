@@ -1,0 +1,24 @@
+site_name: mineplanning
+site_description: Open-pit and underground mine planning, block value, and slope precedence.
+docs_dir: docs
+exclude_docs: |
+  design/
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - content.code.copy
+markdown_extensions:
+  - admonition
+  - attr_list
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.snippets:
+      base_path: ["."]
+      check_paths: true
+  - toc:
+      permalink: true
+nav:
+  - Home: index.md
+  - Guide:
+      - Block value and slope precedence: guide/value-and-precedence.md

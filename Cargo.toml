@@ -1,0 +1,35 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+repository = "https://github.com/cratongen/mineplanning"
+
+[workspace.dependencies]
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "1"
+pyo3 = { version = "0.29", features = ["abi3-py311"] }
+numpy = "0.29"
+mineplanning-core = { version = "0.1.0", path = "crates/core" }
+mineplanning-solver = { version = "0.1.0", path = "crates/solver" }
+mineplanning-pit = { version = "0.1.0", path = "crates/pit" }
+
+[workspace.lints.clippy]
+needless_range_loop = "allow"
+type_complexity = "allow"
+too_many_arguments = "allow"
+# `!(x > 0.0)` also rejects NaN, which is the point of those guards.
+neg_cmp_op_on_partial_ord = "allow"
+
+[profile.test]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 3

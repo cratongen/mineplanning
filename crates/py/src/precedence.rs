@@ -1,0 +1,201 @@
+use mineplanning_pit::{PrecedenceBuild, build_slope_precedence};
+use mineplanning_solver::PrecedenceGraph;
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyUntypedArrayMethods};
+use pyo3::prelude::*;
+
+use crate::slope_table::PySlopeSectorTable;
+use crate::{GridArgs, frozen, grid, invalid, to_py};
+
+#[pyclass(module = "mineplanning", name = "PrecedenceGraph", frozen)]
+pub struct PyPrecedenceGraph {
+    inner: PrecedenceGraph,
+}
+
+impl PyPrecedenceGraph {
+    fn node(&self, node: i64) -> PyResult<u32> {
+        if node < 0 || node >= i64::from(self.inner.n_nodes()) {
+            return Err(invalid(format!(
+                "node {node} is outside a graph of {} nodes",
+                self.inner.n_nodes()
+            )));
+        }
+        Ok(node as u32)
+    }
+
+    fn mask<'a>(&self, mask: &'a PyReadonlyArray1<bool>) -> PyResult<&'a [bool]> {
+        let values = mask.as_slice()?;
+        if values.len() != self.inner.n_nodes() as usize {
+            return Err(invalid(format!(
+                "mask has {} entries; the graph has {} nodes",
+                values.len(),
+                self.inner.n_nodes()
+            )));
+        }
+        Ok(values)
+    }
+}
+
+#[pymethods]
+impl PyPrecedenceGraph {
+    /// `arcs` is `(E, 2)`: row `(i, j)` means block `i` needs block `j` mined first.
+    #[new]
+    fn new(py: Python, n_nodes: u32, arcs: &Bound<PyAny>) -> PyResult<Self> {
+        let np = py.import("numpy")?;
+        let array = np.call_method1("asarray", (arcs,))?;
+        let size: usize = array.getattr("size")?.extract()?;
+        let array = if size == 0 {
+            np.call_method1("empty", ((0, 2), "int64"))?
+        } else {
+            array
+        };
+        let kind: String = array.getattr("dtype")?.getattr("kind")?.extract()?;
+        if kind != "i" && kind != "u" {
+            return Err(invalid(format!(
+                "arcs must be integers; got dtype kind {kind:?}"
+            )));
+        }
+        let array = np.call_method1("ascontiguousarray", (array, "int64"))?;
+        let array = array
+            .cast_into::<PyArray2<i64>>()
+            .map_err(|_| invalid("arcs must have shape (E, 2)"))?;
+        let view = array.readonly();
+        let shape = view.shape();
+        if shape[1] != 2 {
+            return Err(invalid(format!(
+                "arcs must have shape (E, 2); got ({}, {})",
+                shape[0], shape[1]
+            )));
+        }
+        let flat = view.as_slice()?;
+        let mut pairs = Vec::with_capacity(shape[0]);
+        for pair in flat.chunks_exact(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if a < 0 || b < 0 || a >= i64::from(n_nodes) || b >= i64::from(n_nodes) {
+                return Err(invalid(format!(
+                    "arc ({a}, {b}) is outside a graph of {n_nodes} nodes"
+                )));
+            }
+            pairs.push((a as u32, b as u32));
+        }
+        let inner = py
+            .detach(|| PrecedenceGraph::from_arcs(n_nodes, pairs))
+            .map_err(to_py)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn n_nodes(&self) -> u32 {
+        self.inner.n_nodes()
+    }
+
+    #[getter]
+    fn n_arcs(&self) -> usize {
+        self.inner.n_arcs()
+    }
+
+    /// `(E, 2)` uint32, sorted by block then predecessor.
+    #[getter]
+    fn arcs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        let flat: Vec<u32> = self.inner.arcs().into_iter().flatten().collect();
+        let array = PyArray1::from_vec(py, flat).reshape([self.inner.n_arcs(), 2])?;
+        array.getattr("flags")?.setattr("writeable", false)?;
+        Ok(array)
+    }
+
+    /// Blocks that must be mined before `node`.
+    fn predecessors_of<'py>(
+        &self,
+        py: Python<'py>,
+        node: i64,
+    ) -> PyResult<Bound<'py, PyArray1<u32>>> {
+        frozen(py, self.inner.predecessors(self.node(node)?).to_vec())
+    }
+
+    /// Blocks that need `node` mined first.
+    fn successors_of<'py>(
+        &self,
+        py: Python<'py>,
+        node: i64,
+    ) -> PyResult<Bound<'py, PyArray1<u32>>> {
+        frozen(py, self.inner.successors(self.node(node)?).to_vec())
+    }
+
+    fn is_closed(&self, mask: PyReadonlyArray1<bool>) -> PyResult<bool> {
+        Ok(self.inner.is_closed(self.mask(&mask)?))
+    }
+
+    fn closure_of<'py>(
+        &self,
+        py: Python<'py>,
+        mask: PyReadonlyArray1<bool>,
+    ) -> PyResult<Bound<'py, PyArray1<bool>>> {
+        let values = self.mask(&mask)?;
+        let out = py.detach(|| self.inner.closure_of(values));
+        frozen(py, out)
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        self.inner.to_json().map_err(to_py)
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Self> {
+        PrecedenceGraph::from_json(json_str)
+            .map(|inner| Self { inner })
+            .map_err(to_py)
+    }
+
+    fn __eq__(&self, other: &Bound<PyAny>) -> bool {
+        other.cast::<Self>().is_ok_and(|o| {
+            let o = o.get();
+            o.inner.n_nodes() == self.inner.n_nodes() && o.inner.arcs() == self.inner.arcs()
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PrecedenceGraph({} nodes, {} arcs)",
+            self.inner.n_nodes(),
+            self.inner.n_arcs()
+        )
+    }
+}
+
+/// Called by `mineplanning._protocol.build_slope_precedence` after it reads the model.
+#[pyfunction]
+#[pyo3(signature = (grid_args, slopes, domain, density, max_bench_span, use_ramp_allowance, reduce, memory_budget_bytes))]
+fn _build_slope_precedence(
+    py: Python,
+    grid_args: GridArgs,
+    slopes: PyRef<PySlopeSectorTable>,
+    domain: PyReadonlyArray1<i32>,
+    density: Option<PyReadonlyArray1<f64>>,
+    max_bench_span: u32,
+    use_ramp_allowance: bool,
+    reduce: bool,
+    memory_budget_bytes: Option<u64>,
+) -> PyResult<PyPrecedenceGraph> {
+    let grid = grid(grid_args)?;
+    let domain = domain.as_slice()?;
+    let density = match &density {
+        Some(d) => Some(d.as_slice()?),
+        None => None,
+    };
+    let table = slopes.inner.clone();
+    let build = PrecedenceBuild {
+        max_bench_span,
+        use_ramp_allowance,
+        reduce,
+        memory_budget_bytes,
+    };
+    let inner = py
+        .detach(|| build_slope_precedence(&grid, domain, density, &table, &build))
+        .map_err(to_py)?;
+    Ok(PyPrecedenceGraph { inner })
+}
+
+pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
+    m.add_class::<PyPrecedenceGraph>()?;
+    m.add_function(wrap_pyfunction!(_build_slope_precedence, m)?)?;
+    Ok(())
+}
