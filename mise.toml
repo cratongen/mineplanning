@@ -1,6 +1,9 @@
 [env]
 _.path = ["~/.cargo/bin"]
 UV_PYTHON = "3.13"
+# Windows consoles default to cp1252; examples and tests print non-ASCII text.
+PYTHONUTF8 = "1"
+PYTHONIOENCODING = "utf-8"
 
 [tools]
 python = ["3.13", "3.11", "3.15"]
