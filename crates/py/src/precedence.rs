@@ -8,7 +8,7 @@ use crate::{GridArgs, frozen, grid, invalid, to_py};
 
 #[pyclass(module = "mineplanning", name = "PrecedenceGraph", frozen)]
 pub struct PyPrecedenceGraph {
-    inner: PrecedenceGraph,
+    pub(crate) inner: PrecedenceGraph,
 }
 
 impl PyPrecedenceGraph {

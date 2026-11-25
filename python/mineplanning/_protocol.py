@@ -180,6 +180,172 @@ def evaluate_economics(
     return _ext._evaluate_economics(m.grid, econ, rho, cols, revenue_factor)
 
 
+def _model_economics_inputs(
+    model: Any,
+    econ: _ext.EconomicModel,
+    density: Any,
+    grades: Mapping[str, Any] | None,
+    caller: str,
+) -> tuple[tuple[Any, ...], np.ndarray, dict[str, np.ndarray]]:
+    m = read_model(model)
+    if m.length_unit not in (None, "m"):
+        raise InvalidInput(f"{caller} needs lengths in metres; the model's length_unit is {m.length_unit!r}")
+    if isinstance(density, str) and m.units.get(density) not in _TONNES_PER_M3:
+        raise InvalidInput(f"density column {density!r} is in {m.units[density]!r}; pass t/m3")
+    rho = floats(column(m, density, "density"), "density")
+    given = dict(grades or {})
+    needed = {d.grade_attr for d in econ.destinations if d.kind == "process"}
+    cols = {
+        name: floats(column(m, given.get(name, name), f"grade {name!r}"), f"grade {name!r}")
+        for name in needed
+    }
+    return m.grid, rho, cols
+
+
+def pseudoflow_max_closure(
+    graph: _ext.PrecedenceGraph,
+    weights: Any,
+    *,
+    rule: str = "race",
+) -> tuple[np.ndarray, float, _ext.SolveRecord]:
+    """Solve the maximum-weight closure problem on ``graph`` with Hochbaum's pseudoflow algorithm.
+
+    Parameters
+    ----------
+    graph
+        Acyclic precedence graph where arc ``(i, j)`` requires predecessor ``j``
+        to be included whenever node ``i`` is included.
+    weights
+        1D numeric array of node weights of length ``graph.n_nodes``.
+    rule
+        Active-root selection rule: ``"race"``, ``"highest_label"``, or
+        ``"lowest_label"``.
+
+    Returns
+    -------
+    tuple[numpy.ndarray, float, SolveRecord]
+        Boolean minimal maximum-closure mask, total closure weight, and solver
+        telemetry record.
+    """
+    arr = np.asarray(weights)
+    if arr.ndim != 1:
+        raise InvalidInput(f"weights must be a 1D array; got shape {arr.shape}")
+    w = floats(arr, "weights")
+    return _ext._pseudoflow_max_closure(graph, w, rule=rule)
+
+
+def solve_ultimate_pit(
+    model: Any,
+    graph: _ext.PrecedenceGraph,
+    econ: _ext.EconomicModel,
+    density: Any = "density",
+    grades: Mapping[str, Any] | None = None,
+    *,
+    revenue_factor: float = 1.0,
+    rule: str = "race",
+) -> _ext.PitResult:
+    """Value every block at ``revenue_factor`` and solve the ultimate pit closure.
+
+    Parameters
+    ----------
+    model
+        A ``__minetypes__`` object of kind ``block_model`` (regular or masked) or
+        ``grid``, or a mapping with ``origin``, ``size``, ``count`` and optional
+        ``rotation``, ``index``, and ``columns``. Lengths are metres.
+    graph
+        Precedence graph over the blocks of ``model``.
+    econ
+        Economic model with waste and process destinations.
+    density
+        Column name or array in t/m3. Zero or NaN marks air.
+    grades
+        Grade arrays keyed by each process destination's ``grade_attr``. A
+        missing key reads the column of that name from ``model``.
+    revenue_factor
+        Positive factor multiplying process destination revenues.
+    rule
+        Active-root selection rule: ``"race"``, ``"highest_label"``, or
+        ``"lowest_label"``.
+
+    Returns
+    -------
+    PitResult
+        Closure mask, rock/ore/waste tonnages, stripping ratio, total value,
+        per-block destination index, and solver record.
+    """
+    grid, rho, cols = _model_economics_inputs(model, econ, density, grades, "solve_ultimate_pit")
+    return _ext._solve_ultimate_pit(
+        grid,
+        graph,
+        econ,
+        rho,
+        cols,
+        revenue_factor=float(revenue_factor),
+        rule=rule,
+    )
+
+
+def solve_nested_shells(
+    model: Any,
+    graph: _ext.PrecedenceGraph,
+    econ: _ext.EconomicModel,
+    density: Any = "density",
+    grades: Mapping[str, Any] | None = None,
+    *,
+    revenue_factors: Any = None,
+    warm_start: bool = True,
+    rule: str = "race",
+) -> _ext.NestedShellsResult:
+    """Solve nested pit shells across an increasing or decreasing sequence of revenue factors.
+
+    Parameters
+    ----------
+    model
+        As in :func:`solve_ultimate_pit`.
+    graph
+        Precedence graph over the blocks of ``model``.
+    econ
+        Economic model with waste and process destinations.
+    density
+        Column name or array in t/m3. Zero or NaN marks air.
+    grades
+        Grade arrays keyed by each process destination's ``grade_attr``.
+    revenue_factors
+        1D sequence or array of strictly increasing or strictly decreasing
+        positive revenue factors. None uses 49 factors from 0.30 to 1.50 in
+        steps of 0.025.
+    warm_start
+        Transfer the normalized pseudoflow forest, arc flows, and distance
+        labels from each revenue factor to the next.
+    rule
+        Active-root selection rule: ``"race"``, ``"highest_label"``, or
+        ``"lowest_label"``.
+
+    Returns
+    -------
+    NestedShellsResult
+        Revenue factors, tuple of ``PitResult`` shells, and ``shell_of_block``
+        index array (``0..m-1``, or ``-1`` if unmined).
+    """
+    grid, rho, cols = _model_economics_inputs(model, econ, density, grades, "solve_nested_shells")
+    rfs = None
+    if revenue_factors is not None:
+        arr = np.asarray(revenue_factors)
+        if arr.ndim != 1:
+            raise InvalidInput(f"revenue_factors must be 1D; got shape {arr.shape}")
+        rfs = floats(arr, "revenue_factors")
+    return _ext._solve_nested_shells(
+        grid,
+        graph,
+        econ,
+        rho,
+        cols,
+        revenue_factors=rfs,
+        warm_start=bool(warm_start),
+        rule=rule,
+    )
+
+
 def build_slope_precedence(
     model: Any,
     slopes: _ext.SlopeSectorTable,

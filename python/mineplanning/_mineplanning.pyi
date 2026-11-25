@@ -291,6 +291,82 @@ class StopeCandidatePool:
     def from_json(json_str: str) -> StopeCandidatePool: ...
     def __len__(self) -> int: ...
 
+class SolveRecord:
+    @property
+    def variant_used(self) -> Literal["lowest_label", "highest_label"]: ...
+    @property
+    def solve_time_s(self) -> float: ...
+    @property
+    def warm_started(self) -> bool: ...
+    @property
+    def mergers(self) -> int: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> SolveRecord: ...
+
+class PitResult:
+    @property
+    def revenue_factor(self) -> float: ...
+    @property
+    def mask(self) -> NDArray[np.bool_]: ...
+    @property
+    def total_tonnes(self) -> float: ...
+    @property
+    def ore_tonnes(self) -> float: ...
+    @property
+    def waste_tonnes(self) -> float: ...
+    @property
+    def strip_ratio(self) -> float: ...
+    @property
+    def total_value(self) -> float: ...
+    @property
+    def destination_idx(self) -> NDArray[np.int32]: ...
+    @property
+    def record(self) -> SolveRecord: ...
+    def to_table(self) -> Table: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> PitResult: ...
+
+class NestedShellsResult:
+    @property
+    def revenue_factors(self) -> NDArray[np.float64]: ...
+    @property
+    def shells(self) -> tuple[PitResult, ...]: ...
+    @property
+    def shell_of_block(self) -> NDArray[np.int32]: ...
+    def to_table(self) -> Table: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> NestedShellsResult: ...
+
+def pseudoflow_max_closure(
+    graph: PrecedenceGraph,
+    weights: NDArray[np.float64],
+    *,
+    rule: Literal["race", "highest_label", "lowest_label"] = "race",
+) -> tuple[NDArray[np.bool_], float, SolveRecord]: ...
+def solve_ultimate_pit(
+    model: Any,
+    graph: PrecedenceGraph,
+    econ: EconomicModel,
+    density: NDArray[np.float64] | str = "density",
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
+    *,
+    revenue_factor: float = 1.0,
+    rule: Literal["race", "highest_label", "lowest_label"] = "race",
+) -> PitResult: ...
+def solve_nested_shells(
+    model: Any,
+    graph: PrecedenceGraph,
+    econ: EconomicModel,
+    density: NDArray[np.float64] | str = "density",
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
+    *,
+    revenue_factors: Sequence[float] | NDArray[np.float64] | None = None,
+    warm_start: bool = True,
+    rule: Literal["race", "highest_label", "lowest_label"] = "race",
+) -> NestedShellsResult: ...
 def _evaluate_economics(
     grid_args: tuple[Any, ...],
     econ: EconomicModel,
@@ -325,3 +401,28 @@ def generate_stope_candidates(
     *,
     domain: NDArray[np.int32] | NDArray[np.uint32] | str | None = None,
 ) -> StopeCandidatePool: ...
+def _pseudoflow_max_closure(
+    graph: PrecedenceGraph,
+    weights: NDArray[np.float64],
+    *,
+    rule: Literal["race", "highest_label", "lowest_label"] = "race",
+) -> tuple[NDArray[np.bool_], float, SolveRecord]: ...
+def _solve_ultimate_pit(
+    grid_args: tuple[Any, ...],
+    graph: PrecedenceGraph,
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    grades: Mapping[str, NDArray[np.float64]],
+    revenue_factor: float = 1.0,
+    rule: Literal["race", "highest_label", "lowest_label"] = "race",
+) -> PitResult: ...
+def _solve_nested_shells(
+    grid_args: tuple[Any, ...],
+    graph: PrecedenceGraph,
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    grades: Mapping[str, NDArray[np.float64]],
+    revenue_factors: NDArray[np.float64] | None = None,
+    warm_start: bool = True,
+    rule: Literal["race", "highest_label", "lowest_label"] = "race",
+) -> NestedShellsResult: ...

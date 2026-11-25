@@ -86,6 +86,22 @@ impl PrecedenceGraph {
         self.out_targets.len()
     }
 
+    pub fn out_offsets(&self) -> &[u32] {
+        &self.out_offsets
+    }
+
+    pub fn out_targets(&self) -> &[u32] {
+        &self.out_targets
+    }
+
+    pub fn in_offsets(&self) -> &[u32] {
+        &self.in_offsets
+    }
+
+    pub fn in_sources(&self) -> &[u32] {
+        &self.in_sources
+    }
+
     /// `(from, predecessor)` rows, ordered by `from` then predecessor.
     pub fn arcs(&self) -> Vec<[u32; 2]> {
         let mut out = Vec::with_capacity(self.n_arcs());

@@ -1,8 +1,9 @@
 //! Solvers shared with `minescheduling` at the Rust crate level.
-//!
-//! M1 ships the precedence graph. Pseudoflow, simplex, and branch-and-bound
-//! arrive with the milestones that use them.
 
 pub mod graph;
+pub mod pseudoflow;
 
 pub use graph::PrecedenceGraph;
+pub use pseudoflow::{
+    PseudoflowWorkspace, SelectionRule, SolveRecord, pseudoflow_max_closure, solve_max_closure,
+};

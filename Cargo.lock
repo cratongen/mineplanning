@@ -89,6 +89,8 @@ version = "0.1.0"
 dependencies = [
  "mineplanning-core",
  "mineplanning-solver",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

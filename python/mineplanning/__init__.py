@@ -1,4 +1,4 @@
-"""Open-pit and underground mine planning: block value, slope precedence, stope candidates, and shared solvers."""
+"""Open-pit and underground mine planning: block value, slope precedence, pits and nested shells, stope candidates, and shared solvers."""
 
 import copyreg
 
@@ -6,9 +6,12 @@ from mineplanning._mineplanning import (
     BlockValuation,
     Destination,
     EconomicModel,
+    NestedShellsResult,
+    PitResult,
     PrecedenceGraph,
     SlopeSectorRow,
     SlopeSectorTable,
+    SolveRecord,
     StopeCandidate,
     StopeCandidatePool,
     StopeFramework,
@@ -20,6 +23,9 @@ from mineplanning._protocol import (
     build_slope_precedence,
     evaluate_economics,
     generate_stope_candidates,
+    pseudoflow_max_closure,
+    solve_nested_shells,
+    solve_ultimate_pit,
 )
 from mineplanning.errors import (
     InvalidInput,
@@ -32,9 +38,12 @@ from mineplanning.errors import (
 for _cls in (
     Destination,
     EconomicModel,
+    NestedShellsResult,
+    PitResult,
     PrecedenceGraph,
     SlopeSectorRow,
     SlopeSectorTable,
+    SolveRecord,
     StopeCandidate,
     StopeCandidatePool,
     StopeFramework,
@@ -50,10 +59,13 @@ __all__ = [
     "InvalidInput",
     "MemoryLimitExceeded",
     "MineplanningError",
+    "NestedShellsResult",
+    "PitResult",
     "PrecedenceCycle",
     "PrecedenceGraph",
     "SlopeSectorRow",
     "SlopeSectorTable",
+    "SolveRecord",
     "SolverError",
     "StopeCandidate",
     "StopeCandidatePool",
@@ -64,4 +76,7 @@ __all__ = [
     "build_slope_precedence",
     "evaluate_economics",
     "generate_stope_candidates",
+    "pseudoflow_max_closure",
+    "solve_nested_shells",
+    "solve_ultimate_pit",
 ]

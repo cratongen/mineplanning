@@ -4,6 +4,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyType;
 
 mod economics;
+mod pit;
 mod precedence;
 mod slope_table;
 mod stope;
@@ -81,5 +82,6 @@ fn _mineplanning(m: &Bound<PyModule>) -> PyResult<()> {
     slope_table::register(m)?;
     precedence::register(m)?;
     stope::register(m)?;
+    pit::register(m)?;
     Ok(())
 }

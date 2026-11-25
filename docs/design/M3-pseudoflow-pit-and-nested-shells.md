@@ -5,7 +5,7 @@
 Milestone 3 implements the core maximum-closure engine in `crates/solver` (`mineplanning-solver`) and the ultimate pit and nested shell solvers in `crates/pit` (`mineplanning-pit`):
 1. **Hochbaum's pseudoflow maximum-closure solver (`pseudoflow_max_closure`)**: solves the maximum-weight closure problem on any acyclic `PrecedenceGraph` using a normalized forest of rooted trees, supporting highest-label FIFO, lowest-label FIFO, and a dual-thread race that terminates as soon as the faster thread clears all active excesses.
 2. **Strict minimal-closure tie-breaking**: excludes zero-value boundary waste and floating-point roundoff noise by accepting only nodes whose root excess exceeds the scaled threshold $\varepsilon = 10^{-9}\max(1, \max_i |w_i|)$.
-3. **Ultimate pit (`solve_ultimate_pit`) and warm-started nested shells (`solve_nested_shells`)**: evaluates multi-destination block values on the fly across any increasing or decreasing sequence of revenue factors $\lambda_1, \dots, \lambda_m$ and transfers the normalized pseudoflow forest, arc flows, and distance labels from $\lambda_k$ to $\lambda_{k+1}$, cutting only modified nodes to subtree roots.
+3. **Ultimate pit (`solve_ultimate_pit`) and warm-started nested shells (`solve_nested_shells`)**: evaluates multi-destination block values on the fly across any increasing or decreasing sequence of revenue factors $\lambda_1, \dots, \lambda_m$ and transfers the normalized pseudoflow forest, arc flows, and distance labels from $\lambda_k$ to $\lambda_{k+1}$, moving each weight change along its tree path to the root.
 
 Because `mineplanning-solver` is shared with `minescheduling` at the Rust level, this exact same pseudoflow engine serves both M3 ultimate pit / nested shells and `minescheduling`'s Bienstock-Zuckerberg (BZ) time-expanded closure pricing subproblems.
 
@@ -140,25 +140,23 @@ Instead of maintaining a feasible flow or standard push-relabel preflows on expl
    $$\varepsilon = 10^{-9} \cdot \max\Bigl(1.0,\; \max_{0 \le i < N} |w_i|\Bigr)$$
    Any excess $|e(u)| \le \varepsilon$ is treated as strictly zero to prevent floating-point cancellation cycles on weights up to $10^8$.
 2. **Initialization**:
-   - Every node $i \in V$ starts as the singleton root of its own tree (`parent[i] = NONE`), with initial excess $e(i) = w_i$, distance label $d(i) = 1$, and current-arc cursor `cur_arc[i] = 0`.
-   - A root node $r$ is **strong** (active) if $e(r) > \varepsilon$ and $d(r) < N$, and **weak** if $e(r) \le \varepsilon$.
-   - Insert all strong roots with $d(r) = 1$ into label bucket `buckets[1]`.
-3. **Main forest loop (Highest-Label or Lowest-Label FIFO)**:
-   While there exists a non-empty bucket at label $L \in \{1, \dots, N-1\}$ (selecting the largest active $L$ in `HighestLabel` mode or the smallest active $L$ in `LowestLabel` mode):
-   - Pop or inspect the front strong root $r$ of `buckets[L]`.
-   - Find an active node $u$ in the tree of $r$ with $d(u) = L$ that has an admissible residual arc $(u, v)$ with residual capacity $c_f(u, v) > \varepsilon$ and $d(v) = L - 1$:
-     - Scan $u$'s outgoing precedence arcs $(u, v) \in \mathcal{E}$ (infinite capacity $c_f(u, v) = \infty$) and incoming precedence arcs $(v, u) \in \mathcal{E}$ carrying positive tree/residual flow $f(v, u) > \varepsilon$ (residual backward capacity $c_f(u, v) = f(v, u)$).
-     - If no admissible arc exists at $u$, relabel $d(u) \leftarrow \min \{ d(v) + 1 \mid c_f(u, v) > \varepsilon \} \cup \{N\}$ and advance the tree DFS scan to the next node in $T(r)$.
-   - **Merger along admissible arc $(u, v)$**:
-     Let $r_v = \text{root}(v)$ be the root of $v$'s tree ($r_v \ne r$ because tree edges always satisfy $d \le L$ and $d(v) = L - 1$).
-     - **Path reversal in $T(r)$**: invert the parent-child edges along the unique tree path from $r$ to $u$ so that $u$ becomes the root of $T(r)$ and then attach $u$ as a child of $v$ via edge $(u, v)$.
-     - **Flow push (renormalization) from $r$ to $r_v$**: push $\delta = e(r) > \varepsilon$ along the path $r \leadsto u \to v \leadsto r_v$. For each edge on the path, if the push exceeds the capacity of a backward tree edge $(a, b)$ of capacity $c_f < \delta$, split the tree at the bottleneck edge $(a, b)$, saturating $(a, b)$ so the upper subtree becomes a new strong root with excess $\delta - c_f$, and continue pushing $c_f$ down to $r_v$.
-     - At $r_v$, update $e(r_v) \leftarrow e(r_v) + \delta_{\text{arrived}}$. If $r_v$ was weak ($e(r_v) \le 0$) and now satisfies $e(r_v) > \varepsilon$ with $d(r_v) < N$, insert $r_v$ into `buckets[d(r_v)]`.
-4. **Strict minimal maximum closure extraction**:
-   When no strong root remains with $d(r) < N$, the minimal maximum closure is the exact set of nodes belonging to trees whose root carries strictly positive excess above $\varepsilon$:
-   $$x_i^* = 1 \iff e\bigl(\text{root}(i)\bigr) > \varepsilon$$
-   Zero-value or zero-excess trees ($|e(\text{root}(i))| \le \varepsilon$) stay on the sink side ($x_i^* = 0$), guaranteeing the unique minimal-cardinality maximum-weight closure.
-- **Complexity**: $O(V E \log V)$ worst-case time, near-linear in practice on 3D slope DAGs; $O(V + E)$ space.
+   - Every node $i \in V$ starts as the singleton root of its own tree (`parent[i] = NONE`) with excess $e(i) = w_i$.
+   - A root $r$ is **strong** when $e(r) > \varepsilon$ and $d(r) < N$. Every other root is **weak**: a deficit root has $e(r) < -\varepsilon$, and a zero root has $|e(r)| \le \varepsilon$.
+   - Distance labels start at $d(v) = 1$ on strong trees and $d(v) = 0$ on weak trees. Any labels in $\{0, 1\}$ that are constant on each tree satisfy the validity condition $d(u) \le d(v) + 1$ on every residual arc $(u, v)$, whatever the current flow.
+   - Insert the strong roots into label buckets; `label_count[L]` counts the nodes at each label.
+3. **Main forest loop (Highest-Label or Lowest-Label FIFO)**, following Hochbaum's `hpf` reference code (`processRoot`, `findWeakNode`, `checkChildren`, `liftAll`):
+   - Take the front strong root $r$ of the highest (`HighestLabel`) or lowest (`LowestLabel`) non-empty bucket $L$.
+   - **Gap**: if $L > 0$ and `label_count[L - 1] = 0`, no residual arc leaves the nodes at labels $\ge L$ toward a lower label, so no residual path leads from $T(r)$ to a deficit root (deficit roots keep label 0). Lift every node of $T(r)$ to label $N$ and take the next root.
+   - **Scan**: walk $T(r)$ depth-first over the nodes with $d(u) = L$. At each node, look for a residual arc $(u, v)$ with $d(v) = L - 1$: an out-arc $(u, v) \in \mathcal{E}$ (infinite capacity) or an in-arc $(v, u) \in \mathcal{E}$ with flow $f(v, u) > \varepsilon$.
+   - **Relabel**: when a node has no such arc and no child left at label $L$, set $d(u) \leftarrow L + 1$ in post-order. Labels then stay non-decreasing from each root toward its leaves. If the scan ends without a merger, $r$ goes back into bucket $L + 1$.
+   - **Merger along $(u, v)$**: reverse the tree path from $r$ to $u$, attach $u$ below $v$, and push $e(r)$ along $u \to v \leadsto \text{root}(v)$. At a tree edge with residual capacity $c < $ the amount still moving, push $c$, cut the edge, and keep the rest as the excess of the cut-off subtree, which becomes a strong root at its own label. The root of $v$'s tree enters a bucket if its excess now exceeds $\varepsilon$.
+4. **Minimal maximum closure and optimality certificate**:
+   When no strong root remains, the minimal maximum closure is the residual reach of the strong roots:
+   $$x_i^* = 1 \iff i \text{ is reachable in the residual graph from a root } r \text{ with } e(r) > \varepsilon.$$
+   Every node has $w_i = e(i) + f(\delta^+(i)) - f(\delta^-(i))$ with $e(i) = 0$ off the roots, so a closure $C$ has $w(C) = e(C) - f(\bar C \to C)$, which is at most the total positive excess $P$. The reach set $S$ is residual-closed, so $f(\bar C \to C) = 0$ for $C = S$, and it reaches no deficit root (checked below), so $w(S) = P$ and $S$ is optimal. Any optimal closure must hold every positive root and admit no flow from outside, so it is residual-closed and contains $S$. This makes $S$ the unique minimal maximum closure. Zero-value boundary blocks and roundoff noise ($|e| \le \varepsilon$) stay out unless a residual path forces them in.
+   The solver checks that no root with $e(r) < -\varepsilon$ lies in $S$. A failed check would mean a lifted tree still reaches a deficit; the solver then resets the labels from the current flow (step 2) and resumes, and it returns `SolverError` after $\max(N, 64)$ resets. The Rust stress tests (60 layered DAGs times 9 revenue factors, both rules, cold and warm) record zero resets.
+   A strong tree's nodes are not all in $S$: a tree edge that carries no flow toward the root has no residual arc back from the root, and the node below it stays out. The first version of this design took $x_i^* = 1 \iff e(\text{root}(i)) > \varepsilon$, and treated zero roots as deficits in the certificate. That version returned non-minimal pits on ties and could not certify finished runs.
+- **Complexity**: Hochbaum (2008) bounds the labeling pseudoflow algorithm with dynamic trees at $O(mn \log n)$. This implementation walks tree paths without dynamic trees and has no proved bound of its own here. Run time is not measured. Space is $O(V + E)$.
 
 ### 3.3 Dual-Thread Racing Execution and Determinism
 
@@ -167,7 +165,7 @@ In `rule="race"` (the default):
    - Thread 0 runs `LowestLabel` FIFO.
    - Thread 1 runs `HighestLabel` FIFO.
 2. Each thread checks the stop flag every $256$ mergers. The first thread to finish sets the stop flag, aborting the slower thread.
-3. Because both rules enforce strict minimal closure $e(\text{root}(i)) > \varepsilon$, and the minimal maximum closure of any network is mathematically unique, **both threads always return the exact same boolean mask `x^*`**. If both finish before setting the flag, `LowestLabel` is selected deterministically.
+3. The minimal maximum closure is unique, and both rules finish at a flow whose residual reach of the strong roots is that closure, so **both threads return the same boolean mask `x^*`**. If both finish before the flag is set, the solver picks `LowestLabel`. Graphs with $N \le 64$ skip the second thread and run `LowestLabel` alone.
 
 ### 3.4 Warm-Started Nested Shell Forest Transfer
 
@@ -175,11 +173,10 @@ Given a sequence of revenue factors $\lambda_1, \lambda_2, \dots, \lambda_m$ (de
 1. Solve $\lambda_1$ from a cold start and retain the `PseudoflowWorkspace` (the forest topology `parent`, tree edge flows `arc_flow`, root excesses `excess`, and distance labels `label`).
 2. For each subsequent factor $\lambda_{k+1}$:
    - Compute new weights $w_i(\lambda_{k+1}) = \max_{d \in \mathcal{D}} \bigl(\lambda_{k+1} R_{i,d} - C_{i,d}\bigr)$ and weight deltas $\Delta_i = w_i(\lambda_{k+1}) - w_i(\lambda_k)$.
-   - **Why tree cutting requires flow conservation compensation**: in Hochbaum's normalized pseudoflow forest (Hochbaum 2008), a tree edge $e = (a, b)$ between child $i$ and parent $p = \text{parent}[i]$ carries a tree flow $f_e \ne 0$ that was pushed across $(a, b)$ to balance excesses between the subtree $T(i)$ and the rest of $p$'s tree. Simply severing $(i, p)$ and returning $f_e$ to zero without adjusting the endpoint excesses would violate the flow-balance invariant $\sum_{v \in V} e(v) = \sum_{v \in V} w_v$ by $\pm f_e$ and produce wrong root excesses!
-   - **Two exact parametric update paths**:
-     - **Path A (Monotone parametric root push, $\lambda_{k+1} \ge \lambda_k$, default for increasing revenue factors)**: because $R_{i,d} \ge 0$, every delta satisfies $\Delta_i \ge 0$. Keep the entire normalized forest topology (`parent` and `arc_flow`) and existing distance labels $d(i)$ intact! For each node $i$ with $\Delta_i > 0$, add an external excess $\Delta_i$ at $i$ and push $\Delta_i$ along the unique tree path from $i$ to its current root $r = \text{root}(i)$ (splitting at any backward bottleneck tree edge $(a, b)$ whose residual capacity $c_f < \delta$ is saturated along the way, just as in Step 3's renormalization). Every subtree remains normalized, total excess $\sum_{r} e(r) = \sum_i w_i(\lambda_{k+1})$ is conserved identically, and all existing distance labels remain valid because no new residual arcs pointing to lower labels were created outside the active roots.
-     - **Path B (General sign delta / decreasing revenue factors, with exact cut flow restoration)**: for each node $i$ with $|\Delta_i| > 0$, if $i$ is not a root, sever the tree edge $e$ between $i$ and $p = \text{parent}[i]$ carrying directed flow $f(a \to b) = \text{arc\_flow}[e]$: set $\text{arc\_flow}[e] \leftarrow 0$, add $+f(a \to b)$ to $\text{excess}[\text{root}(a)]$ and $-f(a \to b)$ to $\text{excess}[\text{root}(b)]$ (restoring exact flow conservation across the cut), make $i$ a subtree root (`parent[i] = NONE`), and update $e(i) \leftarrow e(i) + \Delta_i$. When any $\Delta_i < -\varepsilon$ (or any cut creates a negative root excess on a previously strong tree), reset distance labels $d(v) \leftarrow 1$ for all $v \in V$ so no residual arc violates the validity condition $d(u) \le d(v) + 1$.
-   - Rebuild the active FIFO label buckets from roots with $e(r) > \varepsilon$ and $d(r) < N$, and run the main pseudoflow loop to completion.
+   - **Delta transfer along tree paths**: a delta at a non-root node must reach its root through the tree, because the root holds the excess of the whole tree. For $\Delta_i > 0$, push $\Delta_i$ from $i$ to $\text{root}(i)$ as in a merger, cutting at any tree edge whose residual capacity runs out and leaving the remainder as the excess of the cut-off subtree. For $\Delta_i < 0$, pull $|\Delta_i|$ the same way: each tree edge on the path gives back flow toward $i$, and at an edge with too little flow to give, the solver cuts it and the cut-off subtree keeps the remaining deficit. Flow conservation holds at every node after each step.
+   - **Labels**: pushes add residual arcs only from a parent to a child, and labels never decrease from parent to child, so when every $\Delta_i \ge 0$ (an increasing revenue factor) the labels stay valid and the solver keeps them. A pull can leave a deficit root at a high label, which breaks the gap argument of step 3, so any $\Delta_i < 0$ resets the labels as in step 2.
+   - **An earlier design rejected here** severed the parent edge of each changed node and booked its flow on the two root excesses. That left the flow on the tree path above the cut unchanged, so node balances no longer matched the excesses and the warm and cold closures could differ.
+   - Rebuild the label buckets from roots with $e(r) > \varepsilon$ and $d(r) < N$, and run the main loop and the certificate of step 4.
 
 Because $w_i(\lambda) = \max_d (\lambda R_{i,d} - C_{i,d})$ is non-decreasing in $\lambda$ ($R_{i,d} \ge 0$), warm-started and cold-started minimal maximum closures satisfy strict nesting:
 $$\lambda_k \le \lambda_{k+1} \implies \text{Pit}(\lambda_k) \subseteq \text{Pit}(\lambda_{k+1})$$

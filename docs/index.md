@@ -14,6 +14,10 @@ Release 0.1 covers the inputs every later step needs:
   each block points to the blocks above it that come out first.
 - `mp.PrecedenceGraph` stores those arcs, rejects cycles, and computes the
   closure of any set of blocks.
+- `mp.pseudoflow_max_closure`, `mp.solve_ultimate_pit`, and
+  `mp.solve_nested_shells` find the smallest maximum-value pit with Hochbaum's
+  pseudoflow algorithm, and warm-start it across a run of revenue factors to
+  give nested shells.
 - `mp.StopeFramework`, `mp.StopeRules`, and `mp.generate_stope_candidates`
   discretize underground veins into planar or model-derived normal lattices,
   apply footwall, hangingwall, roof, and floor dilution skins at block-model
