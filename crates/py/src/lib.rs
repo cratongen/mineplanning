@@ -6,6 +6,7 @@ use pyo3::types::PyType;
 mod economics;
 mod precedence;
 mod slope_table;
+mod stope;
 
 /// Raises `mineplanning.errors.<kind>`.
 pub(crate) fn raise(kind: &str, message: String) -> PyErr {
@@ -79,5 +80,6 @@ fn _mineplanning(m: &Bound<PyModule>) -> PyResult<()> {
     economics::register(m)?;
     slope_table::register(m)?;
     precedence::register(m)?;
+    stope::register(m)?;
     Ok(())
 }

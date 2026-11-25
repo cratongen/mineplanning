@@ -1,4 +1,4 @@
-"""Open-pit and underground mine planning: block value, slope precedence, and shared solvers."""
+"""Open-pit and underground mine planning: block value, slope precedence, stope candidates, and shared solvers."""
 
 import copyreg
 
@@ -9,9 +9,18 @@ from mineplanning._mineplanning import (
     PrecedenceGraph,
     SlopeSectorRow,
     SlopeSectorTable,
+    StopeCandidate,
+    StopeCandidatePool,
+    StopeFramework,
+    StopeRules,
     __version__,
 )
-from mineplanning._protocol import Table, build_slope_precedence, evaluate_economics
+from mineplanning._protocol import (
+    Table,
+    build_slope_precedence,
+    evaluate_economics,
+    generate_stope_candidates,
+)
 from mineplanning.errors import (
     InvalidInput,
     MemoryLimitExceeded,
@@ -20,7 +29,17 @@ from mineplanning.errors import (
     SolverError,
 )
 
-for _cls in (Destination, EconomicModel, PrecedenceGraph, SlopeSectorRow, SlopeSectorTable):
+for _cls in (
+    Destination,
+    EconomicModel,
+    PrecedenceGraph,
+    SlopeSectorRow,
+    SlopeSectorTable,
+    StopeCandidate,
+    StopeCandidatePool,
+    StopeFramework,
+    StopeRules,
+):
     copyreg.pickle(_cls, lambda obj, cls=_cls: (cls.from_json, (obj.to_json(),)))
 del _cls
 
@@ -36,8 +55,13 @@ __all__ = [
     "SlopeSectorRow",
     "SlopeSectorTable",
     "SolverError",
+    "StopeCandidate",
+    "StopeCandidatePool",
+    "StopeFramework",
+    "StopeRules",
     "Table",
     "__version__",
     "build_slope_precedence",
     "evaluate_economics",
+    "generate_stope_candidates",
 ]

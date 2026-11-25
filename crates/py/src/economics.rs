@@ -187,7 +187,7 @@ impl PyDestination {
 )]
 #[derive(Clone, PartialEq)]
 pub struct PyEconomicModel {
-    inner: EconomicModel,
+    pub(crate) inner: EconomicModel,
 }
 
 #[pymethods]

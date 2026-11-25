@@ -242,6 +242,100 @@ def build_slope_precedence(
     )
 
 
+def generate_stope_candidates(
+    framework: _ext.StopeFramework,
+    rules: _ext.StopeRules,
+    econ: _ext.EconomicModel,
+    model_or_density: Any,
+    grades: Mapping[str, Any] | None = None,
+    *,
+    domain: Any = None,
+) -> _ext.StopeCandidatePool:
+    """Generate underground stope candidates across all levels and strike windows via section DP.
+
+    Parameters
+    ----------
+    framework
+        A :class:`StopeFramework` built with :meth:`StopeFramework.planar` or
+        :meth:`StopeFramework.model_derived`.
+    rules
+        A :class:`StopeRules` specifying strike length bounds, true-thickness
+        bounds, footwall/hangingwall/roof/floor dilution skins, cut-off grade,
+        wall-step continuity limit, and objective mode.
+    econ
+        The :class:`EconomicModel` with a process destination matching
+        ``rules.grade_attr``.
+    model_or_density
+        A ``__minetypes__`` object of kind ``block_model`` or ``grid``, a mapping
+        with ``origin``, ``size``, ``count`` and ``columns``, or a 1D/3D density
+        NumPy array in t/m3 matching ``framework``.
+    grades
+        Grade arrays keyed by attribute name. When ``model_or_density`` is a
+        block model, missing keys are read from its columns.
+    domain
+        Optional structural domain column name or integer array. Required when
+        ``rules.allowed_domains`` is set.
+
+    Returns
+    -------
+    StopeCandidatePool
+        All evaluated candidates (viable and rejected) with their wall coordinates,
+        true widths, designed and dilution skin tonnages and metals, lattice
+        resolution bounds, and multi-reason rejection codes.
+    """
+    if not isinstance(framework, _ext.StopeFramework):
+        raise InvalidInput(f"framework must be a StopeFramework; got {type(framework).__name__}")
+    if not isinstance(rules, _ext.StopeRules):
+        raise InvalidInput(f"rules must be a StopeRules; got {type(rules).__name__}")
+    if not isinstance(econ, _ext.EconomicModel):
+        raise InvalidInput(f"econ must be an EconomicModel; got {type(econ).__name__}")
+
+    given = dict(grades or {})
+    attr = rules.grade_attr
+
+    if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
+        m = read_model(model_or_density)
+        if m.length_unit not in (None, "m"):
+            raise InvalidInput(
+                f"generate_stope_candidates needs lengths in metres; the model's length_unit is {m.length_unit!r}"
+            )
+        dens = given.pop("density", "density")
+        if isinstance(dens, str) and m.units.get(dens) not in _TONNES_PER_M3:
+            raise InvalidInput(f"density column {dens!r} is in {m.units[dens]!r}; pass t/m3")
+        rho = floats(column(m, dens, "density"), "density")
+        grade_col = floats(column(m, given.get(attr, attr), f"grade {attr!r}"), f"grade {attr!r}")
+        cols = {attr: grade_col}
+        if domain is not None:
+            dom = codes(column(m, domain, "domain"), "domain")
+        elif rules.allowed_domains is not None:
+            dom = codes(column(m, "domain", "domain"), "domain")
+        else:
+            dom = None
+    else:
+        arr = np.asarray(model_or_density)
+        rho = floats(arr.reshape(-1), "density")
+        n = len(rho)
+        if attr not in given:
+            raise InvalidInput(
+                f"grade {attr!r} must be passed in grades when model_or_density is a density array"
+            )
+        g_arr = np.asarray(given[attr]).reshape(-1)
+        if len(g_arr) != n:
+            raise InvalidInput(f"grade {attr!r} has length {len(g_arr)}; density has length {n}")
+        cols = {attr: floats(g_arr, f"grade {attr!r}")}
+        if domain is not None:
+            if isinstance(domain, str):
+                raise InvalidInput("domain cannot be a column name when model_or_density is a density array")
+            d_arr = np.asarray(domain).reshape(-1)
+            if len(d_arr) != n:
+                raise InvalidInput(f"domain has length {len(d_arr)}; density has length {n}")
+            dom = codes(d_arr, "domain")
+        else:
+            dom = None
+
+    return _ext._generate_stope_candidates(framework, rules, econ, rho, cols, dom)
+
+
 class Table:
     """Equal-length named columns, protocol kind ``table``. Columns are read-only."""
 
@@ -311,7 +405,7 @@ class Table:
         fields = [
             pa.field(
                 name,
-                pa.from_numpy_dtype(arr.dtype),
+                pa.string() if arr.dtype.kind in ("U", "S") else pa.from_numpy_dtype(arr.dtype),
                 metadata={"unit": self._units[name]} if name in self._units else None,
             )
             for name, arr in self._columns.items()

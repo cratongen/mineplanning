@@ -20,6 +20,7 @@ numpy = "0.29"
 mineplanning-core = { version = "0.1.0", path = "crates/core" }
 mineplanning-solver = { version = "0.1.0", path = "crates/solver" }
 mineplanning-pit = { version = "0.1.0", path = "crates/pit" }
+mineplanning-stope = { version = "0.1.0", path = "crates/stope" }
 
 [workspace.lints.clippy]
 needless_range_loop = "allow"
