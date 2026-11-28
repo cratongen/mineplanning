@@ -427,6 +427,111 @@ def _solve_nested_shells(
     rule: Literal["race", "highest_label", "lowest_label"] = "race",
 ) -> NestedShellsResult: ...
 
+class PushbackRules:
+    def __init__(
+        self,
+        *,
+        num_phases: int,
+        min_mining_width_m: float,
+        min_pushback_width_m: float,
+        tonnage_bounds_ratio: tuple[float, float] = (0.5, 2.0),
+        split_components: bool = False,
+        width_method: Literal["morphology", "mip"] = "morphology",
+        mip: MipSettings | None = None,
+    ) -> None: ...
+    @property
+    def num_phases(self) -> int: ...
+    @property
+    def min_mining_width_m(self) -> float: ...
+    @property
+    def min_pushback_width_m(self) -> float: ...
+    @property
+    def tonnage_bounds_ratio(self) -> tuple[float, float]: ...
+    @property
+    def split_components(self) -> bool: ...
+    @property
+    def width_method(self) -> Literal["morphology", "mip"]: ...
+    @property
+    def mip(self) -> MipSettings: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> PushbackRules: ...
+
+class PushbackResult:
+    @property
+    def num_phases(self) -> int: ...
+    @property
+    def phase_of_block(self) -> NDArray[np.int32]: ...
+    @property
+    def thresholds(self) -> NDArray[np.float64]: ...
+    @property
+    def clustering(self) -> Literal["dp", "shell_matching"]: ...
+    @property
+    def cluster_objective(self) -> float: ...
+    @property
+    def width_loss_tonnes(self) -> float: ...
+    @property
+    def width_loss_value(self) -> float: ...
+    @property
+    def dropped_empty_phases(self) -> int: ...
+    @property
+    def component_tonnes_per_phase(self) -> tuple[NDArray[np.float64], ...]: ...
+    @property
+    def phase_parent(self) -> NDArray[np.int32]: ...
+    @property
+    def by_phase(self) -> Table: ...
+    @property
+    def by_bench(self) -> Table: ...
+    @property
+    def by_panel(self) -> Table: ...
+    def phase_mask(self, phase: int, *, cumulative: bool = False) -> NDArray[np.bool_]: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> PushbackResult: ...
+
+def select_pushbacks(
+    model: Any,
+    graph: PrecedenceGraph,
+    econ: EconomicModel,
+    rules: PushbackRules,
+    *,
+    density: NDArray[np.float64] | str = "density",
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
+    shells: NestedShellsResult | None = None,
+    extraction_time: NDArray[np.float64] | str | None = None,
+    periods: int | None = None,
+    revenue_factor: float = 1.0,
+) -> PushbackResult: ...
+def evaluate_pit_reserves(
+    model: Any,
+    econ: EconomicModel,
+    phase_of_block: NDArray[np.int32] | str,
+    *,
+    density: NDArray[np.float64] | str = "density",
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
+    revenue_factor: float = 1.0,
+) -> tuple[Table, Table, Table]: ...
+def _select_pushbacks(
+    grid_args: tuple[Any, ...],
+    graph: PrecedenceGraph,
+    econ: EconomicModel,
+    rules: PushbackRules,
+    density: NDArray[np.float64],
+    grades: Mapping[str, NDArray[np.float64]],
+    shells: NestedShellsResult | None = None,
+    extraction_time: NDArray[np.float64] | None = None,
+    periods: int | None = None,
+    revenue_factor: float = 1.0,
+) -> PushbackResult: ...
+def _evaluate_pit_reserves(
+    grid_args: tuple[Any, ...],
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    grades: Mapping[str, NDArray[np.float64]],
+    phase_of_block: NDArray[np.int32],
+    revenue_factor: float = 1.0,
+) -> tuple[Table, Table, Table]: ...
+
 class PillarRules:
     def __init__(
         self,

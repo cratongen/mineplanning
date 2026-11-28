@@ -238,6 +238,14 @@ runnable example, and the acceptance check below.
   opening check, and total ultimate-pit rock tonnes, ore tonnes, and contained
   metal equal the sum over all benches and the sum over all phases within
   `1e-9` relative tolerance.
+- **Status**: done: tonnage-bounded 1D weighted DP phase cuts from nested
+  shells or expected extraction times (with equal-tonnage shell matching as
+  the shell fallback), shrinking deferral with disc opening or the per-bench
+  disc-cover MIP, increment components with optional splitting, and reserve
+  tables by phase, bench, and panel pass
+  `python/tests/test_m5_pushbacks_and_reserves.py`. Width loss from slivers
+  where consecutive walls converge can be large on small pits; see the
+  pushbacks guide.
 
 ### M6: Underground development layout and level access reserves (Underground)
 

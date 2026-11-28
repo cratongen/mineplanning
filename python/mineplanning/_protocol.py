@@ -346,6 +346,142 @@ def solve_nested_shells(
     )
 
 
+def select_pushbacks(
+    model: Any,
+    graph: _ext.PrecedenceGraph,
+    econ: _ext.EconomicModel,
+    rules: _ext.PushbackRules,
+    *,
+    density: Any = "density",
+    grades: Mapping[str, Any] | None = None,
+    shells: _ext.NestedShellsResult | None = None,
+    extraction_time: Any = None,
+    periods: int | None = None,
+    revenue_factor: float = 1.0,
+) -> _ext.PushbackResult:
+    """Cut nested shells or an expected extraction time into width-enforced pushbacks.
+
+    The ordering field ``v_b`` is the revenue factor of the smallest shell that
+    holds block ``b`` (from ``shells``) or its expected extraction time quantized
+    to 0.01 period (from ``extraction_time``). An exact tonnage-bounded 1D
+    weighted dynamic programme cuts ``v`` into ``rules.num_phases`` raw nested
+    phases ``S_k = {b : v_b <= tau_k}``. Shrinking deferral then opens every bench
+    increment by the ``rules.min_pushback_width_m`` disc and keeps the largest
+    precedence-closed subset, repeating until nothing changes, so blocks only move
+    to later phases or out of the pit and every phase stays closed.
+
+    Parameters
+    ----------
+    model
+        A ``__minetypes__`` object of kind ``block_model`` (regular or masked) or
+        ``grid``, or a mapping with ``origin``, ``size``, ``count`` and optional
+        ``rotation``, ``index``, and ``columns``. Lengths are metres; grid layers
+        are benches.
+    graph
+        Precedence graph over the blocks of ``model``.
+    econ
+        Economic model that routes and values the blocks for the reserve tables.
+    rules
+        Phase count, minimum widths, tonnage window, and width method.
+    density
+        Column name or array in t/m3. Zero or NaN marks air.
+    grades
+        Grade arrays keyed by each process destination's ``grade_attr``. A
+        missing key reads the column of that name from ``model``.
+    shells
+        Nested shells whose union is the phase envelope. Exactly one of
+        ``shells`` and ``extraction_time`` is required.
+    extraction_time
+        Expected extraction time per block, for example ``1 + sum_t (1 - X_bt)``
+        from a schedule. NaN or infinite marks a block outside the envelope.
+    periods
+        Schedule horizon ``T``; times above ``T + 0.5`` are outside the envelope.
+    revenue_factor
+        Factor at which blocks are valued for the reserve tables and width loss.
+
+    Returns
+    -------
+    PushbackResult
+        Phase of every block, raw thresholds, width loss, increment components,
+        and reserve tables by phase, bench, and panel.
+
+    Raises
+    ------
+    InvalidInput
+        When the ordering is not precedence-monotone, the envelope is empty, or
+        no partition of ``extraction_time`` meets the tonnage window (the message
+        names ``K``, ``L``, and ``U``). Nested shells whose window cannot be met
+        fall back to equal-tonnage shell matching (``clustering ==
+        "shell_matching"``).
+    """
+    if (shells is None) == (extraction_time is None):
+        raise InvalidInput("pass exactly one of shells and extraction_time")
+    m = read_model(model)
+    grid, rho, cols = _model_economics_inputs(model, econ, density, grades, "select_pushbacks")
+    times = None
+    if extraction_time is not None:
+        times = floats(column(m, extraction_time, "extraction_time"), "extraction_time")
+    if periods is not None and (int(periods) != periods or periods < 0):
+        raise InvalidInput(f"periods must be a non-negative integer; got {periods!r}")
+    return _ext._select_pushbacks(
+        grid,
+        graph,
+        econ,
+        rules,
+        rho,
+        cols,
+        shells=shells,
+        extraction_time=times,
+        periods=None if periods is None else int(periods),
+        revenue_factor=float(revenue_factor),
+    )
+
+
+def evaluate_pit_reserves(
+    model: Any,
+    econ: _ext.EconomicModel,
+    phase_of_block: Any,
+    *,
+    density: Any = "density",
+    grades: Mapping[str, Any] | None = None,
+    revenue_factor: float = 1.0,
+) -> tuple[Table, Table, Table]:
+    """Tabulate the reserves of a phase assignment by phase, by bench, and by panel.
+
+    Parameters
+    ----------
+    model
+        As in :func:`select_pushbacks`.
+    econ
+        Economic model that routes and values the blocks.
+    phase_of_block
+        Integer phase per block, ``-1`` outside every phase.
+    density
+        Column name or array in t/m3. Zero or NaN marks air.
+    grades
+        Grade arrays keyed by each process destination's ``grade_attr``.
+    revenue_factor
+        Factor at which blocks are valued.
+
+    Returns
+    -------
+    tuple[Table, Table, Table]
+        ``(by_phase, by_bench, by_panel)``. Each row holds ``blocks``,
+        ``rock_tonnes``, ``ore_tonnes``, ``waste_tonnes``, ``strip_ratio``,
+        ore-weighted ``grade_<attr>`` (0 without ore), ``contained_metal``,
+        ``recovered_metal``, and ``value``. ``by_bench`` lists benches top first
+        with their centroid ``elevation``; ``by_panel`` has one row per
+        ``(phase, bench, destination_idx)`` that holds blocks.
+    """
+    m = read_model(model)
+    grid, rho, cols = _model_economics_inputs(model, econ, density, grades, "evaluate_pit_reserves")
+    phases = column(m, phase_of_block, "phase_of_block")
+    if phases.dtype.kind not in "iu" or (phases.size and phases.min() < -1):
+        raise InvalidInput("phase_of_block must hold integers >= -1")
+    phases = np.ascontiguousarray(phases, dtype=np.int32)
+    return _ext._evaluate_pit_reserves(grid, econ, rho, cols, phases, revenue_factor=float(revenue_factor))
+
+
 def build_slope_precedence(
     model: Any,
     slopes: _ext.SlopeSectorTable,

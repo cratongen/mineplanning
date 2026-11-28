@@ -26,6 +26,11 @@ Release 0.1 covers the inputs every later step needs:
   of stopes that keeps rib and sill pillars, with the in-house branch-and-bound
   solver, and report exact block-fraction reserves by stope, level, and domain.
   `mp.solve_lp` and `mp.solve_mip` expose the LP and MIP solvers directly.
+- `mp.PushbackRules` and `mp.select_pushbacks` cut nested shells or a
+  schedule's expected extraction times into tonnage-balanced phases, enforce
+  minimum mining and pushback widths bench by bench while keeping every phase
+  closed, and return reserve tables by phase, bench, and panel.
+  `mp.evaluate_pit_reserves` tabulates any phase assignment the same way.
 
 ## Inputs
 

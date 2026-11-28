@@ -1,10 +1,19 @@
-//! Open-pit precedence, ultimate pit, and warm-started nested shells.
+//! Open-pit precedence, ultimate pit, warm-started nested shells, and pushbacks
+//! with minimum mining width and pit reserve tables.
 
+pub mod morphology;
 pub mod precedence;
+pub mod pushbacks;
+pub mod reserves;
 pub mod shells;
 pub mod upit;
 
 pub use precedence::{PrecedenceBuild, build_slope_precedence};
+pub use pushbacks::{
+    ClusteringMethod, PhaseOrdering, PushbackResult, PushbackRules, WidthMethod, cluster_phases_dp,
+    evaluate_phase_reserves, select_pushbacks,
+};
+pub use reserves::{PitReserves, evaluate_pit_reserves};
 pub use shells::{
     DEFAULT_REVENUE_FACTORS, NestedShellsResult, default_revenue_factors, solve_nested_shells,
 };

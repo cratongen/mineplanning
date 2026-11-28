@@ -243,3 +243,11 @@ Test file: `python/tests/test_m5_pushbacks_and_reserves.py`
 ### 7.2 Deliberately Left Out
 - **Fuzzy c-means 4D space-time clustering with empirical slider polynomials**: excluded because fuzzy c-means lacks a global optimality bound, mixes spatial metres with time periods via arbitrary scaling constants, and produces non-closed clusters requiring ad-hoc cone repair.
 - **Period-by-period capacity scheduling of bench-phase panels**: panel scheduling over time lives in `minescheduling`.
+
+## 8. As Built
+
+- Increment components join blocks along precedence arcs and also between edge-adjacent cells on the same bench. The coarser partition keeps the closure property of section 3.4 (no arc crosses between components) and stops a single-bench increment from splitting into one component per block.
+- `PushbackResult` also reports `clustering` (`"dp"` or `"shell_matching"`), `cluster_objective`, and `phase_parent` (the width-enforced phase each output phase came from when `split_components=True`). `component_tonnes_per_phase` is indexed by width-enforced phase, before splitting.
+- `select_pushbacks` takes `periods` (the horizon $T$) to apply $\theta_{\text{out}} = T + 0.5$; NaN or infinite extraction times are outside the envelope.
+- `evaluate_pit_reserves(model, econ, phase_of_block)` returns `(by_phase, by_bench, by_panel)` for any phase assignment.
+- The deferral fixed point is the largest set inside $S_k$ that is closed and whose bench increments over $S'_{k-1}$ are unions of $W_{\text{pb}}$ discs, because that family is closed under union. On the 40 x 40 x 12 example with four phases and $W_{\text{pb}} = 30$ m, 2.56 Mt of a 5.37 Mt envelope ends up as width loss: slivers where consecutive walls converge remove every increment block whose cone reaches them.

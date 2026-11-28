@@ -1,4 +1,4 @@
-"""Open-pit and underground mine planning: block value, slope precedence, pits and nested shells, stope candidates and selection, and shared solvers."""
+"""Open-pit and underground mine planning: block value, slope precedence, pits, nested shells and pushbacks, stope candidates and selection, and shared solvers."""
 
 import copyreg
 
@@ -14,6 +14,8 @@ from mineplanning._mineplanning import (
     PillarRules,
     PitResult,
     PrecedenceGraph,
+    PushbackResult,
+    PushbackRules,
     SlopeSectorRow,
     SlopeSectorTable,
     SolveRecord,
@@ -33,8 +35,10 @@ from mineplanning._protocol import (
     build_pillar_conflicts,
     build_slope_precedence,
     evaluate_economics,
+    evaluate_pit_reserves,
     generate_stope_candidates,
     pseudoflow_max_closure,
+    select_pushbacks,
     select_stopes,
     select_stopes_cvar,
     solve_nested_shells,
@@ -60,6 +64,8 @@ for _cls in (
     PillarRules,
     PitResult,
     PrecedenceGraph,
+    PushbackResult,
+    PushbackRules,
     SlopeSectorRow,
     SlopeSectorTable,
     SolveRecord,
@@ -89,6 +95,8 @@ __all__ = [
     "PitResult",
     "PrecedenceCycle",
     "PrecedenceGraph",
+    "PushbackResult",
+    "PushbackRules",
     "SlopeSectorRow",
     "SlopeSectorTable",
     "SolveRecord",
@@ -103,8 +111,10 @@ __all__ = [
     "build_pillar_conflicts",
     "build_slope_precedence",
     "evaluate_economics",
+    "evaluate_pit_reserves",
     "generate_stope_candidates",
     "pseudoflow_max_closure",
+    "select_pushbacks",
     "select_stopes",
     "select_stopes_cvar",
     "solve_lp",

@@ -1,5 +1,7 @@
+use serde::{Deserialize, Serialize};
+
 /// One column of a protocol `table`. Text and category columns arrive in later milestones.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ColumnValues {
     F64(Vec<f64>),
     F32(Vec<f32>),
@@ -24,7 +26,7 @@ impl ColumnValues {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Column {
     pub name: String,
     pub unit: Option<String>,
@@ -32,7 +34,7 @@ pub struct Column {
 }
 
 /// Owned reserve table. The Python binding exposes it as kind `table`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Table {
     pub columns: Vec<Column>,
     pub crs: Option<String>,
