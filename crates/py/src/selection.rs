@@ -1,0 +1,1091 @@
+use std::collections::BTreeMap;
+
+use mineplanning_solver::{
+    BranchAndBoundSolver, LpModel, LpSettings, LpSolution, MipModel, MipReport, MipSettings, Sense,
+    SimplexSolver,
+};
+use mineplanning_stope::reserves::exact_block_fractions;
+use mineplanning_stope::{
+    BlockAttributes, ConflictGraph, CvarOptions, PillarMode, PillarRules, PrecomputedFractions,
+    Realisations, StopeSelectionResult, build_pillar_conflicts, cvar_frontier_and_evaluate,
+    select_and_evaluate, select_and_evaluate_cvar,
+};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyTuple};
+
+use crate::economics::PyEconomicModel;
+use crate::stope::{
+    PyStopeCandidate, PyStopeCandidatePool, PyStopeFramework, PyStopeRules, core_table_to_py,
+};
+use crate::{frozen, invalid, to_py};
+
+fn pairs<'py>(py: Python<'py>, p: &[(u32, u32)]) -> PyResult<Bound<'py, PyArray2<u32>>> {
+    let flat: Vec<u32> = p.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let array = PyArray1::from_vec(py, flat).reshape([p.len(), 2])?;
+    array.getattr("flags")?.setattr("writeable", false)?;
+    Ok(array)
+}
+
+#[pyclass(
+    module = "mineplanning",
+    name = "PillarRules",
+    frozen,
+    eq,
+    skip_from_py_object
+)]
+#[derive(Clone, PartialEq)]
+pub struct PyPillarRules {
+    pub(crate) inner: PillarRules,
+}
+
+/// Minimum rock widths between mined stope envelopes (core plus dilution skins).
+#[pymethods]
+impl PyPillarRules {
+    /// Parameters
+    /// ----------
+    /// mode
+    ///     `"pillar"` (open stoping: touching stopes conflict) or `"fill"` (backfilled
+    ///     stopes: touching stopes are compatible, thinner rock slivers are not).
+    /// rib_pillar_m
+    ///     Minimum distance between stopes on one level, in metres.
+    /// sill_pillar_m
+    ///     Minimum distance between stopes on different levels (sill and crown pillars).
+    /// substope_pillar_m
+    ///     Minimum distance between substopes of one stope column: candidates on different
+    ///     levels with the same strike window `[u_start_idx, u_end_idx)`. Replaces
+    ///     `sill_pillar_m` for those pairs. Default 0, so substopes of one column only
+    ///     need not to overlap (and, in `"pillar"` mode, not to touch).
+    ///
+    /// Raises
+    /// ------
+    /// InvalidInput
+    ///     When a width is missing or not finite, when `rib_pillar_m` or
+    ///     `sill_pillar_m` is not positive in `"pillar"` mode or negative in `"fill"`
+    ///     mode, or when `substope_pillar_m` is negative.
+    ///
+    /// Examples
+    /// --------
+    /// >>> import mineplanning as mp
+    /// >>> mp.PillarRules(mode="fill", rib_pillar_m=4.0, sill_pillar_m=5.0, substope_pillar_m=1.0)
+    /// PillarRules(mode="fill", rib_pillar_m=4, sill_pillar_m=5, substope_pillar_m=1)
+    #[new]
+    #[pyo3(signature = (*, mode = "pillar", rib_pillar_m, sill_pillar_m, substope_pillar_m = 0.0))]
+    fn new(
+        mode: &str,
+        rib_pillar_m: f64,
+        sill_pillar_m: f64,
+        substope_pillar_m: f64,
+    ) -> PyResult<Self> {
+        let mode = PillarMode::parse(mode).map_err(to_py)?;
+        PillarRules::new(mode, rib_pillar_m, sill_pillar_m, substope_pillar_m)
+            .map(|inner| Self { inner })
+            .map_err(to_py)
+    }
+
+    #[getter]
+    fn mode(&self) -> &'static str {
+        self.inner.mode.as_str()
+    }
+
+    #[getter]
+    fn rib_pillar_m(&self) -> f64 {
+        self.inner.rib_pillar_m
+    }
+
+    #[getter]
+    fn sill_pillar_m(&self) -> f64 {
+        self.inner.sill_pillar_m
+    }
+
+    #[getter]
+    fn substope_pillar_m(&self) -> f64 {
+        self.inner.substope_pillar_m
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        self.inner.to_json().map_err(to_py)
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Self> {
+        PillarRules::from_json(json_str)
+            .map(|inner| Self { inner })
+            .map_err(to_py)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PillarRules(mode={:?}, rib_pillar_m={}, sill_pillar_m={}, substope_pillar_m={})",
+            self.inner.mode.as_str(),
+            self.inner.rib_pillar_m,
+            self.inner.sill_pillar_m,
+            self.inner.substope_pillar_m
+        )
+    }
+}
+
+#[pyclass(
+    module = "mineplanning",
+    name = "MipSettings",
+    frozen,
+    eq,
+    skip_from_py_object
+)]
+#[derive(Clone, PartialEq)]
+pub struct PyMipSettings {
+    pub(crate) inner: MipSettings,
+}
+
+/// Stopping rules of the branch-and-bound solver.
+#[pymethods]
+impl PyMipSettings {
+    /// Parameters
+    /// ----------
+    /// rel_gap
+    ///     Stop when `gap_abs / max(1e-12, |bound|) <= rel_gap`.
+    /// abs_gap
+    ///     Stop when `gap_abs <= abs_gap`.
+    /// time_limit_s
+    ///     Wall-clock limit in seconds; the report then says `"time_limit"`.
+    /// node_limit
+    ///     Maximum number of LP-solved nodes, None for no limit.
+    /// threads
+    ///     Worker threads for node LPs; 0 uses every available core. The search tree and
+    ///     the result do not depend on this value.
+    /// seed
+    ///     Seed of the deterministic tie-breaking among equally scored branching
+    ///     candidates and heuristic moves.
+    ///
+    /// Raises
+    /// ------
+    /// InvalidInput
+    ///     On a negative or non-finite gap or a non-positive time limit.
+    #[new]
+    #[pyo3(signature = (*, rel_gap = 1e-4, abs_gap = 1e-6, time_limit_s = 600.0, node_limit = None, threads = 0, seed = 0))]
+    fn new(
+        rel_gap: f64,
+        abs_gap: f64,
+        time_limit_s: f64,
+        node_limit: Option<u64>,
+        threads: usize,
+        seed: u64,
+    ) -> PyResult<Self> {
+        let inner = MipSettings {
+            rel_gap,
+            abs_gap,
+            time_limit_s,
+            node_limit,
+            threads,
+            seed,
+            ..MipSettings::default()
+        };
+        inner.validate().map_err(to_py)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn rel_gap(&self) -> f64 {
+        self.inner.rel_gap
+    }
+
+    #[getter]
+    fn abs_gap(&self) -> f64 {
+        self.inner.abs_gap
+    }
+
+    #[getter]
+    fn time_limit_s(&self) -> f64 {
+        self.inner.time_limit_s
+    }
+
+    #[getter]
+    fn node_limit(&self) -> Option<u64> {
+        self.inner.node_limit
+    }
+
+    #[getter]
+    fn threads(&self) -> usize {
+        self.inner.threads
+    }
+
+    #[getter]
+    fn seed(&self) -> u64 {
+        self.inner.seed
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner).map_err(invalid)
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Self> {
+        let inner: MipSettings = serde_json::from_str(json_str)
+            .map_err(|e| invalid(format!("not a MipSettings JSON: {e}")))?;
+        inner.validate().map_err(to_py)?;
+        Ok(Self { inner })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MipSettings(rel_gap={}, abs_gap={}, time_limit_s={}, node_limit={:?}, threads={}, seed={})",
+            self.inner.rel_gap,
+            self.inner.abs_gap,
+            self.inner.time_limit_s,
+            self.inner.node_limit,
+            self.inner.threads,
+            self.inner.seed
+        )
+    }
+}
+
+#[pyclass(
+    module = "mineplanning",
+    name = "MipReport",
+    frozen,
+    eq,
+    skip_from_py_object
+)]
+#[derive(Clone, PartialEq)]
+pub struct PyMipReport {
+    pub(crate) inner: MipReport,
+}
+
+/// Incumbent, proven bound, and gap of a MIP solve.
+#[pymethods]
+impl PyMipReport {
+    /// `"optimal"`, `"time_limit"`, `"node_limit"`, `"infeasible"` or `"unbounded"`.
+    #[getter]
+    fn status(&self) -> &'static str {
+        self.inner.status.as_str()
+    }
+
+    /// Objective of the best integer solution, None when there is none.
+    #[getter]
+    fn incumbent(&self) -> Option<f64> {
+        self.inner.incumbent
+    }
+
+    /// Proven bound on the optimum (above it for a maximization).
+    #[getter]
+    fn bound(&self) -> f64 {
+        self.inner.bound
+    }
+
+    #[getter]
+    fn gap_abs(&self) -> f64 {
+        self.inner.gap_abs
+    }
+
+    #[getter]
+    fn gap_rel(&self) -> f64 {
+        self.inner.gap_rel
+    }
+
+    #[getter]
+    fn nodes_explored(&self) -> u64 {
+        self.inner.nodes_explored
+    }
+
+    #[getter]
+    fn lp_iterations(&self) -> u64 {
+        self.inner.lp_iterations
+    }
+
+    #[getter]
+    fn solve_time_s(&self) -> f64 {
+        self.inner.solve_time_s
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner).map_err(invalid)
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Self> {
+        serde_json::from_str(json_str)
+            .map(|inner| Self { inner })
+            .map_err(|e| invalid(format!("not a MipReport JSON: {e}")))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MipReport(status={:?}, incumbent={:?}, bound={}, gap_rel={:.3e}, nodes={})",
+            self.inner.status.as_str(),
+            self.inner.incumbent,
+            self.inner.bound,
+            self.inner.gap_rel,
+            self.inner.nodes_explored
+        )
+    }
+}
+
+#[pyclass(
+    module = "mineplanning",
+    name = "LpResult",
+    frozen,
+    eq,
+    skip_from_py_object
+)]
+#[derive(Clone, PartialEq)]
+pub struct PyLpResult {
+    pub(crate) inner: LpSolution,
+}
+
+/// Solution of a linear programme.
+#[pymethods]
+impl PyLpResult {
+    /// `"optimal"`, `"infeasible"`, `"unbounded"` or `"iteration_limit"`.
+    #[getter]
+    fn status(&self) -> &'static str {
+        self.inner.status.as_str()
+    }
+
+    #[getter]
+    fn objective(&self) -> f64 {
+        self.inner.objective
+    }
+
+    #[getter]
+    fn x<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.x.clone())
+    }
+
+    #[getter]
+    fn row_activity<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.row_activity.clone())
+    }
+
+    /// Derivative of the optimal objective with respect to each row's active bound.
+    #[getter]
+    fn row_duals<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.row_duals.clone())
+    }
+
+    /// `c - A^T row_duals`.
+    #[getter]
+    fn reduced_costs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.reduced_costs.clone())
+    }
+
+    #[getter]
+    fn iterations(&self) -> u64 {
+        self.inner.iterations as u64
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner).map_err(invalid)
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Self> {
+        serde_json::from_str(json_str)
+            .map(|inner| Self { inner })
+            .map_err(|e| invalid(format!("not an LpResult JSON: {e}")))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LpResult(status={:?}, objective={}, iterations={})",
+            self.inner.status.as_str(),
+            self.inner.objective,
+            self.inner.iterations
+        )
+    }
+}
+
+#[pyclass(
+    module = "mineplanning",
+    name = "ConflictGraph",
+    frozen,
+    eq,
+    skip_from_py_object
+)]
+#[derive(Clone, PartialEq)]
+pub struct PyConflictGraph {
+    pub(crate) inner: ConflictGraph,
+}
+
+/// Pillar conflicts between the viable candidates of a pool and their clique cover.
+#[pymethods]
+impl PyConflictGraph {
+    #[getter]
+    fn pillars(&self) -> PyPillarRules {
+        PyPillarRules {
+            inner: self.inner.pillars,
+        }
+    }
+
+    #[getter]
+    fn candidate_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
+        frozen(py, self.inner.candidate_ids.clone())
+    }
+
+    /// Conflicting id pairs, shape `(E, 2)`, smaller id first, sorted.
+    #[getter]
+    fn edges<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        pairs(py, &self.inner.edges)
+    }
+
+    /// Compatible pairs whose envelopes touch (`"fill"` mode), shape `(T, 2)`.
+    #[getter]
+    fn touching<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        pairs(py, &self.inner.touching)
+    }
+
+    /// Clique cover: every edge lies in a clique, no clique lies inside another.
+    #[getter]
+    fn cliques<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items = self
+            .inner
+            .cliques
+            .iter()
+            .map(|k| frozen(py, k.clone()))
+            .collect::<PyResult<Vec<_>>>()?;
+        PyTuple::new(py, items)
+    }
+
+    #[getter]
+    fn n_components(&self) -> usize {
+        self.inner.n_components
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        self.inner.to_json().map_err(to_py)
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Self> {
+        ConflictGraph::from_json(json_str)
+            .map(|inner| Self { inner })
+            .map_err(to_py)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ConflictGraph({} candidates, {} edges, {} cliques, {} components)",
+            self.inner.candidate_ids.len(),
+            self.inner.edges.len(),
+            self.inner.cliques.len(),
+            self.inner.n_components
+        )
+    }
+}
+
+#[pyclass(
+    module = "mineplanning",
+    name = "StopeSelectionResult",
+    frozen,
+    eq,
+    skip_from_py_object
+)]
+#[derive(Clone, PartialEq)]
+pub struct PyStopeSelectionResult {
+    pub(crate) inner: StopeSelectionResult,
+}
+
+/// Selected stopes, the MIP report, exact reserve tables, and scheduling relations.
+#[pymethods]
+impl PyStopeSelectionResult {
+    #[getter]
+    fn selected_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
+        frozen(py, self.inner.selection.selected_ids.clone())
+    }
+
+    /// Levels whose opening cost the selection pays.
+    #[getter]
+    fn opened_levels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i32>>> {
+        frozen(py, self.inner.selection.opened_levels.clone())
+    }
+
+    /// Summed report: incumbents and bounds add over the independent components.
+    #[getter]
+    fn report(&self) -> PyMipReport {
+        PyMipReport {
+            inner: self.inner.selection.report,
+        }
+    }
+
+    /// One report per connected component, ordered by smallest member id.
+    #[getter]
+    fn component_reports<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items: Vec<PyMipReport> = self
+            .inner
+            .selection
+            .components
+            .iter()
+            .map(|c| PyMipReport { inner: c.report })
+            .collect();
+        PyTuple::new(py, items)
+    }
+
+    /// Member ids of each component, matching `component_reports`.
+    #[getter]
+    fn components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items = self
+            .inner
+            .selection
+            .components
+            .iter()
+            .map(|c| frozen(py, c.candidate_ids.clone()))
+            .collect::<PyResult<Vec<_>>>()?;
+        PyTuple::new(py, items)
+    }
+
+    #[getter]
+    fn by_stope<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        core_table_to_py(py, self.inner.by_stope_table())
+    }
+
+    #[getter]
+    fn by_level<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        core_table_to_py(py, self.inner.by_level_table())
+    }
+
+    #[getter]
+    fn by_domain<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        core_table_to_py(py, self.inner.by_domain_table())
+    }
+
+    /// Viable candidates left out, with the winner that displaced them (-1 for a level cost).
+    #[getter]
+    fn rejections<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        core_table_to_py(py, self.inner.rejections_table())
+    }
+
+    #[getter]
+    fn shared_faces<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        pairs(py, &self.inner.shared_faces)
+    }
+
+    #[getter]
+    fn vertical_arcs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        pairs(py, &self.inner.vertical_arcs)
+    }
+
+    /// Mean net value over the realisations (CVaR selection), or the objective from candidate
+    /// values net of level opening costs (deterministic selection).
+    #[getter]
+    fn expected_value(&self) -> f64 {
+        self.inner.expected_value
+    }
+
+    /// Lower-tail CVaR of the net value at `alpha`; None for a deterministic selection.
+    #[getter]
+    fn cvar(&self) -> Option<f64> {
+        self.inner.cvar
+    }
+
+    /// Tail fraction of `cvar`; None for a deterministic selection.
+    #[getter]
+    fn alpha(&self) -> Option<f64> {
+        self.inner.alpha
+    }
+
+    /// Net value of the selection in each realisation; empty for a deterministic selection.
+    #[getter]
+    fn scenario_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.scenario_values.clone())
+    }
+
+    #[getter]
+    fn precomputed_fractions(&self) -> bool {
+        self.inner.precomputed_fractions
+    }
+
+    #[getter]
+    fn selected<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items: Vec<PyStopeCandidate> = self
+            .inner
+            .selected
+            .iter()
+            .map(|c| PyStopeCandidate { inner: c.clone() })
+            .collect();
+        PyTuple::new(py, items)
+    }
+
+    /// Closed meshes, kind `mesh`, of the selected stopes in id order.
+    ///
+    /// Parameters
+    /// ----------
+    /// part
+    ///     `"diluted"` (core plus skins) or `"core"`.
+    ///
+    /// Returns
+    /// -------
+    /// tuple of dict
+    ///     One outward-wound triangle mesh per selected stope. On a planar framework it is
+    ///     one closed shell. On a model-derived framework the lattice map changes at every
+    ///     section, so the mesh holds one closed shell per section, each in its own frame;
+    ///     its enclosed volume is the sum of the section volumes the reserves integrate.
+    #[pyo3(signature = (*, part = "diluted"))]
+    fn to_solids<'py>(&self, py: Python<'py>, part: &str) -> PyResult<Bound<'py, PyTuple>> {
+        let diluted = match part {
+            "diluted" => true,
+            "core" => false,
+            other => {
+                return Err(invalid(format!(
+                    "part {other:?} is not \"core\" or \"diluted\""
+                )));
+            }
+        };
+        let meshes = self.inner.solids(diluted).map_err(to_py)?;
+        let cls = py.import("mineplanning._protocol")?.getattr("Mesh")?;
+        let mut out = Vec::with_capacity(meshes.len());
+        for (_, m) in meshes {
+            let nv = m.coords.len();
+            let nf = m.triangles.len();
+            let coords = PyArray1::from_vec(py, m.coords.into_iter().flatten().collect())
+                .reshape([nv, 3])?;
+            let tris = PyArray1::from_vec(py, m.triangles.into_iter().flatten().collect())
+                .reshape([nf, 3])?;
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("crs", self.inner.framework.grid.crs.clone())?;
+            kwargs.set_item("length_unit", self.inner.framework.grid.length_unit.clone())?;
+            out.push(cls.call((coords, tris), Some(&kwargs))?);
+        }
+        PyTuple::new(py, out)
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        self.inner.to_json().map_err(to_py)
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Self> {
+        StopeSelectionResult::from_json(json_str)
+            .map(|inner| Self { inner })
+            .map_err(to_py)
+    }
+
+    fn __repr__(&self) -> String {
+        let r = &self.inner.selection.report;
+        format!(
+            "StopeSelectionResult({} stopes, status={:?}, incumbent={:?}, bound={}, gap_rel={:.3e})",
+            self.inner.selection.selected_ids.len(),
+            r.status.as_str(),
+            r.incumbent,
+            r.bound,
+            r.gap_rel
+        )
+    }
+}
+
+#[pyfunction]
+fn _build_pillar_conflicts(
+    py: Python,
+    framework: PyRef<PyStopeFramework>,
+    rules: PyRef<PyStopeRules>,
+    pool: PyRef<PyStopeCandidatePool>,
+    pillars: PyRef<PyPillarRules>,
+) -> PyResult<PyConflictGraph> {
+    let (fw, rl, pl, pr) = (&framework.inner, &rules.inner, &pool.inner, &pillars.inner);
+    py.detach(|| build_pillar_conflicts(fw, rl, pl, pr))
+        .map(|inner| PyConflictGraph { inner })
+        .map_err(to_py)
+}
+
+#[pyfunction]
+#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, grade, domain, level_opening_costs, mip, fractions, cure_lag_days))]
+fn _select_stopes(
+    py: Python,
+    framework: PyRef<PyStopeFramework>,
+    rules: PyRef<PyStopeRules>,
+    pool: PyRef<PyStopeCandidatePool>,
+    conflicts: PyRef<PyConflictGraph>,
+    econ: PyRef<PyEconomicModel>,
+    density: PyReadonlyArray1<f64>,
+    grade: PyReadonlyArray1<f64>,
+    domain: Option<PyReadonlyArray1<i32>>,
+    level_opening_costs: BTreeMap<i32, f64>,
+    mip: Option<PyRef<PyMipSettings>>,
+    fractions: Option<BTreeMap<u32, (PyReadonlyArray1<f64>, PyReadonlyArray1<f64>)>>,
+    cure_lag_days: f64,
+) -> PyResult<PyStopeSelectionResult> {
+    let settings = mip.map(|m| m.inner).unwrap_or_default();
+    let owned = owned_fractions(&fractions)?;
+    let blocks = BlockAttributes {
+        density: density.as_slice()?,
+        grade: grade.as_slice()?,
+        domain: match &domain {
+            Some(d) => Some(d.as_slice()?),
+            None => None,
+        },
+    };
+    let (fw, rl, pl, cg, ec) = (
+        &framework.inner,
+        &rules.inner,
+        &pool.inner,
+        &conflicts.inner,
+        &econ.inner,
+    );
+    py.detach(|| {
+        select_and_evaluate(
+            fw,
+            rl,
+            pl,
+            cg,
+            ec,
+            &blocks,
+            &level_opening_costs,
+            &settings,
+            owned.as_ref(),
+            cure_lag_days,
+        )
+    })
+    .map(|inner| PyStopeSelectionResult { inner })
+    .map_err(to_py)
+}
+
+fn owned_fractions(
+    fractions: &Option<BTreeMap<u32, (PyReadonlyArray1<f64>, PyReadonlyArray1<f64>)>>,
+) -> PyResult<Option<PrecomputedFractions>> {
+    match fractions {
+        Some(map) => {
+            let mut out = BTreeMap::new();
+            for (&id, (c, d)) in map {
+                out.insert(id, (c.as_slice()?.to_vec(), d.as_slice()?.to_vec()));
+            }
+            Ok(Some(out))
+        }
+        None => Ok(None),
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, lambda_ev, alpha, probability_target))]
+fn _select_stopes_cvar(
+    py: Python,
+    framework: PyRef<PyStopeFramework>,
+    rules: PyRef<PyStopeRules>,
+    pool: PyRef<PyStopeCandidatePool>,
+    conflicts: PyRef<PyConflictGraph>,
+    econ: PyRef<PyEconomicModel>,
+    density: PyReadonlyArray1<f64>,
+    realisations: PyReadonlyArray2<f64>,
+    domain: Option<PyReadonlyArray1<i32>>,
+    level_opening_costs: BTreeMap<i32, f64>,
+    mip: Option<PyRef<PyMipSettings>>,
+    fractions: Option<BTreeMap<u32, (PyReadonlyArray1<f64>, PyReadonlyArray1<f64>)>>,
+    cure_lag_days: f64,
+    lambda_ev: f64,
+    alpha: f64,
+    probability_target: f64,
+) -> PyResult<PyStopeSelectionResult> {
+    let settings = mip.map(|m| m.inner).unwrap_or_default();
+    let owned = owned_fractions(&fractions)?;
+    let real = Realisations {
+        density: density.as_slice()?,
+        grades: realisations.as_slice()?,
+        n_scenarios: realisations.as_array().ncols(),
+        domain: match &domain {
+            Some(d) => Some(d.as_slice()?),
+            None => None,
+        },
+    };
+    let options = CvarOptions {
+        lambda_ev,
+        alpha,
+        probability_target,
+    };
+    let (fw, rl, pl, cg, ec) = (
+        &framework.inner,
+        &rules.inner,
+        &pool.inner,
+        &conflicts.inner,
+        &econ.inner,
+    );
+    py.detach(|| {
+        select_and_evaluate_cvar(
+            fw,
+            rl,
+            pl,
+            cg,
+            ec,
+            &real,
+            &level_opening_costs,
+            &options,
+            &settings,
+            owned.as_ref(),
+            cure_lag_days,
+        )
+    })
+    .map(|inner| PyStopeSelectionResult { inner })
+    .map_err(to_py)
+}
+
+#[pyfunction]
+#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, alpha, probability_target, max_points))]
+fn _stope_cvar_frontier<'py>(
+    py: Python<'py>,
+    framework: PyRef<PyStopeFramework>,
+    rules: PyRef<PyStopeRules>,
+    pool: PyRef<PyStopeCandidatePool>,
+    conflicts: PyRef<PyConflictGraph>,
+    econ: PyRef<PyEconomicModel>,
+    density: PyReadonlyArray1<f64>,
+    realisations: PyReadonlyArray2<f64>,
+    domain: Option<PyReadonlyArray1<i32>>,
+    level_opening_costs: BTreeMap<i32, f64>,
+    mip: Option<PyRef<PyMipSettings>>,
+    fractions: Option<BTreeMap<u32, (PyReadonlyArray1<f64>, PyReadonlyArray1<f64>)>>,
+    cure_lag_days: f64,
+    alpha: f64,
+    probability_target: f64,
+    max_points: usize,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let settings = mip.map(|m| m.inner).unwrap_or_default();
+    let owned = owned_fractions(&fractions)?;
+    let real = Realisations {
+        density: density.as_slice()?,
+        grades: realisations.as_slice()?,
+        n_scenarios: realisations.as_array().ncols(),
+        domain: match &domain {
+            Some(d) => Some(d.as_slice()?),
+            None => None,
+        },
+    };
+    let (fw, rl, pl, cg, ec) = (
+        &framework.inner,
+        &rules.inner,
+        &pool.inner,
+        &conflicts.inner,
+        &econ.inner,
+    );
+    let points = py
+        .detach(|| {
+            cvar_frontier_and_evaluate(
+                fw,
+                rl,
+                pl,
+                cg,
+                ec,
+                &real,
+                &level_opening_costs,
+                alpha,
+                probability_target,
+                max_points,
+                &settings,
+                owned.as_ref(),
+                cure_lag_days,
+            )
+        })
+        .map_err(to_py)?;
+    PyTuple::new(
+        py,
+        points
+            .into_iter()
+            .map(|inner| PyStopeSelectionResult { inner }),
+    )
+}
+
+/// Exact fractions of each block inside one candidate's core and diluted solids.
+///
+/// The solids are clipped against every block they cross, so fraction times block volume
+/// sums to the solid's exact volume over blocks inside the grid.
+///
+/// Parameters
+/// ----------
+/// framework
+///     The `StopeFramework` the candidate was generated on.
+/// rules
+///     The `StopeRules` whose skins form the diluted solid.
+/// candidate
+///     A `StopeCandidate`.
+///
+/// Returns
+/// -------
+/// tuple of numpy.ndarray
+///     `(nodes, core, diluted)`: block row indices (ascending, uint64) and the fraction
+///     of each block inside the core and inside the core plus skins.
+///
+/// Raises
+/// ------
+/// InvalidInput
+///     When the candidate lies outside the framework lattice.
+#[pyfunction]
+fn stope_block_fractions<'py>(
+    py: Python<'py>,
+    framework: PyRef<PyStopeFramework>,
+    rules: PyRef<PyStopeRules>,
+    candidate: PyRef<PyStopeCandidate>,
+) -> PyResult<(
+    Bound<'py, PyArray1<u64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+)> {
+    let f =
+        exact_block_fractions(&framework.inner, &rules.inner, &candidate.inner).map_err(to_py)?;
+    Ok((
+        frozen(py, f.nodes.iter().map(|&n| n as u64).collect())?,
+        frozen(py, f.core)?,
+        frozen(py, f.diluted)?,
+    ))
+}
+
+fn build_lp(
+    sense: &str,
+    c: &PyReadonlyArray1<f64>,
+    a: &PyReadonlyArray2<f64>,
+    row_lower: &PyReadonlyArray1<f64>,
+    row_upper: &PyReadonlyArray1<f64>,
+    col_lower: &PyReadonlyArray1<f64>,
+    col_upper: &PyReadonlyArray1<f64>,
+) -> PyResult<LpModel> {
+    let sense = match sense {
+        "minimize" => Sense::Minimize,
+        "maximize" => Sense::Maximize,
+        other => {
+            return Err(invalid(format!(
+                "sense {other:?} is not \"minimize\" or \"maximize\""
+            )));
+        }
+    };
+    let c = c.as_slice()?;
+    let n = c.len();
+    let a = a.as_array();
+    let shape = a.shape().to_vec();
+    let m = shape[0];
+    if shape[1] != n {
+        return Err(invalid(format!("a has shape {shape:?}; c has {n} entries")));
+    }
+    let (rl, ru, cl, cu) = (
+        row_lower.as_slice()?,
+        row_upper.as_slice()?,
+        col_lower.as_slice()?,
+        col_upper.as_slice()?,
+    );
+    if rl.len() != m || ru.len() != m || cl.len() != n || cu.len() != n {
+        return Err(invalid(
+            "row bounds need one entry per row of a and column bounds one per column",
+        ));
+    }
+    let mut lp = LpModel::new(sense);
+    for j in 0..n {
+        lp.add_col_with(c[j], cl[j], cu[j], &[]).map_err(to_py)?;
+    }
+    for i in 0..m {
+        let row: Vec<(usize, f64)> = (0..n)
+            .filter(|&j| a[[i, j]] != 0.0)
+            .map(|j| (j, a[[i, j]]))
+            .collect();
+        lp.add_row(rl[i], ru[i], &row).map_err(to_py)?;
+    }
+    Ok(lp)
+}
+
+/// Solves a linear programme with the in-house revised dual simplex.
+///
+/// Optimizes `c x` subject to `row_lower <= a x <= row_upper` and
+/// `col_lower <= x <= col_upper`; infinite bounds are allowed.
+///
+/// Parameters
+/// ----------
+/// c
+///     Objective coefficients, length `n`.
+/// a
+///     Dense constraint matrix, shape `(m, n)`.
+/// row_lower, row_upper
+///     Row bounds, length `m`.
+/// col_lower, col_upper
+///     Column bounds, length `n`.
+/// sense
+///     `"minimize"` or `"maximize"`.
+///
+/// Returns
+/// -------
+/// LpResult
+///     Status, objective, primal values, row activities, row duals, and reduced costs.
+///
+/// Raises
+/// ------
+/// InvalidInput
+///     On mismatched shapes, crossed or NaN bounds, or an unknown sense.
+#[pyfunction]
+#[pyo3(signature = (c, a, row_lower, row_upper, col_lower, col_upper, *, sense = "minimize"))]
+fn solve_lp(
+    py: Python,
+    c: PyReadonlyArray1<f64>,
+    a: PyReadonlyArray2<f64>,
+    row_lower: PyReadonlyArray1<f64>,
+    row_upper: PyReadonlyArray1<f64>,
+    col_lower: PyReadonlyArray1<f64>,
+    col_upper: PyReadonlyArray1<f64>,
+    sense: &str,
+) -> PyResult<PyLpResult> {
+    let lp = build_lp(
+        sense, &c, &a, &row_lower, &row_upper, &col_lower, &col_upper,
+    )?;
+    py.detach(|| SimplexSolver::new(LpSettings::default()).solve(&lp))
+        .map(|inner| PyLpResult { inner })
+        .map_err(to_py)
+}
+
+/// Solves a mixed-integer programme with the in-house branch-and-bound solver.
+///
+/// Parameters
+/// ----------
+/// c, a, row_lower, row_upper, col_lower, col_upper
+///     The linear programme, as in `solve_lp`.
+/// integer
+///     Boolean mask of the integer columns, length `n`.
+/// sense
+///     `"minimize"` or `"maximize"`.
+/// mip
+///     `MipSettings` with the gap, time, and node limits.
+///
+/// Returns
+/// -------
+/// tuple
+///     `(report, x)`: the `MipReport` with incumbent, proven bound, and gap, and the
+///     best integer solution, None when none was found.
+///
+/// Raises
+/// ------
+/// InvalidInput
+///     On mismatched shapes, crossed bounds, or an unknown sense.
+#[pyfunction]
+#[pyo3(signature = (c, a, row_lower, row_upper, col_lower, col_upper, integer, *, sense = "minimize", mip = None))]
+fn solve_mip<'py>(
+    py: Python<'py>,
+    c: PyReadonlyArray1<f64>,
+    a: PyReadonlyArray2<f64>,
+    row_lower: PyReadonlyArray1<f64>,
+    row_upper: PyReadonlyArray1<f64>,
+    col_lower: PyReadonlyArray1<f64>,
+    col_upper: PyReadonlyArray1<f64>,
+    integer: PyReadonlyArray1<bool>,
+    sense: &str,
+    mip: Option<PyRef<PyMipSettings>>,
+) -> PyResult<(PyMipReport, Option<Bound<'py, PyArray1<f64>>>)> {
+    let lp = build_lp(
+        sense, &c, &a, &row_lower, &row_upper, &col_lower, &col_upper,
+    )?;
+    let model = MipModel::from_lp(lp, integer.as_slice()?.to_vec()).map_err(to_py)?;
+    let settings = mip.map(|m| m.inner).unwrap_or_default();
+    let sol = py
+        .detach(|| BranchAndBoundSolver::new(settings).solve(&model))
+        .map_err(to_py)?;
+    let x = match sol.x {
+        Some(x) => Some(frozen(py, x)?),
+        None => None,
+    };
+    Ok((PyMipReport { inner: sol.report }, x))
+}
+
+pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
+    m.add_class::<PyPillarRules>()?;
+    m.add_class::<PyMipSettings>()?;
+    m.add_class::<PyMipReport>()?;
+    m.add_class::<PyLpResult>()?;
+    m.add_class::<PyConflictGraph>()?;
+    m.add_class::<PyStopeSelectionResult>()?;
+    m.add_function(wrap_pyfunction!(_build_pillar_conflicts, m)?)?;
+    m.add_function(wrap_pyfunction!(_select_stopes, m)?)?;
+    m.add_function(wrap_pyfunction!(_select_stopes_cvar, m)?)?;
+    m.add_function(wrap_pyfunction!(_stope_cvar_frontier, m)?)?;
+    m.add_function(wrap_pyfunction!(stope_block_fractions, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_lp, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_mip, m)?)?;
+    Ok(())
+}

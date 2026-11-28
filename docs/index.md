@@ -22,6 +22,10 @@ Release 0.1 covers the inputs every later step needs:
   discretize underground veins into planar or model-derived normal lattices,
   apply footwall, hangingwall, roof, and floor dilution skins at block-model
   grades, and solve the section dynamic programme for candidate stope shapes.
+- `mp.build_pillar_conflicts` and `mp.select_stopes` pick the most valuable set
+  of stopes that keeps rib and sill pillars, with the in-house branch-and-bound
+  solver, and report exact block-fraction reserves by stope, level, and domain.
+  `mp.solve_lp` and `mp.solve_mip` expose the LP and MIP solvers directly.
 
 ## Inputs
 

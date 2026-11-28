@@ -1,0 +1,1111 @@
+//! Exact stope selection on the pillar conflict graph with the in-house branch-and-bound
+//! solver, one MIP per connected component.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Instant;
+
+use mineplanning_core::MineplanningError;
+use mineplanning_solver::{
+    BranchAndBoundSolver, MipModel, MipReport, MipSettings, MipStatus, Sense,
+};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::conflict::{ConflictGraph, components};
+use crate::section_dp::StopeCandidatePool;
+
+/// Winner recorded for a candidate that no selected conflict neighbour displaced (it
+/// lost to a level opening cost).
+pub const NO_WINNER: u32 = u32::MAX;
+
+/// One connected component of the selection problem and its MIP report.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ComponentReport {
+    pub candidate_ids: Vec<u32>,
+    pub levels: Vec<i32>,
+    pub report: MipReport,
+}
+
+/// Selected stopes, the summed MIP report, and why the rest lost.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Selection {
+    /// Selected candidate ids, ascending.
+    pub selected_ids: Vec<u32>,
+    /// Levels whose opening cost is paid, ascending.
+    pub opened_levels: Vec<i32>,
+    /// Sum of the component reports: incumbents and bounds add up over components.
+    pub report: MipReport,
+    pub components: Vec<ComponentReport>,
+    /// `(candidate id, winner id)` for viable candidates left out, by id; the winner is the
+    /// highest-value selected conflict neighbour or [`NO_WINNER`].
+    pub lost: Vec<(u32, u32)>,
+}
+
+/// Inputs of a selection problem: per-candidate values and levels plus the conflict
+/// graph's clique cover.
+pub struct SelectionProblem<'a> {
+    pub ids: &'a [u32],
+    pub values: &'a [f64],
+    pub levels: &'a [i32],
+    pub edges: &'a [(u32, u32)],
+    pub cliques: &'a [Vec<u32>],
+    pub level_opening_costs: &'a BTreeMap<i32, f64>,
+}
+
+fn validate_costs(costs: &BTreeMap<i32, f64>) -> Result<(), MineplanningError> {
+    for (&l, &c) in costs {
+        if !(c.is_finite() && c >= 0.0) {
+            return Err(MineplanningError::InvalidInput(format!(
+                "level_opening_costs[{l}] must be finite and >= 0; got {c}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Selects the non-conflicting candidates of a pool with the largest total value net of
+/// level opening costs.
+pub fn select_stopes(
+    pool: &StopeCandidatePool,
+    graph: &ConflictGraph,
+    level_opening_costs: &BTreeMap<i32, f64>,
+    settings: &MipSettings,
+) -> Result<Selection, MineplanningError> {
+    let by_id: HashMap<u32, (f64, i32)> = pool
+        .candidates
+        .iter()
+        .filter(|c| c.is_viable())
+        .map(|c| (c.id, (c.value, c.level)))
+        .collect();
+    let mut ids = Vec::with_capacity(graph.candidate_ids.len());
+    let mut values = Vec::with_capacity(graph.candidate_ids.len());
+    let mut levels = Vec::with_capacity(graph.candidate_ids.len());
+    for &id in &graph.candidate_ids {
+        let &(v, l) = by_id.get(&id).ok_or_else(|| {
+            MineplanningError::InvalidInput(format!(
+                "conflict graph candidate {id} is not a viable candidate of the pool; build the graph from this pool"
+            ))
+        })?;
+        ids.push(id);
+        values.push(v);
+        levels.push(l);
+    }
+    if by_id.len() != ids.len() {
+        return Err(MineplanningError::InvalidInput(
+            "the pool has viable candidates the conflict graph does not list; build the graph from this pool".into(),
+        ));
+    }
+    solve_selection(
+        &SelectionProblem {
+            ids: &ids,
+            values: &values,
+            levels: &levels,
+            edges: &graph.edges,
+            cliques: &graph.cliques,
+            level_opening_costs,
+        },
+        settings,
+    )
+}
+
+/// Solves a selection problem given by values, levels, conflict edges, and clique rows.
+pub fn solve_selection(
+    p: &SelectionProblem<'_>,
+    settings: &MipSettings,
+) -> Result<Selection, MineplanningError> {
+    settings.validate()?;
+    validate_costs(p.level_opening_costs)?;
+    let n = p.ids.len();
+    if p.values.len() != n || p.levels.len() != n {
+        return Err(MineplanningError::InvalidInput(
+            "ids, values, and levels must have one entry per candidate".into(),
+        ));
+    }
+    if let Some(i) = (0..n).find(|&i| !p.values[i].is_finite()) {
+        return Err(MineplanningError::InvalidInput(format!(
+            "candidate {} has a non-finite value",
+            p.ids[i]
+        )));
+    }
+    let index: HashMap<u32, usize> = p.ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    if index.len() != n {
+        return Err(MineplanningError::InvalidInput(
+            "candidate ids repeat".into(),
+        ));
+    }
+    for &(a, b) in p.edges {
+        if !index.contains_key(&a) || !index.contains_key(&b) || a == b {
+            return Err(MineplanningError::InvalidInput(format!(
+                "conflict edge ({a}, {b}) names an unknown candidate or a loop"
+            )));
+        }
+    }
+    let clock = Instant::now();
+
+    // Step 1: candidates with a non-positive value never improve a selection.
+    let kept: Vec<u32> = (0..n)
+        .filter(|&i| p.values[i] > 0.0)
+        .map(|i| p.ids[i])
+        .collect();
+    let kept_set: BTreeSet<u32> = kept.iter().copied().collect();
+    // Step 2: components of the conflict edges plus same-level links for costed levels.
+    let mut links: Vec<(u32, u32)> = p
+        .edges
+        .iter()
+        .filter(|(a, b)| kept_set.contains(a) && kept_set.contains(b))
+        .copied()
+        .collect();
+    let mut first_on_level: BTreeMap<i32, u32> = BTreeMap::new();
+    for &id in &kept {
+        let l = p.levels[index[&id]];
+        if p.level_opening_costs.contains_key(&l) {
+            match first_on_level.get(&l) {
+                Some(&f) => links.push((f, id)),
+                None => {
+                    first_on_level.insert(l, id);
+                }
+            }
+        }
+    }
+    let comps = components(&kept, &links);
+    let mut member_of: HashMap<u32, usize> = HashMap::new();
+    for (c, m) in comps.iter().enumerate() {
+        for &id in m {
+            member_of.insert(id, c);
+        }
+    }
+    let mut comp_cliques: Vec<Vec<Vec<u32>>> = vec![Vec::new(); comps.len()];
+    for k in p.cliques {
+        let r: Vec<u32> = k
+            .iter()
+            .copied()
+            .filter(|id| kept_set.contains(id))
+            .collect();
+        if r.len() >= 2 {
+            comp_cliques[member_of[&r[0]]].push(r);
+        }
+    }
+    // Every kept edge must sit in some clique row, or the MIP would miss a conflict.
+    let mut covered: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for ks in &comp_cliques {
+        for k in ks {
+            for i in 0..k.len() {
+                for j in i + 1..k.len() {
+                    covered.insert((k[i].min(k[j]), k[i].max(k[j])));
+                }
+            }
+        }
+    }
+    for &(a, b) in &links {
+        if p.edges.contains(&(a.min(b), a.max(b))) && !covered.contains(&(a.min(b), a.max(b))) {
+            return Err(MineplanningError::InvalidInput(format!(
+                "conflict edge ({a}, {b}) lies in no clique of the cover"
+            )));
+        }
+    }
+
+    // Step 3: one MIP per component.
+    let results: Vec<Result<(Vec<u32>, Vec<i32>, ComponentReport), MineplanningError>> = comps
+        .par_iter()
+        .zip(comp_cliques.par_iter())
+        .map(|(members, cliques)| {
+            let mut s = *settings;
+            s.time_limit_s = (settings.time_limit_s - clock.elapsed().as_secs_f64()).max(1e-3);
+            solve_component(p, &index, members, cliques, &s)
+        })
+        .collect();
+
+    let mut selected = Vec::new();
+    let mut opened = Vec::new();
+    let mut reports = Vec::with_capacity(results.len());
+    for r in results {
+        let (sel, lv, rep) = r?;
+        selected.extend(sel);
+        opened.extend(lv);
+        reports.push(rep);
+    }
+    selected.sort_unstable();
+    opened.sort_unstable();
+    opened.dedup();
+
+    let mut status = MipStatus::Optimal;
+    let (mut inc, mut bound) = (0.0, 0.0);
+    let (mut nodes, mut iters) = (0, 0);
+    for r in &reports {
+        let rep = &r.report;
+        match rep.status {
+            MipStatus::Optimal => {}
+            MipStatus::TimeLimit => status = MipStatus::TimeLimit,
+            MipStatus::NodeLimit if status == MipStatus::Optimal => status = MipStatus::NodeLimit,
+            MipStatus::NodeLimit => {}
+            other => {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "a selection component returned status {}; set packing is always feasible and bounded",
+                    other.as_str()
+                )));
+            }
+        }
+        inc += rep.incumbent.unwrap_or(0.0);
+        bound += rep.bound;
+        nodes += rep.nodes_explored;
+        iters += rep.lp_iterations;
+    }
+    let gap_abs = (bound - inc).max(0.0);
+    let report = MipReport {
+        status,
+        incumbent: Some(inc),
+        bound,
+        gap_abs,
+        gap_rel: gap_abs / f64::abs(bound).max(1e-12),
+        nodes_explored: nodes,
+        lp_iterations: iters,
+        solve_time_s: clock.elapsed().as_secs_f64(),
+    };
+
+    // Losers and their winners.
+    let sel_set: BTreeSet<u32> = selected.iter().copied().collect();
+    let mut nbrs: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(a, b) in p.edges {
+        nbrs.entry(a).or_default().push(b);
+        nbrs.entry(b).or_default().push(a);
+    }
+    let mut lost = Vec::new();
+    for &id in p.ids {
+        if sel_set.contains(&id) {
+            continue;
+        }
+        let winner = nbrs
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter(|w| sel_set.contains(w))
+            .max_by(|&&a, &&b| {
+                p.values[index[&a]]
+                    .total_cmp(&p.values[index[&b]])
+                    .then(b.cmp(&a))
+            })
+            .copied()
+            .unwrap_or(NO_WINNER);
+        lost.push((id, winner));
+    }
+    lost.sort_unstable();
+    Ok(Selection {
+        selected_ids: selected,
+        opened_levels: opened,
+        report,
+        components: reports,
+        lost,
+    })
+}
+
+fn solve_component(
+    p: &SelectionProblem<'_>,
+    index: &HashMap<u32, usize>,
+    members: &[u32],
+    cliques: &[Vec<u32>],
+    settings: &MipSettings,
+) -> Result<(Vec<u32>, Vec<i32>, ComponentReport), MineplanningError> {
+    let value = |id: u32| p.values[index[&id]];
+    let level = |id: u32| p.levels[index[&id]];
+    let mut levels: Vec<i32> = members.iter().map(|&id| level(id)).collect();
+    levels.sort_unstable();
+    levels.dedup();
+    let costed: Vec<i32> = levels
+        .iter()
+        .copied()
+        .filter(|l| p.level_opening_costs.contains_key(l))
+        .collect();
+
+    if members.len() == 1 && costed.is_empty() {
+        let v = value(members[0]);
+        let report = MipReport {
+            status: MipStatus::Optimal,
+            incumbent: Some(v),
+            bound: v,
+            gap_abs: 0.0,
+            gap_rel: 0.0,
+            nodes_explored: 0,
+            lp_iterations: 0,
+            solve_time_s: 0.0,
+        };
+        return Ok((
+            members.to_vec(),
+            Vec::new(),
+            ComponentReport {
+                candidate_ids: members.to_vec(),
+                levels,
+                report,
+            },
+        ));
+    }
+
+    let mut mip = MipModel::new(Sense::Maximize);
+    let col: HashMap<u32, usize> = members
+        .iter()
+        .map(|&id| Ok((id, mip.add_binary(value(id))?)))
+        .collect::<Result<_, MineplanningError>>()?;
+    let ycol: BTreeMap<i32, usize> = costed
+        .iter()
+        .map(|&l| Ok((l, mip.add_binary(-p.level_opening_costs[&l])?)))
+        .collect::<Result<_, MineplanningError>>()?;
+    for k in cliques {
+        let row: Vec<(usize, f64)> = k.iter().map(|id| (col[id], 1.0)).collect();
+        mip.add_row(f64::NEG_INFINITY, 1.0, &row)?;
+    }
+    for &id in members {
+        if let Some(&y) = ycol.get(&level(id)) {
+            mip.add_row(f64::NEG_INFINITY, 0.0, &[(col[&id], 1.0), (y, -1.0)])?;
+        }
+    }
+
+    // Greedy start: by value, skipping conflicts, then close levels that do not pay.
+    let mut order: Vec<u32> = members.to_vec();
+    order.sort_by(|&a, &b| value(b).total_cmp(&value(a)).then(a.cmp(&b)));
+    let mut x = vec![0.0; mip.num_cols()];
+    let mut taken: BTreeSet<u32> = BTreeSet::new();
+    let conflicts = |a: u32, b: u32| cliques.iter().any(|k| k.contains(&a) && k.contains(&b));
+    for id in order {
+        if taken.iter().all(|&t| !conflicts(t, id)) {
+            taken.insert(id);
+        }
+    }
+    for (&l, &y) in &ycol {
+        let gain: f64 = taken
+            .iter()
+            .filter(|&&id| level(id) == l)
+            .map(|&id| value(id))
+            .sum();
+        if gain > p.level_opening_costs[&l] {
+            x[y] = 1.0;
+        } else {
+            taken.retain(|&id| level(id) != l);
+        }
+    }
+    for &id in &taken {
+        x[col[&id]] = 1.0;
+    }
+
+    let sol = BranchAndBoundSolver::new(*settings).solve_with_start(&mip, Some(&x))?;
+    let xs = sol.x.as_deref().unwrap_or(&x);
+    let mut chosen: Vec<u32> = members
+        .iter()
+        .copied()
+        .filter(|id| xs[col[id]] > 0.5)
+        .collect();
+    chosen.sort_unstable();
+    let opened: Vec<i32> = ycol
+        .iter()
+        .filter(|&(_, &y)| xs[y] > 0.5)
+        .map(|(&l, _)| l)
+        .collect();
+    Ok((
+        chosen,
+        opened,
+        ComponentReport {
+            candidate_ids: members.to_vec(),
+            levels,
+            report: sol.report,
+        },
+    ))
+}
+
+/// Scenario values of a CVaR selection problem and its conflict cliques.
+pub struct CvarProblem<'a> {
+    pub ids: &'a [u32],
+    pub levels: &'a [i32],
+    /// Candidate-major values: `values[m * n_scenarios + s]` is candidate `m` in scenario `s`.
+    pub values: &'a [f64],
+    pub n_scenarios: usize,
+    pub edges: &'a [(u32, u32)],
+    pub cliques: &'a [Vec<u32>],
+    pub level_opening_costs: &'a BTreeMap<i32, f64>,
+}
+
+/// A CVaR selection: the selection, its expected value, its lower-tail CVaR, and its net
+/// value in every scenario (level opening costs subtracted).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CvarSelection {
+    pub selection: Selection,
+    pub expected_value: f64,
+    pub cvar: f64,
+    pub scenario_values: Vec<f64>,
+}
+
+/// Lower-tail conditional value at risk: the mean of the worst `alpha` fraction of the
+/// equally likely `values`, with the boundary scenario counted fractionally. It equals
+/// `max_eta eta - sum_s max(0, eta - values[s]) / (alpha S)` (Rockafellar and Uryasev).
+pub fn lower_tail_cvar(values: &[f64], alpha: f64) -> Result<f64, MineplanningError> {
+    validate_alpha(alpha)?;
+    if values.is_empty() {
+        return Err(MineplanningError::InvalidInput(
+            "lower_tail_cvar needs at least one value".into(),
+        ));
+    }
+    let mut v = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    let k = alpha * v.len() as f64;
+    let j = (k.floor() as usize).min(v.len() - 1);
+    let head: f64 = v[..j].iter().sum();
+    Ok((head + (k - j as f64) * v[j]) / k)
+}
+
+fn validate_alpha(alpha: f64) -> Result<(), MineplanningError> {
+    if !(alpha > 0.0 && alpha <= 1.0) {
+        return Err(MineplanningError::InvalidInput(format!(
+            "alpha must be in (0, 1]; got {alpha}"
+        )));
+    }
+    Ok(())
+}
+
+struct CvarPrepared {
+    index: HashMap<u32, usize>,
+    cliques: Vec<Vec<u32>>,
+    costed: Vec<i32>,
+}
+
+fn prepare_cvar(p: &CvarProblem<'_>) -> Result<CvarPrepared, MineplanningError> {
+    validate_costs(p.level_opening_costs)?;
+    let n = p.ids.len();
+    let s = p.n_scenarios;
+    if s == 0 {
+        return Err(MineplanningError::InvalidInput(
+            "a CVaR selection needs at least one scenario".into(),
+        ));
+    }
+    if p.levels.len() != n || p.values.len() != n * s {
+        return Err(MineplanningError::InvalidInput(format!(
+            "levels must have one entry per candidate and values {n} x {s} entries"
+        )));
+    }
+    if let Some(k) = p.values.iter().position(|v| !v.is_finite()) {
+        return Err(MineplanningError::InvalidInput(format!(
+            "candidate {} has a non-finite value in scenario {}",
+            p.ids[k / s],
+            k % s
+        )));
+    }
+    let index: HashMap<u32, usize> = p.ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    if index.len() != n {
+        return Err(MineplanningError::InvalidInput(
+            "candidate ids repeat".into(),
+        ));
+    }
+    let mut cliques = Vec::new();
+    let mut covered: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for k in p.cliques {
+        let r: Vec<u32> = k
+            .iter()
+            .copied()
+            .filter(|id| index.contains_key(id))
+            .collect();
+        for i in 0..r.len() {
+            for j in i + 1..r.len() {
+                covered.insert((r[i].min(r[j]), r[i].max(r[j])));
+            }
+        }
+        if r.len() >= 2 {
+            cliques.push(r);
+        }
+    }
+    for &(a, b) in p.edges {
+        if !(index.contains_key(&a) && index.contains_key(&b)) {
+            continue;
+        }
+        if a == b || !covered.contains(&(a.min(b), a.max(b))) {
+            return Err(MineplanningError::InvalidInput(format!(
+                "conflict edge ({a}, {b}) is a loop or lies in no clique of the cover"
+            )));
+        }
+    }
+    let mut costed: Vec<i32> = p
+        .levels
+        .iter()
+        .copied()
+        .filter(|l| p.level_opening_costs.contains_key(l))
+        .collect();
+    costed.sort_unstable();
+    costed.dedup();
+    Ok(CvarPrepared {
+        index,
+        cliques,
+        costed,
+    })
+}
+
+/// Rockafellar-Uryasev CVaR selection: maximize
+/// `lambda_ev * mean_s V_s(z) + (1 - lambda_ev) * CVaR_alpha(V(z))` over conflict-free
+/// selections, where `V_s(z)` is the selection's value in scenario `s` net of level
+/// opening costs. With `min_cvar`, also require `CVaR_alpha(V(z)) >= min_cvar` (the
+/// epsilon-constraint of [`cvar_frontier`]); None is returned when no selection meets it.
+pub fn solve_cvar_selection(
+    p: &CvarProblem<'_>,
+    lambda_ev: f64,
+    alpha: f64,
+    min_cvar: Option<f64>,
+    settings: &MipSettings,
+) -> Result<Option<CvarSelection>, MineplanningError> {
+    settings.validate()?;
+    validate_alpha(alpha)?;
+    if !(0.0..=1.0).contains(&lambda_ev) {
+        return Err(MineplanningError::InvalidInput(format!(
+            "lambda_ev must be in [0, 1]; got {lambda_ev}"
+        )));
+    }
+    if let Some(e) = min_cvar
+        && !e.is_finite()
+    {
+        return Err(MineplanningError::InvalidInput(format!(
+            "min_cvar must be finite; got {e}"
+        )));
+    }
+    let prep = prepare_cvar(p)?;
+    let clock = Instant::now();
+    let (n, s) = (p.ids.len(), p.n_scenarios);
+    let sf = s as f64;
+    // The MIP works in units of the largest value magnitude, so scenario coefficients sit
+    // near the unit entries of eta and u; reports are scaled back.
+    let unit = p
+        .values
+        .iter()
+        .chain(p.level_opening_costs.values())
+        .fold(0.0_f64, |a, &b| a.max(b.abs()));
+    let unit = if unit > 0.0 { unit } else { 1.0 };
+    let v = |m: usize, k: usize| p.values[m * s + k] / unit;
+    let cost_of = |l: &i32| p.level_opening_costs[l] / unit;
+    let mean: Vec<f64> = (0..n)
+        .map(|m| (0..s).map(|k| v(m, k)).sum::<f64>() / sf)
+        .collect();
+    let cost_total: f64 = prep.costed.iter().map(cost_of).sum();
+
+    let mut mip = MipModel::new(Sense::Maximize);
+    let z: Vec<usize> = (0..n)
+        .map(|m| mip.add_binary(lambda_ev * mean[m]))
+        .collect::<Result<_, _>>()?;
+    let y: BTreeMap<i32, usize> = prep
+        .costed
+        .iter()
+        .map(|&l| Ok((l, mip.add_binary(-lambda_ev * cost_of(&l))?)))
+        .collect::<Result<_, MineplanningError>>()?;
+    for k in &prep.cliques {
+        let row: Vec<(usize, f64)> = k.iter().map(|id| (z[prep.index[id]], 1.0)).collect();
+        mip.add_row(f64::NEG_INFINITY, 1.0, &row)?;
+    }
+    for m in 0..n {
+        if let Some(&yl) = y.get(&p.levels[m]) {
+            mip.add_row(f64::NEG_INFINITY, 0.0, &[(z[m], 1.0), (yl, -1.0)])?;
+        }
+    }
+    // eta is the value at risk; any optimal eta lies between the smallest and largest
+    // scenario value a selection can reach, so this box never cuts an optimum.
+    let tail = lambda_ev < 1.0 || min_cvar.is_some();
+    let mut eta_col = None;
+    let mut u_cols = Vec::new();
+    let (mut eta_lo, mut eta_hi) = (0.0_f64, 0.0_f64);
+    if tail {
+        eta_lo = f64::INFINITY;
+        eta_hi = f64::NEG_INFINITY;
+        for k in 0..s {
+            let neg: f64 = (0..n).map(|m| v(m, k).min(0.0)).sum();
+            let pos: f64 = (0..n).map(|m| v(m, k).max(0.0)).sum();
+            eta_lo = eta_lo.min(neg - cost_total);
+            eta_hi = eta_hi.max(pos);
+        }
+        let eta = mip.add_col(1.0 - lambda_ev, eta_lo, eta_hi, false)?;
+        let w = 1.0 / (alpha * sf);
+        for k in 0..s {
+            let u = mip.add_col(-(1.0 - lambda_ev) * w, 0.0, eta_hi - eta_lo, false)?;
+            let mut row: Vec<(usize, f64)> = (0..n)
+                .filter(|&m| v(m, k) != 0.0)
+                .map(|m| (z[m], v(m, k)))
+                .collect();
+            row.extend(y.iter().map(|(l, &yl)| (yl, -cost_of(l))));
+            row.push((eta, -1.0));
+            row.push((u, 1.0));
+            mip.add_row(0.0, f64::INFINITY, &row)?;
+            u_cols.push(u);
+        }
+        if let Some(e) = min_cvar {
+            let mut row = vec![(eta, 1.0)];
+            row.extend(u_cols.iter().map(|&u| (u, -w)));
+            mip.add_row(e / unit, f64::INFINITY, &row)?;
+        }
+        eta_col = Some(eta);
+    }
+
+    // Greedy start by expected value; the tail columns take their exact values.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| mean[b].total_cmp(&mean[a]).then(p.ids[a].cmp(&p.ids[b])));
+    let mut taken: Vec<bool> = vec![false; n];
+    for &m in &order {
+        let id = p.ids[m];
+        let clash = prep
+            .cliques
+            .iter()
+            .any(|k| k.contains(&id) && k.iter().any(|o| *o != id && taken[prep.index[o]]));
+        if mean[m] > 0.0 && !clash {
+            taken[m] = true;
+        }
+    }
+    let mut x = vec![0.0; mip.num_cols()];
+    let net = |taken: &[bool], yv: &dyn Fn(i32) -> bool| -> Vec<f64> {
+        (0..s)
+            .map(|k| {
+                let gain: f64 = (0..n).filter(|&m| taken[m]).map(|m| v(m, k)).sum();
+                let cost: f64 = prep.costed.iter().filter(|&&l| yv(l)).map(cost_of).sum();
+                gain - cost
+            })
+            .collect()
+    };
+    for m in 0..n {
+        if taken[m] {
+            x[z[m]] = 1.0;
+        }
+    }
+    for (&l, &yl) in &y {
+        if (0..n).any(|m| taken[m] && p.levels[m] == l) {
+            x[yl] = 1.0;
+        }
+    }
+    if let Some(eta) = eta_col {
+        let opened = |l: i32| x[y[&l]] > 0.5;
+        let vals = net(&taken, &opened);
+        let var = {
+            let mut sorted = vals.clone();
+            sorted.sort_by(f64::total_cmp);
+            let j = ((alpha * sf).floor() as usize).min(s - 1);
+            sorted[j]
+        };
+        x[eta] = var.clamp(eta_lo, eta_hi);
+        for k in 0..s {
+            x[u_cols[k]] = (x[eta] - vals[k]).max(0.0);
+        }
+    }
+
+    let mut scaled = *settings;
+    scaled.abs_gap = settings.abs_gap / unit;
+    let mut sol = BranchAndBoundSolver::new(scaled).solve_with_start(&mip, Some(&x))?;
+    sol.report.incumbent = sol.report.incumbent.map(|o| o * unit);
+    sol.report.bound *= unit;
+    sol.report.gap_abs *= unit;
+    let xs = match (&sol.x, sol.report.status) {
+        (_, MipStatus::Infeasible) => return Ok(None),
+        (Some(xs), _) => xs.clone(),
+        (None, MipStatus::Unbounded) => {
+            return Err(MineplanningError::InvalidInput(
+                "the CVaR selection LP is unbounded; scenario values must be finite".into(),
+            ));
+        }
+        (None, _) if min_cvar.is_some() => return Ok(None),
+        (None, _) => x,
+    };
+    let chosen: Vec<bool> = (0..n).map(|m| xs[z[m]] > 0.5).collect();
+    let opened_levels: Vec<i32> = y
+        .iter()
+        .filter(|&(_, &yl)| xs[yl] > 0.5)
+        .map(|(&l, _)| l)
+        .collect();
+    let scenario_values: Vec<f64> = net(&chosen, &|l: i32| opened_levels.contains(&l))
+        .into_iter()
+        .map(|x| x * unit)
+        .collect();
+    let expected_value = scenario_values.iter().sum::<f64>() / sf;
+    let cvar = lower_tail_cvar(&scenario_values, alpha)?;
+
+    let mut selected_ids: Vec<u32> = (0..n).filter(|&m| chosen[m]).map(|m| p.ids[m]).collect();
+    selected_ids.sort_unstable();
+    let sel_set: BTreeSet<u32> = selected_ids.iter().copied().collect();
+    let mut nbrs: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(a, b) in p.edges {
+        if prep.index.contains_key(&a) && prep.index.contains_key(&b) {
+            nbrs.entry(a).or_default().push(b);
+            nbrs.entry(b).or_default().push(a);
+        }
+    }
+    let mut lost: Vec<(u32, u32)> = p
+        .ids
+        .iter()
+        .filter(|id| !sel_set.contains(id))
+        .map(|&id| {
+            let winner = nbrs
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .filter(|w| sel_set.contains(w))
+                .max_by(|&&a, &&b| {
+                    mean[prep.index[&a]]
+                        .total_cmp(&mean[prep.index[&b]])
+                        .then(b.cmp(&a))
+                })
+                .copied()
+                .unwrap_or(NO_WINNER);
+            (id, winner)
+        })
+        .collect();
+    lost.sort_unstable();
+    let mut levels: Vec<i32> = p.levels.to_vec();
+    levels.sort_unstable();
+    levels.dedup();
+    let mut report = sol.report;
+    report.solve_time_s = clock.elapsed().as_secs_f64();
+    let mut ids_sorted = p.ids.to_vec();
+    ids_sorted.sort_unstable();
+    Ok(Some(CvarSelection {
+        selection: Selection {
+            selected_ids,
+            opened_levels,
+            report,
+            components: vec![ComponentReport {
+                candidate_ids: ids_sorted,
+                levels,
+                report,
+            }],
+            lost,
+        },
+        expected_value,
+        cvar,
+        scenario_values,
+    }))
+}
+
+/// Largest number of points [`cvar_frontier`] traces.
+pub const MAX_FRONTIER_POINTS: usize = 25;
+
+/// Expected value versus CVaR trade-off by the epsilon-constraint method: the first point
+/// maximizes expected value; each next one maximizes expected value subject to
+/// `CVaR >= CVaR(previous) + 1e-3 * (CVaR_max - CVaR(first))`, so non-dominated
+/// selections off the convex hull (which no weighted sum finds) are recovered. Stops at
+/// the largest CVaR, when no selection meets the constraint, or after `max_points`
+/// (at most [`MAX_FRONTIER_POINTS`]). Dominated points are dropped; the rest come back by
+/// ascending CVaR.
+pub fn cvar_frontier(
+    p: &CvarProblem<'_>,
+    alpha: f64,
+    max_points: usize,
+    settings: &MipSettings,
+) -> Result<Vec<CvarSelection>, MineplanningError> {
+    if !(1..=MAX_FRONTIER_POINTS).contains(&max_points) {
+        return Err(MineplanningError::InvalidInput(format!(
+            "max_points must be in [1, {MAX_FRONTIER_POINTS}]; got {max_points}"
+        )));
+    }
+    let solve =
+        |lambda: f64, eps: Option<f64>| -> Result<Option<CvarSelection>, MineplanningError> {
+            solve_cvar_selection(p, lambda, alpha, eps, settings)
+        };
+    let no_point = || MineplanningError::InvalidInput("set packing is always feasible".into());
+    let first = solve(1.0, None)?.ok_or_else(no_point)?;
+    let best_tail = solve(0.0, None)?.ok_or_else(no_point)?;
+    let delta = best_tail.cvar - first.cvar;
+    let scale = 1e-9 * (1.0 + best_tail.cvar.abs().max(first.cvar.abs()));
+    let mut points = vec![first];
+    if delta > scale {
+        while points.len() < max_points {
+            let last = points[points.len() - 1].cvar;
+            if last >= best_tail.cvar - scale {
+                break;
+            }
+            let eps = (last + 1e-3 * delta).min(best_tail.cvar);
+            match solve(1.0, Some(eps))? {
+                Some(q) if q.cvar > last + scale => points.push(q),
+                _ => break,
+            }
+        }
+    }
+    let tol = |a: f64| 1e-9 * (1.0 + a.abs());
+    let keep: Vec<bool> = (0..points.len())
+        .map(|i| {
+            let (e, c) = (points[i].expected_value, points[i].cvar);
+            !points.iter().enumerate().any(|(j, q)| {
+                j != i
+                    && q.expected_value >= e - tol(e)
+                    && q.cvar >= c - tol(c)
+                    && (q.expected_value > e + tol(e) || q.cvar > c + tol(c))
+            })
+        })
+        .collect();
+    let mut out: Vec<CvarSelection> = points
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(q, _)| q)
+        .collect();
+    out.sort_by(|a, b| a.cvar.total_cmp(&b.cvar));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conflict::clique_cover;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn unif(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    fn brute(
+        values: &[f64],
+        levels: &[i32],
+        edges: &[(usize, usize)],
+        costs: &BTreeMap<i32, f64>,
+    ) -> f64 {
+        let n = values.len();
+        let mut best = 0.0_f64;
+        for mask in 0u32..(1 << n) {
+            if edges
+                .iter()
+                .any(|&(a, b)| mask >> a & 1 == 1 && mask >> b & 1 == 1)
+            {
+                continue;
+            }
+            let mut v = 0.0;
+            let mut open = BTreeSet::new();
+            for i in 0..n {
+                if mask >> i & 1 == 1 {
+                    v += values[i];
+                    open.insert(levels[i]);
+                }
+            }
+            for l in open {
+                v -= costs.get(&l).copied().unwrap_or(0.0);
+            }
+            best = best.max(v);
+        }
+        best
+    }
+
+    #[test]
+    fn component_selection_matches_brute_force_with_and_without_level_costs() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let exact = MipSettings {
+            rel_gap: 0.0,
+            abs_gap: 1e-9,
+            ..MipSettings::default()
+        };
+        for trial in 0..60 {
+            let n = 6 + (rng.next() % 9) as usize;
+            let ids: Vec<u32> = (0..n as u32).map(|i| 10 + 3 * i).collect();
+            let values: Vec<f64> = (0..n).map(|_| rng.unif() * 10.0 - 1.0).collect();
+            let levels: Vec<i32> = (0..n).map(|_| (rng.next() % 3) as i32).collect();
+            let mut e = Vec::new();
+            for a in 0..n {
+                for b in a + 1..n {
+                    if rng.unif() < 0.25 {
+                        e.push((a, b));
+                    }
+                }
+            }
+            let edges: Vec<(u32, u32)> = e.iter().map(|&(a, b)| (ids[a], ids[b])).collect();
+            let cliques = clique_cover(&ids, &edges, Vec::new());
+            let mut costs = BTreeMap::new();
+            if trial % 2 == 1 {
+                costs.insert(0, rng.unif() * 8.0);
+                costs.insert(2, rng.unif() * 8.0);
+            }
+            let prob = SelectionProblem {
+                ids: &ids,
+                values: &values,
+                levels: &levels,
+                edges: &edges,
+                cliques: &cliques,
+                level_opening_costs: &costs,
+            };
+            let sel = solve_selection(&prob, &exact).unwrap();
+            let expect = brute(&values, &levels, &e, &costs);
+            let got = sel.report.incumbent.unwrap();
+            assert!(
+                (got - expect).abs() < 1e-9,
+                "trial {trial}: {got} vs {expect}"
+            );
+            assert_eq!(sel.report.status, MipStatus::Optimal);
+            // The selection itself is feasible and worth its reported objective.
+            let pos: HashMap<u32, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+            for &(a, b) in &edges {
+                assert!(!(sel.selected_ids.contains(&a) && sel.selected_ids.contains(&b)));
+            }
+            let mut open = BTreeSet::new();
+            let mut v = 0.0;
+            for id in &sel.selected_ids {
+                v += values[pos[id]];
+                open.insert(levels[pos[id]]);
+            }
+            for l in open {
+                v -= costs.get(&l).copied().unwrap_or(0.0);
+            }
+            assert!((v - got).abs() < 1e-9);
+        }
+    }
+
+    fn exact() -> MipSettings {
+        MipSettings {
+            rel_gap: 0.0,
+            abs_gap: 1e-10,
+            ..MipSettings::default()
+        }
+    }
+
+    fn brute_cvar(
+        values: &[f64],
+        s: usize,
+        levels: &[i32],
+        edges: &[(usize, usize)],
+        costs: &BTreeMap<i32, f64>,
+        alpha: f64,
+    ) -> Vec<(u32, f64, f64)> {
+        let n = levels.len();
+        let mut out = Vec::new();
+        for mask in 0u32..(1 << n) {
+            if edges
+                .iter()
+                .any(|&(a, b)| mask >> a & 1 == 1 && mask >> b & 1 == 1)
+            {
+                continue;
+            }
+            let open: BTreeSet<i32> = (0..n)
+                .filter(|&i| mask >> i & 1 == 1)
+                .map(|i| levels[i])
+                .collect();
+            let cost: f64 = open
+                .iter()
+                .map(|l| costs.get(l).copied().unwrap_or(0.0))
+                .sum();
+            let vals: Vec<f64> = (0..s)
+                .map(|k| {
+                    (0..n)
+                        .filter(|&i| mask >> i & 1 == 1)
+                        .map(|i| values[i * s + k])
+                        .sum::<f64>()
+                        - cost
+                })
+                .collect();
+            // Rockafellar-Uryasev function maximized over eta at the scenario values.
+            let ru = vals
+                .iter()
+                .map(|&eta| {
+                    eta - vals.iter().map(|&v| (eta - v).max(0.0)).sum::<f64>() / (alpha * s as f64)
+                })
+                .fold(f64::NEG_INFINITY, f64::max);
+            out.push((mask, vals.iter().sum::<f64>() / s as f64, ru));
+        }
+        out
+    }
+
+    #[test]
+    fn cvar_selection_and_frontier_match_enumeration() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut full_checks = 0;
+        for trial in 0..30 {
+            let n = 4 + (rng.next() % 5) as usize;
+            let s = 1 + (rng.next() % 9) as usize;
+            let ids: Vec<u32> = (0..n as u32).map(|i| 5 + 2 * i).collect();
+            let levels: Vec<i32> = (0..n).map(|_| (rng.next() % 2) as i32).collect();
+            let values: Vec<f64> = (0..n * s).map(|_| rng.unif() * 12.0 - 3.0).collect();
+            let mut e = Vec::new();
+            for a in 0..n {
+                for b in a + 1..n {
+                    if rng.unif() < 0.3 {
+                        e.push((a, b));
+                    }
+                }
+            }
+            let edges: Vec<(u32, u32)> = e.iter().map(|&(a, b)| (ids[a], ids[b])).collect();
+            let cliques = clique_cover(&ids, &edges, Vec::new());
+            let mut costs = BTreeMap::new();
+            if trial % 3 == 1 {
+                costs.insert(1, rng.unif() * 4.0);
+            }
+            let alpha = [0.1, 0.25, 0.5, 1.0][trial % 4];
+            let p = CvarProblem {
+                ids: &ids,
+                levels: &levels,
+                values: &values,
+                n_scenarios: s,
+                edges: &edges,
+                cliques: &cliques,
+                level_opening_costs: &costs,
+            };
+            let all = brute_cvar(&values, s, &levels, &e, &costs, alpha);
+            for lambda in [0.0, 0.3, 1.0] {
+                let got = solve_cvar_selection(&p, lambda, alpha, None, &exact())
+                    .unwrap()
+                    .unwrap();
+                let best = all
+                    .iter()
+                    .map(|&(_, ev, cv)| lambda * ev + (1.0 - lambda) * cv)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let mine = lambda * got.expected_value + (1.0 - lambda) * got.cvar;
+                assert!(
+                    (mine - best).abs() < 1e-8,
+                    "trial {trial} lambda {lambda}: {mine} vs {best}"
+                );
+                let inc = got.selection.report.incumbent.unwrap();
+                assert!(
+                    (inc - best).abs() < 1e-7,
+                    "trial {trial}: incumbent {inc} vs {best}"
+                );
+                let cv = lower_tail_cvar(&got.scenario_values, alpha).unwrap();
+                assert!((cv - got.cvar).abs() < 1e-12);
+            }
+            // Frontier points are non-dominated, and every non-dominated value pair whose
+            // CVaR is not within the epsilon step of another is found.
+            let front = cvar_frontier(&p, alpha, MAX_FRONTIER_POINTS, &exact()).unwrap();
+            let dominated = |ev: f64, cv: f64| {
+                all.iter().any(|&(_, e2, c2)| {
+                    e2 >= ev - 1e-9 && c2 >= cv - 1e-9 && (e2 > ev + 1e-9 || c2 > cv + 1e-9)
+                })
+            };
+            for q in &front {
+                assert!(!dominated(q.expected_value, q.cvar), "trial {trial}");
+            }
+            let mut nd: Vec<(f64, f64)> = all
+                .iter()
+                .filter(|&&(_, ev, cv)| !dominated(ev, cv))
+                .map(|&(_, ev, cv)| (ev, cv))
+                .collect();
+            nd.sort_by(|a, b| a.1.total_cmp(&b.1));
+            nd.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9);
+            let delta = nd.last().unwrap().1 - nd[0].1;
+            let spaced = nd.windows(2).all(|w| w[1].1 - w[0].1 > 2e-3 * delta);
+            if spaced && nd.len() <= MAX_FRONTIER_POINTS {
+                full_checks += 1;
+                assert_eq!(front.len(), nd.len(), "trial {trial}: {nd:?}");
+                for (q, &(ev, cv)) in front.iter().zip(&nd) {
+                    assert!((q.expected_value - ev).abs() < 1e-8 && (q.cvar - cv).abs() < 1e-8);
+                }
+            }
+            if s == 1 {
+                // One scenario: CVaR is the value itself, so every lambda gives the
+                // deterministic optimum.
+                let det = solve_cvar_selection(&p, 0.0, alpha, None, &exact())
+                    .unwrap()
+                    .unwrap();
+                let ev = solve_cvar_selection(&p, 1.0, alpha, None, &exact())
+                    .unwrap()
+                    .unwrap();
+                assert!((det.expected_value - ev.expected_value).abs() < 1e-9);
+            }
+        }
+        assert!(
+            full_checks >= 15,
+            "only {full_checks} trials compared the whole frontier"
+        );
+    }
+
+    #[test]
+    fn lower_tail_cvar_counts_the_boundary_scenario_fractionally() {
+        let v = [5.0, 1.0, 3.0, 2.0, 4.0];
+        assert!((lower_tail_cvar(&v, 0.2).unwrap() - 1.0).abs() < 1e-15);
+        assert!((lower_tail_cvar(&v, 0.3).unwrap() - (1.0 + 0.5 * 2.0) / 1.5).abs() < 1e-15);
+        assert!((lower_tail_cvar(&v, 1.0).unwrap() - 3.0).abs() < 1e-15);
+        assert!(lower_tail_cvar(&v, 0.0).is_err());
+    }
+}

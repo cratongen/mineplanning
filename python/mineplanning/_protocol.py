@@ -408,6 +408,62 @@ def build_slope_precedence(
     )
 
 
+def _stope_inputs(
+    fname: str,
+    rules: _ext.StopeRules,
+    model_or_density: Any,
+    grades: Mapping[str, Any] | None,
+    domain: Any,
+    *,
+    model_domain: bool = False,
+) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray | None]:
+    """Density, grade, and domain arrays of a stope call from a block model or arrays."""
+    given = dict(grades or {})
+    attr = rules.grade_attr
+
+    if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
+        m = read_model(model_or_density)
+        if m.length_unit not in (None, "m"):
+            raise InvalidInput(
+                f"{fname} needs lengths in metres; the model's length_unit is {m.length_unit!r}"
+            )
+        dens = given.pop("density", "density")
+        if isinstance(dens, str) and m.units.get(dens) not in _TONNES_PER_M3:
+            raise InvalidInput(f"density column {dens!r} is in {m.units[dens]!r}; pass t/m3")
+        rho = floats(column(m, dens, "density"), "density")
+        grade_col = floats(column(m, given.get(attr, attr), f"grade {attr!r}"), f"grade {attr!r}")
+        cols = {attr: grade_col}
+        if domain is not None:
+            dom = codes(column(m, domain, "domain"), "domain")
+        elif rules.allowed_domains is not None or (model_domain and "domain" in m.columns):
+            dom = codes(column(m, "domain", "domain"), "domain")
+        else:
+            dom = None
+    else:
+        arr = np.asarray(model_or_density)
+        rho = floats(arr.reshape(-1), "density")
+        n = len(rho)
+        if attr not in given:
+            raise InvalidInput(
+                f"grade {attr!r} must be passed in grades when model_or_density is a density array"
+            )
+        g_arr = np.asarray(given[attr]).reshape(-1)
+        if len(g_arr) != n:
+            raise InvalidInput(f"grade {attr!r} has length {len(g_arr)}; density has length {n}")
+        cols = {attr: floats(g_arr, f"grade {attr!r}")}
+        if domain is not None:
+            if isinstance(domain, str):
+                raise InvalidInput("domain cannot be a column name when model_or_density is a density array")
+            d_arr = np.asarray(domain).reshape(-1)
+            if len(d_arr) != n:
+                raise InvalidInput(f"domain has length {len(d_arr)}; density has length {n}")
+            dom = codes(d_arr, "domain")
+        else:
+            dom = None
+
+    return rho, cols, dom
+
+
 def generate_stope_candidates(
     framework: _ext.StopeFramework,
     rules: _ext.StopeRules,
@@ -456,49 +512,7 @@ def generate_stope_candidates(
     if not isinstance(econ, _ext.EconomicModel):
         raise InvalidInput(f"econ must be an EconomicModel; got {type(econ).__name__}")
 
-    given = dict(grades or {})
-    attr = rules.grade_attr
-
-    if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
-        m = read_model(model_or_density)
-        if m.length_unit not in (None, "m"):
-            raise InvalidInput(
-                f"generate_stope_candidates needs lengths in metres; the model's length_unit is {m.length_unit!r}"
-            )
-        dens = given.pop("density", "density")
-        if isinstance(dens, str) and m.units.get(dens) not in _TONNES_PER_M3:
-            raise InvalidInput(f"density column {dens!r} is in {m.units[dens]!r}; pass t/m3")
-        rho = floats(column(m, dens, "density"), "density")
-        grade_col = floats(column(m, given.get(attr, attr), f"grade {attr!r}"), f"grade {attr!r}")
-        cols = {attr: grade_col}
-        if domain is not None:
-            dom = codes(column(m, domain, "domain"), "domain")
-        elif rules.allowed_domains is not None:
-            dom = codes(column(m, "domain", "domain"), "domain")
-        else:
-            dom = None
-    else:
-        arr = np.asarray(model_or_density)
-        rho = floats(arr.reshape(-1), "density")
-        n = len(rho)
-        if attr not in given:
-            raise InvalidInput(
-                f"grade {attr!r} must be passed in grades when model_or_density is a density array"
-            )
-        g_arr = np.asarray(given[attr]).reshape(-1)
-        if len(g_arr) != n:
-            raise InvalidInput(f"grade {attr!r} has length {len(g_arr)}; density has length {n}")
-        cols = {attr: floats(g_arr, f"grade {attr!r}")}
-        if domain is not None:
-            if isinstance(domain, str):
-                raise InvalidInput("domain cannot be a column name when model_or_density is a density array")
-            d_arr = np.asarray(domain).reshape(-1)
-            if len(d_arr) != n:
-                raise InvalidInput(f"domain has length {len(d_arr)}; density has length {n}")
-            dom = codes(d_arr, "domain")
-        else:
-            dom = None
-
+    rho, cols, dom = _stope_inputs("generate_stope_candidates", rules, model_or_density, grades, domain)
     return _ext._generate_stope_candidates(framework, rules, econ, rho, cols, dom)
 
 
@@ -580,3 +594,467 @@ class Table:
 
     def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
         return self.to_pyarrow().__arrow_c_stream__(requested_schema)
+
+
+def build_pillar_conflicts(
+    framework: _ext.StopeFramework,
+    rules: _ext.StopeRules,
+    pool: _ext.StopeCandidatePool,
+    pillars: _ext.PillarRules,
+) -> _ext.ConflictGraph:
+    """Pairwise overlap and pillar-width checks between the viable candidates of a pool.
+
+    Each candidate's mined envelope is its core plus the dilution skins of ``rules``, one
+    parallelepiped per section and part in world space. Two candidates conflict when their
+    envelopes overlap, when the exact Euclidean distance between them is positive but below
+    the pillar width (``rib_pillar_m`` on one level, ``substope_pillar_m`` between
+    substopes of one stope column, that is candidates on different levels with the same
+    strike window, and ``sill_pillar_m`` between other levels), or, in ``"pillar"`` mode,
+    when they touch. On a model-derived framework the boxes of different section frames
+    touch where they share a lattice face or edge, and overlap where they overlap in the
+    lattice or in world space. The conflicts are then covered by cliques with a
+    deterministic greedy maximal-clique cover; on a level whose conflicts form an interval
+    graph along strike, every maximal clique is added, so a single-level problem has a
+    totally unimodular clique matrix.
+
+    Parameters
+    ----------
+    framework
+        The :class:`StopeFramework` the pool was generated on.
+    rules
+        The :class:`StopeRules` the pool was generated with; its skins widen the envelopes.
+    pool
+        A :class:`StopeCandidatePool`. Only viable candidates enter the graph.
+    pillars
+        The :class:`PillarRules` with the mode and the rib, sill, and substope pillar widths.
+
+    Returns
+    -------
+    ConflictGraph
+        Candidate ids, conflict edges, touching pairs (``"fill"`` mode), clique cover, and
+        the number of connected components.
+
+    Raises
+    ------
+    InvalidInput
+        When a candidate lies outside the framework lattice or ids repeat.
+
+    Examples
+    --------
+    >>> pillars = mp.PillarRules(mode="pillar", rib_pillar_m=4.0, sill_pillar_m=5.0)  # doctest: +SKIP
+    >>> graph = mp.build_pillar_conflicts(fw, rules, pool, pillars)  # doctest: +SKIP
+    """
+    for name, value, cls in (
+        ("framework", framework, _ext.StopeFramework),
+        ("rules", rules, _ext.StopeRules),
+        ("pool", pool, _ext.StopeCandidatePool),
+        ("pillars", pillars, _ext.PillarRules),
+    ):
+        if not isinstance(value, cls):
+            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
+    return _ext._build_pillar_conflicts(framework, rules, pool, pillars)
+
+
+def select_stopes(
+    framework: _ext.StopeFramework,
+    rules: _ext.StopeRules,
+    pool: _ext.StopeCandidatePool,
+    conflicts: _ext.ConflictGraph,
+    econ: _ext.EconomicModel,
+    model_or_density: Any,
+    grades: Mapping[str, Any] | None = None,
+    *,
+    domain: Any = None,
+    level_opening_costs: Mapping[int, float] | None = None,
+    mip: _ext.MipSettings | None = None,
+    fractions: Mapping[int, tuple[Any, Any]] | None = None,
+    cure_lag_days: float = 0.0,
+) -> _ext.StopeSelectionResult:
+    """Exact non-overlapping stope selection with reserves from exact block fractions.
+
+    Candidates with a positive value are split into connected components of the conflict
+    graph (candidates on one level are linked when that level has an opening cost), and each
+    component is solved as a set-packing MIP with the in-house branch-and-bound solver:
+    maximize the sum of selected candidate values minus the opening costs of the levels used,
+    with one row ``sum z <= 1`` per clique. Component incumbents and proven bounds add up to
+    the reported totals. Reserves of the selected stopes come from the exact volume of each
+    solid inside each block, so their tonnes and metal balance against the block model.
+
+    Parameters
+    ----------
+    framework, rules, pool, conflicts
+        The framework, rules, and pool of :func:`generate_stope_candidates` and the graph of
+        :func:`build_pillar_conflicts` built from them.
+    econ
+        The :class:`EconomicModel`; reserve values are recomputed from exact tonnes and
+        metal with the process destination of ``rules.grade_attr``.
+    model_or_density
+        A ``__minetypes__`` ``block_model`` or ``grid``, a mapping with ``origin``, ``size``,
+        ``count`` and ``columns``, or a density array in t/m3 matching ``framework``.
+    grades
+        Grade arrays keyed by attribute name; missing keys are read from the model columns.
+    domain
+        Domain column name or integer array for ``by_domain``. By default the model's
+        ``domain`` column when there is one; without domains ``by_domain`` has one row, -1.
+    level_opening_costs
+        Cost paid once for each level that gets at least one stope, by level index.
+    mip
+        :class:`MipSettings`; defaults to a relative gap of 1e-4 and 600 s.
+    fractions
+        Precomputed dense block fractions ``{stope_id: (core, diluted)}``, for example from a
+        mesh block-fraction routine applied to :meth:`StopeSelectionResult.to_solids`. Every
+        selected stope needs an entry. By default the fractions are computed exactly here.
+    cure_lag_days
+        Backfill cure time copied into ``by_stope`` for a scheduler.
+
+    Returns
+    -------
+    StopeSelectionResult
+        Selected ids, summed and per-component MIP reports, ``by_stope``, ``by_level``, and
+        ``by_domain`` reserve tables, ``rejections``, ``shared_faces``, ``vertical_arcs``,
+        and closed solids through ``to_solids``.
+
+    Raises
+    ------
+    InvalidInput
+        On a graph built from another pool, a negative opening cost, a missing or invalid
+        fraction entry, or block arrays that do not match the framework.
+
+    Examples
+    --------
+    >>> sel = mp.select_stopes(fw, rules, pool, graph, econ, model)  # doctest: +SKIP
+    >>> sel.report.status, sel.report.gap_rel  # doctest: +SKIP
+    """
+    for name, value, cls in (
+        ("framework", framework, _ext.StopeFramework),
+        ("rules", rules, _ext.StopeRules),
+        ("pool", pool, _ext.StopeCandidatePool),
+        ("conflicts", conflicts, _ext.ConflictGraph),
+        ("econ", econ, _ext.EconomicModel),
+    ):
+        if not isinstance(value, cls):
+            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
+    if mip is not None and not isinstance(mip, _ext.MipSettings):
+        raise InvalidInput(f"mip must be a MipSettings; got {type(mip).__name__}")
+    rho, cols, dom = _stope_inputs(
+        "select_stopes", rules, model_or_density, grades, domain, model_domain=True
+    )
+    costs = {int(k): float(v) for k, v in (level_opening_costs or {}).items()}
+    fr = None
+    if fractions is not None:
+        fr = {}
+        for k, pair in fractions.items():
+            core, dil = pair
+            fr[int(k)] = (
+                np.ascontiguousarray(core, dtype=np.float64).reshape(-1),
+                np.ascontiguousarray(dil, dtype=np.float64).reshape(-1),
+            )
+    return _ext._select_stopes(
+        framework,
+        rules,
+        pool,
+        conflicts,
+        econ,
+        rho,
+        cols[rules.grade_attr],
+        dom,
+        costs,
+        mip,
+        fr,
+        float(cure_lag_days),
+    )
+
+
+def _realisation_inputs(
+    fname: str,
+    rules: _ext.StopeRules,
+    model_or_density: Any,
+    grade_realisations: Mapping[str, Any],
+    domain: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Density, block-major (N, S) grade realisations, and domain codes of a CVaR call."""
+    attr = rules.grade_attr
+    if not isinstance(grade_realisations, Mapping) or attr not in grade_realisations:
+        raise InvalidInput(f"{fname} needs grade_realisations[{attr!r}] with shape (N, S) or (S, N)")
+    given = dict(grade_realisations)
+    real = np.asarray(given.pop(attr))
+    if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
+        n = read_model(model_or_density).n
+    else:
+        n = np.asarray(model_or_density).size
+    rho, _, dom = _stope_inputs(
+        fname, rules, model_or_density, {**given, attr: np.zeros(n)}, domain, model_domain=True
+    )
+    if real.ndim == 1 and real.shape[0] == n:
+        real = real.reshape(n, 1)
+    elif real.ndim != 2 or n not in real.shape:
+        raise InvalidInput(
+            f"grade_realisations[{attr!r}] has shape {real.shape}; pass (N, S) or (S, N) with N = {n}"
+        )
+    elif real.shape[0] != n:
+        real = real.T
+    return rho, floats(real, f"grade realisations {attr!r}"), dom
+
+
+def _check_selection_args(framework, rules, pool, conflicts, econ, mip) -> None:
+    for name, value, cls in (
+        ("framework", framework, _ext.StopeFramework),
+        ("rules", rules, _ext.StopeRules),
+        ("pool", pool, _ext.StopeCandidatePool),
+        ("conflicts", conflicts, _ext.ConflictGraph),
+        ("econ", econ, _ext.EconomicModel),
+    ):
+        if not isinstance(value, cls):
+            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
+    if mip is not None and not isinstance(mip, _ext.MipSettings):
+        raise InvalidInput(f"mip must be a MipSettings; got {type(mip).__name__}")
+
+
+def _dense_fractions(fractions: Mapping[int, tuple[Any, Any]] | None) -> dict | None:
+    if fractions is None:
+        return None
+    out = {}
+    for k, pair in fractions.items():
+        core, dil = pair
+        out[int(k)] = (
+            np.ascontiguousarray(core, dtype=np.float64).reshape(-1),
+            np.ascontiguousarray(dil, dtype=np.float64).reshape(-1),
+        )
+    return out
+
+
+def select_stopes_cvar(
+    framework: _ext.StopeFramework,
+    rules: _ext.StopeRules,
+    pool: _ext.StopeCandidatePool,
+    conflicts: _ext.ConflictGraph,
+    econ: _ext.EconomicModel,
+    model_or_density: Any,
+    grade_realisations: Mapping[str, Any],
+    *,
+    lambda_ev: float = 0.5,
+    alpha: float = 0.10,
+    probability_target: float = 0.0,
+    domain: Any = None,
+    level_opening_costs: Mapping[int, float] | None = None,
+    mip: _ext.MipSettings | None = None,
+    fractions: Mapping[int, tuple[Any, Any]] | None = None,
+    cure_lag_days: float = 0.0,
+) -> _ext.StopeSelectionResult:
+    """Risk-aware stope selection over grade realisations with a CVaR mixed-integer programme.
+
+    Every viable candidate is valued in every realisation in one pass over its exact diluted
+    block fractions, ``V = Phi G``. With ``V_s(z)`` the value of a selection in
+    realisation ``s`` net of level opening costs, the Rockafellar-Uryasev MIP maximizes
+    ``lambda_ev * mean_s V_s(z) + (1 - lambda_ev) * CVaR_alpha(V(z))``, where the lower-tail
+    CVaR is ``max_eta eta - sum_s max(0, eta - V_s(z)) / (alpha S)``: the mean of the worst
+    ``alpha`` fraction of the realisations. Clique rows keep the selection conflict-free.
+    Unlike :func:`select_stopes`, candidates with a negative mean stay in the model, since
+    they can hedge the tail, and the realisations couple every component into one MIP.
+
+    Parameters
+    ----------
+    framework, rules, pool, conflicts, econ
+        As in :func:`select_stopes`.
+    model_or_density
+        A ``__minetypes__`` ``block_model`` or ``grid``, a mapping with ``origin``,
+        ``size``, ``count`` and ``columns``, or a density array in t/m3.
+    grade_realisations
+        Equally likely realisations keyed by grade attribute; ``rules.grade_attr`` must be
+        present with shape ``(N, S)`` (block-major) or ``(S, N)``. A ``"density"`` key
+        names or holds the density column, as ``grades`` does in :func:`select_stopes`.
+    lambda_ev
+        Weight of the expected value in ``[0, 1]``; 1 is expected-value selection and 0
+        maximizes the CVaR alone.
+    alpha
+        Tail fraction in ``(0, 1]``.
+    probability_target
+        Candidates whose value is positive in fewer than this fraction of the realisations
+        are rejected with reason ``probability_target_failed`` before the MIP.
+    domain, level_opening_costs, mip, fractions, cure_lag_days
+        As in :func:`select_stopes`; with ``fractions`` every viable candidate needs an
+        entry, since every candidate is valued in every realisation.
+
+    Returns
+    -------
+    StopeSelectionResult
+        Selected ids, the MIP report (its objective is the weighted sum above),
+        ``expected_value``, ``cvar``, ``alpha``, ``scenario_values``, and reserve tables
+        at the mean grade of the realisations, whose ``value`` column sums to the mean net
+        value before level costs.
+
+    Raises
+    ------
+    InvalidInput
+        On a shape mismatch, a negative or non-finite grade at a rock block, ``lambda_ev``,
+        ``alpha`` or ``probability_target`` out of range, or the errors of
+        :func:`select_stopes`.
+
+    Examples
+    --------
+    >>> sel = mp.select_stopes_cvar(fw, rules, pool, graph, econ, model, {"au": sims}, lambda_ev=0.0)  # doctest: +SKIP
+    >>> sel.expected_value, sel.cvar  # doctest: +SKIP
+    """
+    _check_selection_args(framework, rules, pool, conflicts, econ, mip)
+    rho, real, dom = _realisation_inputs(
+        "select_stopes_cvar", rules, model_or_density, grade_realisations, domain
+    )
+    costs = {int(k): float(v) for k, v in (level_opening_costs or {}).items()}
+    return _ext._select_stopes_cvar(
+        framework,
+        rules,
+        pool,
+        conflicts,
+        econ,
+        rho,
+        real,
+        dom,
+        costs,
+        mip,
+        _dense_fractions(fractions),
+        float(cure_lag_days),
+        float(lambda_ev),
+        float(alpha),
+        float(probability_target),
+    )
+
+
+def stope_cvar_frontier(
+    framework: _ext.StopeFramework,
+    rules: _ext.StopeRules,
+    pool: _ext.StopeCandidatePool,
+    conflicts: _ext.ConflictGraph,
+    econ: _ext.EconomicModel,
+    model_or_density: Any,
+    grade_realisations: Mapping[str, Any],
+    *,
+    alpha: float = 0.10,
+    probability_target: float = 0.0,
+    max_points: int = 25,
+    domain: Any = None,
+    level_opening_costs: Mapping[int, float] | None = None,
+    mip: _ext.MipSettings | None = None,
+    fractions: Mapping[int, tuple[Any, Any]] | None = None,
+    cure_lag_days: float = 0.0,
+) -> tuple[_ext.StopeSelectionResult, ...]:
+    """Expected value versus CVaR Pareto frontier of stope selections by the epsilon-constraint method.
+
+    The first point maximizes expected value. Each next point maximizes expected value
+    subject to ``CVaR_alpha >= eps_q``, with ``eps_q = CVaR(previous) + 1e-3 * Delta`` and
+    ``Delta`` the CVaR range between the expected-value optimum and the CVaR optimum. The
+    loop ends at the largest CVaR, when no selection meets the constraint, or after
+    ``max_points`` points. Unlike a sweep of ``lambda_ev`` in :func:`select_stopes_cvar`, it
+    finds non-dominated selections that lie inside the convex hull of the frontier.
+    Non-dominated points closer than ``1e-3 * Delta`` in CVaR to the previous point can be
+    skipped.
+
+    Parameters
+    ----------
+    framework, rules, pool, conflicts, econ, model_or_density, grade_realisations
+        As in :func:`select_stopes_cvar`.
+    alpha
+        Tail fraction in ``(0, 1]``.
+    probability_target
+        As in :func:`select_stopes_cvar`.
+    max_points
+        Largest number of points, in ``[1, 25]``.
+    domain, level_opening_costs, mip, fractions, cure_lag_days
+        As in :func:`select_stopes_cvar`. Each point is one MIP solve under ``mip``; pass
+        ``rel_gap=0`` for exactly non-dominated points.
+
+    Returns
+    -------
+    tuple of StopeSelectionResult
+        The non-dominated selections by ascending ``cvar`` (so by descending
+        ``expected_value``), each with reserves at the mean grade.
+
+    Raises
+    ------
+    InvalidInput
+        On ``max_points`` out of range or the errors of :func:`select_stopes_cvar`.
+
+    Examples
+    --------
+    >>> front = mp.stope_cvar_frontier(fw, rules, pool, graph, econ, model, {"au": sims})  # doctest: +SKIP
+    >>> [(p.expected_value, p.cvar) for p in front]  # doctest: +SKIP
+    """
+    _check_selection_args(framework, rules, pool, conflicts, econ, mip)
+    rho, real, dom = _realisation_inputs(
+        "stope_cvar_frontier", rules, model_or_density, grade_realisations, domain
+    )
+    costs = {int(k): float(v) for k, v in (level_opening_costs or {}).items()}
+    if isinstance(max_points, bool) or not isinstance(max_points, (int, np.integer)) or max_points < 1:
+        raise InvalidInput(f"max_points must be a positive integer; got {max_points!r}")
+    return _ext._stope_cvar_frontier(
+        framework,
+        rules,
+        pool,
+        conflicts,
+        econ,
+        rho,
+        real,
+        dom,
+        costs,
+        mip,
+        _dense_fractions(fractions),
+        float(cure_lag_days),
+        float(alpha),
+        float(probability_target),
+        int(max_points),
+    )
+
+
+class Mesh:
+    """Closed triangulated solid, protocol kind ``mesh``, with outward (counter-clockwise) faces."""
+
+    __slots__ = ("_coords", "_crs", "_length_unit", "_triangles")
+
+    def __init__(
+        self, coords: Any, triangles: Any, *, crs: str | None = None, length_unit: str | None = None
+    ) -> None:
+        c = np.ascontiguousarray(coords, dtype=np.float64)
+        t = np.ascontiguousarray(triangles, dtype=np.uint32)
+        if c.ndim != 2 or c.shape[1] != 3 or t.ndim != 2 or t.shape[1] != 3:
+            raise InvalidInput("coords and triangles must have shape (n, 3)")
+        if t.size and int(t.max()) >= len(c):
+            raise InvalidInput("triangles index a vertex that coords does not have")
+        c.flags.writeable = False
+        t.flags.writeable = False
+        self._coords, self._triangles = c, t
+        self._crs, self._length_unit = crs, length_unit
+
+    @property
+    def coords(self) -> np.ndarray:
+        return self._coords
+
+    @property
+    def triangles(self) -> np.ndarray:
+        return self._triangles
+
+    @property
+    def volume(self) -> float:
+        """Enclosed volume by the divergence theorem."""
+        a, b, c = (self._coords[self._triangles[:, k]] for k in range(3))
+        return float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6.0)
+
+    def __repr__(self) -> str:
+        return f"Mesh({len(self._coords)} vertices, {len(self._triangles)} triangles)"
+
+    def __minetypes__(self) -> dict[str, Any]:
+        return {
+            "protocol": PROTOCOL,
+            "kind": "mesh",
+            "coords": self._coords,
+            "triangles": self._triangles,
+            "columns": {},
+            "units": {},
+            "categories": {},
+            "vertex_columns": {},
+            "vertex_units": {},
+            "vertex_categories": {},
+            "face_columns": {},
+            "face_units": {},
+            "face_categories": {},
+            "crs": self._crs,
+            "length_unit": self._length_unit,
+        }

@@ -4,7 +4,7 @@ from typing import Any, Literal
 import numpy as np
 from numpy.typing import NDArray
 
-from mineplanning._protocol import Table
+from mineplanning._protocol import Mesh, Table
 
 __version__: str
 
@@ -426,3 +426,279 @@ def _solve_nested_shells(
     warm_start: bool = True,
     rule: Literal["race", "highest_label", "lowest_label"] = "race",
 ) -> NestedShellsResult: ...
+
+class PillarRules:
+    def __init__(
+        self,
+        *,
+        mode: Literal["pillar", "fill"] = "pillar",
+        rib_pillar_m: float,
+        sill_pillar_m: float,
+        substope_pillar_m: float = 0.0,
+    ) -> None: ...
+    @property
+    def mode(self) -> Literal["pillar", "fill"]: ...
+    @property
+    def rib_pillar_m(self) -> float: ...
+    @property
+    def sill_pillar_m(self) -> float: ...
+    @property
+    def substope_pillar_m(self) -> float: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> PillarRules: ...
+
+class MipSettings:
+    def __init__(
+        self,
+        *,
+        rel_gap: float = 1e-4,
+        abs_gap: float = 1e-6,
+        time_limit_s: float = 600.0,
+        node_limit: int | None = None,
+        threads: int = 0,
+        seed: int = 0,
+    ) -> None: ...
+    @property
+    def rel_gap(self) -> float: ...
+    @property
+    def abs_gap(self) -> float: ...
+    @property
+    def time_limit_s(self) -> float: ...
+    @property
+    def node_limit(self) -> int | None: ...
+    @property
+    def threads(self) -> int: ...
+    @property
+    def seed(self) -> int: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> MipSettings: ...
+
+class MipReport:
+    @property
+    def status(self) -> Literal["optimal", "time_limit", "node_limit", "infeasible", "unbounded"]: ...
+    @property
+    def incumbent(self) -> float | None: ...
+    @property
+    def bound(self) -> float: ...
+    @property
+    def gap_abs(self) -> float: ...
+    @property
+    def gap_rel(self) -> float: ...
+    @property
+    def nodes_explored(self) -> int: ...
+    @property
+    def lp_iterations(self) -> int: ...
+    @property
+    def solve_time_s(self) -> float: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> MipReport: ...
+
+class LpResult:
+    @property
+    def status(self) -> Literal["optimal", "infeasible", "unbounded", "iteration_limit"]: ...
+    @property
+    def objective(self) -> float: ...
+    @property
+    def x(self) -> NDArray[np.float64]: ...
+    @property
+    def row_activity(self) -> NDArray[np.float64]: ...
+    @property
+    def row_duals(self) -> NDArray[np.float64]: ...
+    @property
+    def reduced_costs(self) -> NDArray[np.float64]: ...
+    @property
+    def iterations(self) -> int: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> LpResult: ...
+
+class ConflictGraph:
+    @property
+    def pillars(self) -> PillarRules: ...
+    @property
+    def candidate_ids(self) -> NDArray[np.uint32]: ...
+    @property
+    def edges(self) -> NDArray[np.uint32]: ...
+    @property
+    def touching(self) -> NDArray[np.uint32]: ...
+    @property
+    def cliques(self) -> tuple[NDArray[np.uint32], ...]: ...
+    @property
+    def n_components(self) -> int: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> ConflictGraph: ...
+
+class StopeSelectionResult:
+    @property
+    def selected_ids(self) -> NDArray[np.uint32]: ...
+    @property
+    def opened_levels(self) -> NDArray[np.int32]: ...
+    @property
+    def report(self) -> MipReport: ...
+    @property
+    def component_reports(self) -> tuple[MipReport, ...]: ...
+    @property
+    def components(self) -> tuple[NDArray[np.uint32], ...]: ...
+    @property
+    def by_stope(self) -> Table: ...
+    @property
+    def by_level(self) -> Table: ...
+    @property
+    def by_domain(self) -> Table: ...
+    @property
+    def rejections(self) -> Table: ...
+    @property
+    def shared_faces(self) -> NDArray[np.uint32]: ...
+    @property
+    def vertical_arcs(self) -> NDArray[np.uint32]: ...
+    @property
+    def expected_value(self) -> float: ...
+    @property
+    def cvar(self) -> float | None: ...
+    @property
+    def alpha(self) -> float | None: ...
+    @property
+    def scenario_values(self) -> NDArray[np.float64]: ...
+    @property
+    def precomputed_fractions(self) -> bool: ...
+    @property
+    def selected(self) -> tuple[StopeCandidate, ...]: ...
+    def to_solids(self, *, part: Literal["core", "diluted"] = "diluted") -> tuple[Mesh, ...]: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> StopeSelectionResult: ...
+
+def build_pillar_conflicts(
+    framework: StopeFramework, rules: StopeRules, pool: StopeCandidatePool, pillars: PillarRules
+) -> ConflictGraph: ...
+def select_stopes(
+    framework: StopeFramework,
+    rules: StopeRules,
+    pool: StopeCandidatePool,
+    conflicts: ConflictGraph,
+    econ: EconomicModel,
+    model_or_density: Any,
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
+    *,
+    domain: NDArray[np.int32] | str | None = None,
+    level_opening_costs: Mapping[int, float] | None = None,
+    mip: MipSettings | None = None,
+    fractions: Mapping[int, tuple[NDArray[np.float64], NDArray[np.float64]]] | None = None,
+    cure_lag_days: float = 0.0,
+) -> StopeSelectionResult: ...
+def select_stopes_cvar(
+    framework: StopeFramework,
+    rules: StopeRules,
+    pool: StopeCandidatePool,
+    conflicts: ConflictGraph,
+    econ: EconomicModel,
+    model_or_density: Any,
+    grade_realisations: Mapping[str, NDArray[np.float64]],
+    *,
+    lambda_ev: float = 0.5,
+    alpha: float = 0.10,
+    probability_target: float = 0.0,
+    domain: NDArray[np.int32] | str | None = None,
+    level_opening_costs: Mapping[int, float] | None = None,
+    mip: MipSettings | None = None,
+    fractions: Mapping[int, tuple[NDArray[np.float64], NDArray[np.float64]]] | None = None,
+    cure_lag_days: float = 0.0,
+) -> StopeSelectionResult: ...
+def stope_cvar_frontier(
+    framework: StopeFramework,
+    rules: StopeRules,
+    pool: StopeCandidatePool,
+    conflicts: ConflictGraph,
+    econ: EconomicModel,
+    model_or_density: Any,
+    grade_realisations: Mapping[str, NDArray[np.float64]],
+    *,
+    alpha: float = 0.10,
+    probability_target: float = 0.0,
+    max_points: int = 25,
+    domain: NDArray[np.int32] | str | None = None,
+    level_opening_costs: Mapping[int, float] | None = None,
+    mip: MipSettings | None = None,
+    fractions: Mapping[int, tuple[NDArray[np.float64], NDArray[np.float64]]] | None = None,
+    cure_lag_days: float = 0.0,
+) -> tuple[StopeSelectionResult, ...]: ...
+def stope_block_fractions(
+    framework: StopeFramework, rules: StopeRules, candidate: StopeCandidate
+) -> tuple[NDArray[np.uint64], NDArray[np.float64], NDArray[np.float64]]: ...
+def solve_lp(
+    c: NDArray[np.float64],
+    a: NDArray[np.float64],
+    row_lower: NDArray[np.float64],
+    row_upper: NDArray[np.float64],
+    col_lower: NDArray[np.float64],
+    col_upper: NDArray[np.float64],
+    *,
+    sense: Literal["minimize", "maximize"] = "minimize",
+) -> LpResult: ...
+def solve_mip(
+    c: NDArray[np.float64],
+    a: NDArray[np.float64],
+    row_lower: NDArray[np.float64],
+    row_upper: NDArray[np.float64],
+    col_lower: NDArray[np.float64],
+    col_upper: NDArray[np.float64],
+    integer: NDArray[np.bool_],
+    *,
+    sense: Literal["minimize", "maximize"] = "minimize",
+    mip: MipSettings | None = None,
+) -> tuple[MipReport, NDArray[np.float64] | None]: ...
+def _build_pillar_conflicts(
+    framework: StopeFramework, rules: StopeRules, pool: StopeCandidatePool, pillars: PillarRules
+) -> ConflictGraph: ...
+def _select_stopes(
+    framework: StopeFramework,
+    rules: StopeRules,
+    pool: StopeCandidatePool,
+    conflicts: ConflictGraph,
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    grade: NDArray[np.float64],
+    domain: NDArray[np.int32] | None,
+    level_opening_costs: Mapping[int, float],
+    mip: MipSettings | None,
+    fractions: Mapping[int, tuple[NDArray[np.float64], NDArray[np.float64]]] | None,
+    cure_lag_days: float,
+) -> StopeSelectionResult: ...
+def _select_stopes_cvar(
+    framework: StopeFramework,
+    rules: StopeRules,
+    pool: StopeCandidatePool,
+    conflicts: ConflictGraph,
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    realisations: NDArray[np.float64],
+    domain: NDArray[np.int32] | None,
+    level_opening_costs: Mapping[int, float],
+    mip: MipSettings | None,
+    fractions: Mapping[int, tuple[NDArray[np.float64], NDArray[np.float64]]] | None,
+    cure_lag_days: float,
+    lambda_ev: float,
+    alpha: float,
+    probability_target: float,
+) -> StopeSelectionResult: ...
+def _stope_cvar_frontier(
+    framework: StopeFramework,
+    rules: StopeRules,
+    pool: StopeCandidatePool,
+    conflicts: ConflictGraph,
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    realisations: NDArray[np.float64],
+    domain: NDArray[np.int32] | None,
+    level_opening_costs: Mapping[int, float],
+    mip: MipSettings | None,
+    fractions: Mapping[int, tuple[NDArray[np.float64], NDArray[np.float64]]] | None,
+    cure_lag_days: float,
+    alpha: float,
+    probability_target: float,
+    max_points: int,
+) -> tuple[StopeSelectionResult, ...]: ...

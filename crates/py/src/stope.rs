@@ -64,7 +64,10 @@ fn extract_coords_3d(py: Python, obj: &Bound<PyAny>, name: &str) -> PyResult<Vec
     Ok(out)
 }
 
-fn core_table_to_py<'py>(py: Python<'py>, table: CoreTable) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn core_table_to_py<'py>(
+    py: Python<'py>,
+    table: CoreTable,
+) -> PyResult<Bound<'py, PyAny>> {
     let columns = PyDict::new(py);
     let units = PyDict::new(py);
     for col in table.columns {

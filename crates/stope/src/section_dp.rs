@@ -172,12 +172,12 @@ impl StopeCandidatePool {
 }
 
 #[derive(Clone, Copy)]
-struct EconParams {
-    p_net: f64,
-    c_stope: f64,
+pub(crate) struct EconParams {
+    pub(crate) p_net: f64,
+    pub(crate) c_stope: f64,
 }
 
-fn extract_econ_params(
+pub(crate) fn extract_econ_params(
     econ: &EconomicModel,
     grade_attr: &str,
 ) -> Result<EconParams, MineplanningError> {

@@ -1,0 +1,1123 @@
+//! Exact block-fraction reserves of selected stopes and the selection result handed to
+//! scheduling.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use mineplanning_core::{Column, ColumnValues, EconomicModel, MineplanningError, Table};
+use mineplanning_solver::MipSettings;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::conflict::{ConflictGraph, PillarMode};
+use crate::framework::StopeFramework;
+use crate::rules::{ObjectiveMode, StopeRules};
+use crate::section_dp::{EconParams, StopeCandidate, StopeCandidatePool, extract_econ_params};
+use crate::select::{
+    CvarProblem, CvarSelection, NO_WINNER, Selection, cvar_frontier, select_stopes,
+    solve_cvar_selection,
+};
+use crate::solid::{Part, TriMesh, stope_block_volumes, stope_parts, to_world, union_mesh};
+
+/// Per-block attributes of the block model the framework grid describes.
+#[derive(Clone, Copy)]
+pub struct BlockAttributes<'a> {
+    pub density: &'a [f64],
+    pub grade: &'a [f64],
+    pub domain: Option<&'a [i32]>,
+}
+
+/// Sparse fractions of block volume inside a stope's core and diluted solids.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockFractions {
+    /// Block nodes, ascending.
+    pub nodes: Vec<usize>,
+    pub core: Vec<f64>,
+    pub diluted: Vec<f64>,
+}
+
+/// Exact fractions of each block inside a candidate's core and diluted solids.
+pub fn exact_block_fractions(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    candidate: &StopeCandidate,
+) -> Result<BlockFractions, MineplanningError> {
+    let grid = framework.grid.to_block_grid()?;
+    let cell = grid.cell_volume();
+    let (vols, _, _) = stope_block_volumes(framework, &grid, rules, candidate)?;
+    Ok(BlockFractions {
+        nodes: vols.iter().map(|v| v.0).collect(),
+        core: vols.iter().map(|v| v.1 / cell).collect(),
+        diluted: vols.iter().map(|v| v.2 / cell).collect(),
+    })
+}
+
+/// Tonnes, metal, and value of one selected stope.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StopeReserve {
+    pub stope_id: u32,
+    pub level: i32,
+    pub u_start: f64,
+    pub u_end: f64,
+    pub centroid: [f64; 3],
+    pub designed_tonnes: f64,
+    pub skin_tonnes: f64,
+    pub diluted_tonnes: f64,
+    pub designed_metal: f64,
+    pub skin_metal: f64,
+    pub diluted_metal: f64,
+    pub designed_grade: f64,
+    pub diluted_grade: f64,
+    pub value: f64,
+    pub backfill_volume_m3: f64,
+    pub cure_lag_days: f64,
+    pub is_primary: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LevelReserve {
+    pub level: i32,
+    pub n_stopes: u32,
+    pub designed_tonnes: f64,
+    pub skin_tonnes: f64,
+    pub diluted_tonnes: f64,
+    pub designed_metal: f64,
+    pub skin_metal: f64,
+    pub diluted_metal: f64,
+    pub diluted_grade: f64,
+    pub value: f64,
+    pub opening_cost: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DomainReserve {
+    /// Block domain code, -1 when the model has no domain column.
+    pub domain: i32,
+    pub designed_tonnes: f64,
+    pub diluted_tonnes: f64,
+    pub designed_metal: f64,
+    pub diluted_metal: f64,
+    pub diluted_grade: f64,
+}
+
+/// Selected stopes with reserves, solids, and the touching and vertical relations a
+/// scheduler needs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StopeSelectionResult {
+    pub framework: StopeFramework,
+    pub rules: StopeRules,
+    pub mode: PillarMode,
+    pub selection: Selection,
+    /// The selected candidates, by id.
+    pub selected: Vec<StopeCandidate>,
+    pub by_stope: Vec<StopeReserve>,
+    pub by_level: Vec<LevelReserve>,
+    pub by_domain: Vec<DomainReserve>,
+    /// Selected pairs whose envelopes touch, `"fill"` mode only.
+    pub shared_faces: Vec<(u32, u32)>,
+    /// `(upper, lower)` selected pairs on adjacent levels whose strike spans overlap.
+    pub vertical_arcs: Vec<(u32, u32)>,
+    /// True when tonnes come from caller-supplied fractions.
+    pub precomputed_fractions: bool,
+    /// Mean net value of the selection over the realisations (CVaR selection), or its
+    /// objective from candidate values net of level opening costs (deterministic).
+    #[serde(default)]
+    pub expected_value: f64,
+    /// Lower-tail CVaR of the selection's net value at `alpha`; None for a deterministic
+    /// selection.
+    #[serde(default)]
+    pub cvar: Option<f64>,
+    #[serde(default)]
+    pub alpha: Option<f64>,
+    /// Net value of the selection in each realisation; empty for a deterministic selection.
+    #[serde(default)]
+    pub scenario_values: Vec<f64>,
+    /// Candidates rejected with `ProbabilityTargetFailed`, ascending.
+    #[serde(default)]
+    pub probability_failed: Vec<u32>,
+}
+
+/// Dense per-block fractions `(core, diluted)` by stope id, from an external solid
+/// engine such as a mesh block-fraction routine.
+pub type PrecomputedFractions = BTreeMap<u32, (Vec<f64>, Vec<f64>)>;
+
+fn sparse_from_dense(
+    id: u32,
+    core: &[f64],
+    diluted: &[f64],
+    n: usize,
+) -> Result<BlockFractions, MineplanningError> {
+    if core.len() != n || diluted.len() != n {
+        return Err(MineplanningError::InvalidInput(format!(
+            "fractions of stope {id} must have one entry per block ({n})"
+        )));
+    }
+    let mut out = BlockFractions {
+        nodes: Vec::new(),
+        core: Vec::new(),
+        diluted: Vec::new(),
+    };
+    for b in 0..n {
+        let (c, d) = (core[b], diluted[b]);
+        if !(c.is_finite() && d.is_finite() && c >= 0.0 && d <= 1.0 + 1e-9 && c <= d + 1e-9) {
+            return Err(MineplanningError::InvalidInput(format!(
+                "fractions of stope {id} at block {b} must satisfy 0 <= core <= diluted <= 1; got ({c}, {d})"
+            )));
+        }
+        if d > 0.0 {
+            out.nodes.push(b);
+            out.core.push(c);
+            out.diluted.push(d);
+        }
+    }
+    Ok(out)
+}
+
+fn validate_blocks(blocks: &BlockAttributes<'_>, n: usize) -> Result<(), MineplanningError> {
+    if blocks.density.len() != n || blocks.grade.len() != n {
+        return Err(MineplanningError::InvalidInput(format!(
+            "density and grade must have one entry per block ({n})"
+        )));
+    }
+    if let Some(d) = blocks.domain
+        && d.len() != n
+    {
+        return Err(MineplanningError::InvalidInput(format!(
+            "domain must have one entry per block ({n})"
+        )));
+    }
+    for b in 0..n {
+        let rho = blocks.density[b];
+        if rho < 0.0 || rho.is_infinite() {
+            return Err(MineplanningError::InvalidInput(format!(
+                "density[{b}] must be finite and >= 0 (NaN marks air)"
+            )));
+        }
+        if rho > 0.0 && !(blocks.grade[b].is_finite() && blocks.grade[b] >= 0.0) {
+            return Err(MineplanningError::InvalidInput(format!(
+                "grade at rock block {b} must be finite and >= 0"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Selects stopes on the conflict graph, then evaluates exact reserves of the selection.
+pub fn select_and_evaluate(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    pool: &StopeCandidatePool,
+    graph: &ConflictGraph,
+    econ: &EconomicModel,
+    blocks: &BlockAttributes<'_>,
+    level_opening_costs: &BTreeMap<i32, f64>,
+    settings: &MipSettings,
+    fractions: Option<&PrecomputedFractions>,
+    cure_lag_days: f64,
+) -> Result<StopeSelectionResult, MineplanningError> {
+    check_cure_lag(cure_lag_days)?;
+    let n = framework.grid.to_block_grid()?.n_blocks();
+    validate_blocks(blocks, n)?;
+    let econ_params = extract_econ_params(econ, &rules.grade_attr)?;
+    let selection = select_stopes(pool, graph, level_opening_costs, settings)?;
+    let by_id: HashMap<u32, &StopeCandidate> = pool.candidates.iter().map(|c| (c.id, c)).collect();
+    let fracs: BTreeMap<u32, BlockFractions> = selection
+        .selected_ids
+        .par_iter()
+        .map(|id| candidate_fractions(framework, rules, by_id[id], fractions, n).map(|f| (*id, f)))
+        .collect::<Result<_, _>>()?;
+    let risk = Risk {
+        expected_value: selection.report.incumbent.unwrap_or(0.0),
+        cvar: None,
+        alpha: None,
+        scenario_values: Vec::new(),
+        probability_failed: Vec::new(),
+    };
+    evaluate(
+        framework,
+        rules,
+        pool,
+        graph,
+        &econ_params,
+        blocks,
+        level_opening_costs,
+        selection,
+        &fracs,
+        fractions.is_some(),
+        cure_lag_days,
+        risk,
+    )
+}
+
+fn check_cure_lag(cure_lag_days: f64) -> Result<(), MineplanningError> {
+    if !(cure_lag_days.is_finite() && cure_lag_days >= 0.0) {
+        return Err(MineplanningError::InvalidInput(format!(
+            "cure_lag_days must be finite and >= 0; got {cure_lag_days}"
+        )));
+    }
+    Ok(())
+}
+
+fn candidate_fractions(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    c: &StopeCandidate,
+    fractions: Option<&PrecomputedFractions>,
+    n: usize,
+) -> Result<BlockFractions, MineplanningError> {
+    match fractions {
+        Some(map) => {
+            let (core, dil) = map.get(&c.id).ok_or_else(|| {
+                MineplanningError::InvalidInput(format!(
+                    "fractions has no entry for stope {}",
+                    c.id
+                ))
+            })?;
+            sparse_from_dense(c.id, core, dil, n)
+        }
+        None => exact_block_fractions(framework, rules, c),
+    }
+}
+
+struct Risk {
+    expected_value: f64,
+    cvar: Option<f64>,
+    alpha: Option<f64>,
+    scenario_values: Vec<f64>,
+    probability_failed: Vec<u32>,
+}
+
+/// Grade realisations of a CVaR selection, block-major: `grades[b * n_scenarios + s]` is
+/// the grade of block `b` in realisation `s`.
+#[derive(Clone, Copy)]
+pub struct Realisations<'a> {
+    pub density: &'a [f64],
+    pub grades: &'a [f64],
+    pub n_scenarios: usize,
+    pub domain: Option<&'a [i32]>,
+}
+
+/// Risk settings of [`select_and_evaluate_cvar`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CvarOptions {
+    /// Weight of the expected value; `1 - lambda_ev` weighs the CVaR.
+    pub lambda_ev: f64,
+    /// Tail fraction of the lower-tail CVaR.
+    pub alpha: f64,
+    /// Candidates whose value is positive in fewer than this fraction of the realisations
+    /// are rejected with `ProbabilityTargetFailed`.
+    pub probability_target: f64,
+}
+
+impl Default for CvarOptions {
+    fn default() -> Self {
+        Self {
+            lambda_ev: 0.5,
+            alpha: 0.10,
+            probability_target: 0.0,
+        }
+    }
+}
+
+struct ScenarioInputs {
+    ids: Vec<u32>,
+    levels: Vec<i32>,
+    /// Candidate-major scenario values of the candidates that pass the probability target.
+    values: Vec<f64>,
+    fracs: BTreeMap<u32, BlockFractions>,
+    failed: Vec<u32>,
+    mean_grade: Vec<f64>,
+    econ_params: EconParams,
+}
+
+/// The viable candidates of a pool in conflict-graph order, after checking the graph was
+/// built from this pool.
+fn graph_candidates<'p>(
+    pool: &'p StopeCandidatePool,
+    graph: &ConflictGraph,
+) -> Result<Vec<&'p StopeCandidate>, MineplanningError> {
+    let by_id: HashMap<u32, &StopeCandidate> = pool
+        .candidates
+        .iter()
+        .filter(|c| c.is_viable())
+        .map(|c| (c.id, c))
+        .collect();
+    let out: Vec<&StopeCandidate> = graph
+        .candidate_ids
+        .iter()
+        .map(|id| {
+            by_id.get(id).copied().ok_or_else(|| {
+                MineplanningError::InvalidInput(format!(
+                    "conflict graph candidate {id} is not a viable candidate of the pool; build the graph from this pool"
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    if out.len() != by_id.len() {
+        return Err(MineplanningError::InvalidInput(
+            "the pool has viable candidates the conflict graph does not list; build the graph from this pool".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Scenario values `V = Phi G`: one pass over each candidate's sparse diluted fractions,
+/// reading the `S` contiguous realisations of every block it touches.
+fn scenario_inputs(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    pool: &StopeCandidatePool,
+    graph: &ConflictGraph,
+    econ: &EconomicModel,
+    real: &Realisations<'_>,
+    probability_target: f64,
+    fractions: Option<&PrecomputedFractions>,
+) -> Result<ScenarioInputs, MineplanningError> {
+    if !(0.0..=1.0).contains(&probability_target) {
+        return Err(MineplanningError::InvalidInput(format!(
+            "probability_target must be in [0, 1]; got {probability_target}"
+        )));
+    }
+    let grid = framework.grid.to_block_grid()?;
+    let n = grid.n_blocks();
+    let s = real.n_scenarios;
+    if s == 0 {
+        return Err(MineplanningError::InvalidInput(
+            "grade realisations need at least one realisation".into(),
+        ));
+    }
+    if real.density.len() != n || real.grades.len() != n * s {
+        return Err(MineplanningError::InvalidInput(format!(
+            "density must have one entry per block ({n}) and the realisations {n} x {s} entries"
+        )));
+    }
+    let mut mean_grade = vec![0.0; n];
+    for b in 0..n {
+        let row = &real.grades[b * s..(b + 1) * s];
+        if real.density[b] > 0.0 {
+            if let Some(k) = row.iter().position(|g| !(g.is_finite() && *g >= 0.0)) {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "grade of rock block {b} in realisation {k} must be finite and >= 0"
+                )));
+            }
+            mean_grade[b] = row.iter().sum::<f64>() / s as f64;
+        }
+    }
+    validate_blocks(
+        &BlockAttributes {
+            density: real.density,
+            grade: &mean_grade,
+            domain: real.domain,
+        },
+        n,
+    )?;
+    let econ_params = extract_econ_params(econ, &rules.grade_attr)?;
+    let cands = graph_candidates(pool, graph)?;
+    let cell = grid.cell_volume();
+    let evaluated: Vec<(BlockFractions, Vec<f64>)> = cands
+        .par_iter()
+        .map(|c| {
+            let f = candidate_fractions(framework, rules, c, fractions, n)?;
+            let mut tonnes = 0.0;
+            let mut metal = vec![0.0; s];
+            for k in 0..f.nodes.len() {
+                let b = f.nodes[k];
+                let rho = real.density[b];
+                if !(rho > 0.0) {
+                    continue;
+                }
+                let t = f.diluted[k] * cell * rho;
+                tonnes += t;
+                for (m, g) in metal.iter_mut().zip(&real.grades[b * s..(b + 1) * s]) {
+                    *m += t * g;
+                }
+            }
+            let values = metal
+                .iter()
+                .map(|&md| match rules.objective {
+                    ObjectiveMode::TotalSubjectToCutoff => {
+                        md * econ_params.p_net - tonnes * econ_params.c_stope
+                    }
+                    ObjectiveMode::NetAboveCutoff => {
+                        (md - rules.cutoff_grade * tonnes) * econ_params.p_net
+                    }
+                })
+                .collect();
+            Ok((f, values))
+        })
+        .collect::<Result<_, MineplanningError>>()?;
+    let mut out = ScenarioInputs {
+        ids: Vec::new(),
+        levels: Vec::new(),
+        values: Vec::new(),
+        fracs: BTreeMap::new(),
+        failed: Vec::new(),
+        mean_grade,
+        econ_params,
+    };
+    for (c, (f, v)) in cands.iter().zip(evaluated) {
+        let pass = v.iter().filter(|&&x| x > 0.0).count() as f64 / s as f64;
+        if pass < probability_target {
+            out.failed.push(c.id);
+            continue;
+        }
+        out.ids.push(c.id);
+        out.levels.push(c.level);
+        out.values.extend(v);
+        out.fracs.insert(c.id, f);
+    }
+    out.failed.sort_unstable();
+    Ok(out)
+}
+
+fn cvar_result(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    pool: &StopeCandidatePool,
+    graph: &ConflictGraph,
+    inputs: &ScenarioInputs,
+    real: &Realisations<'_>,
+    level_opening_costs: &BTreeMap<i32, f64>,
+    point: CvarSelection,
+    alpha: f64,
+    precomputed: bool,
+    cure_lag_days: f64,
+) -> Result<StopeSelectionResult, MineplanningError> {
+    let blocks = BlockAttributes {
+        density: real.density,
+        grade: &inputs.mean_grade,
+        domain: real.domain,
+    };
+    let risk = Risk {
+        expected_value: point.expected_value,
+        cvar: Some(point.cvar),
+        alpha: Some(alpha),
+        scenario_values: point.scenario_values,
+        probability_failed: inputs.failed.clone(),
+    };
+    evaluate(
+        framework,
+        rules,
+        pool,
+        graph,
+        &inputs.econ_params,
+        &blocks,
+        level_opening_costs,
+        point.selection,
+        &inputs.fracs,
+        precomputed,
+        cure_lag_days,
+        risk,
+    )
+}
+
+/// Risk-aware selection over grade realisations (Rockafellar-Uryasev CVaR MIP), then exact
+/// reserves of the selection at the mean grade of the realisations.
+pub fn select_and_evaluate_cvar(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    pool: &StopeCandidatePool,
+    graph: &ConflictGraph,
+    econ: &EconomicModel,
+    real: &Realisations<'_>,
+    level_opening_costs: &BTreeMap<i32, f64>,
+    options: &CvarOptions,
+    settings: &MipSettings,
+    fractions: Option<&PrecomputedFractions>,
+    cure_lag_days: f64,
+) -> Result<StopeSelectionResult, MineplanningError> {
+    check_cure_lag(cure_lag_days)?;
+    let inputs = scenario_inputs(
+        framework,
+        rules,
+        pool,
+        graph,
+        econ,
+        real,
+        options.probability_target,
+        fractions,
+    )?;
+    let problem = CvarProblem {
+        ids: &inputs.ids,
+        levels: &inputs.levels,
+        values: &inputs.values,
+        n_scenarios: real.n_scenarios,
+        edges: &graph.edges,
+        cliques: &graph.cliques,
+        level_opening_costs,
+    };
+    let point = solve_cvar_selection(&problem, options.lambda_ev, options.alpha, None, settings)?
+        .ok_or_else(|| {
+        MineplanningError::InvalidInput("set packing is always feasible".into())
+    })?;
+    cvar_result(
+        framework,
+        rules,
+        pool,
+        graph,
+        &inputs,
+        real,
+        level_opening_costs,
+        point,
+        options.alpha,
+        fractions.is_some(),
+        cure_lag_days,
+    )
+}
+
+/// Epsilon-constraint expected value versus CVaR frontier ([`cvar_frontier`]), each point
+/// with exact reserves at the mean grade, by ascending CVaR.
+pub fn cvar_frontier_and_evaluate(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    pool: &StopeCandidatePool,
+    graph: &ConflictGraph,
+    econ: &EconomicModel,
+    real: &Realisations<'_>,
+    level_opening_costs: &BTreeMap<i32, f64>,
+    alpha: f64,
+    probability_target: f64,
+    max_points: usize,
+    settings: &MipSettings,
+    fractions: Option<&PrecomputedFractions>,
+    cure_lag_days: f64,
+) -> Result<Vec<StopeSelectionResult>, MineplanningError> {
+    check_cure_lag(cure_lag_days)?;
+    let inputs = scenario_inputs(
+        framework,
+        rules,
+        pool,
+        graph,
+        econ,
+        real,
+        probability_target,
+        fractions,
+    )?;
+    let problem = CvarProblem {
+        ids: &inputs.ids,
+        levels: &inputs.levels,
+        values: &inputs.values,
+        n_scenarios: real.n_scenarios,
+        edges: &graph.edges,
+        cliques: &graph.cliques,
+        level_opening_costs,
+    };
+    cvar_frontier(&problem, alpha, max_points, settings)?
+        .into_iter()
+        .map(|point| {
+            cvar_result(
+                framework,
+                rules,
+                pool,
+                graph,
+                &inputs,
+                real,
+                level_opening_costs,
+                point,
+                alpha,
+                fractions.is_some(),
+                cure_lag_days,
+            )
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    pool: &StopeCandidatePool,
+    graph: &ConflictGraph,
+    econ_params: &EconParams,
+    blocks: &BlockAttributes<'_>,
+    level_opening_costs: &BTreeMap<i32, f64>,
+    selection: Selection,
+    fracs: &BTreeMap<u32, BlockFractions>,
+    precomputed_fractions: bool,
+    cure_lag_days: f64,
+    risk: Risk,
+) -> Result<StopeSelectionResult, MineplanningError> {
+    let grid = framework.grid.to_block_grid()?;
+    let by_id: HashMap<u32, &StopeCandidate> = pool.candidates.iter().map(|c| (c.id, c)).collect();
+    let selected: Vec<StopeCandidate> = selection
+        .selected_ids
+        .iter()
+        .map(|id| by_id[id].clone())
+        .collect();
+    let sel_set: BTreeSet<u32> = selection.selected_ids.iter().copied().collect();
+
+    let shared_faces: Vec<(u32, u32)> = graph
+        .touching
+        .iter()
+        .filter(|(a, b)| sel_set.contains(a) && sel_set.contains(b))
+        .copied()
+        .collect();
+    let mut vertical_arcs = Vec::new();
+    for a in &selected {
+        for b in &selected {
+            if a.level == b.level + 1 && a.u_start_idx < b.u_end_idx && b.u_start_idx < a.u_end_idx
+            {
+                vertical_arcs.push((a.id, b.id));
+            }
+        }
+    }
+    vertical_arcs.sort_unstable();
+    let primary = primary_colouring(&selection.selected_ids, &shared_faces, graph.pillars.mode);
+
+    let cell = grid.cell_volume();
+    let fracs: Vec<&BlockFractions> = selected
+        .iter()
+        .map(|c| {
+            fracs.get(&c.id).ok_or_else(|| {
+                MineplanningError::InvalidInput(format!(
+                    "fractions has no entry for selected stope {}",
+                    c.id
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+
+    let mut by_stope = Vec::with_capacity(selected.len());
+    let mut domains: BTreeMap<i32, DomainReserve> = BTreeMap::new();
+    for (c, f) in selected.iter().zip(&fracs) {
+        let (mut td, mut tc, mut md, mut mc) = (0.0, 0.0, 0.0, 0.0);
+        for k in 0..f.nodes.len() {
+            let b = f.nodes[k];
+            let rho = blocks.density[b];
+            if !(rho > 0.0) {
+                continue;
+            }
+            let g = blocks.grade[b];
+            let (t_core, t_dil) = (f.core[k] * cell * rho, f.diluted[k] * cell * rho);
+            tc += t_core;
+            td += t_dil;
+            mc += t_core * g;
+            md += t_dil * g;
+            let dom = blocks.domain.map_or(-1, |d| d[b]);
+            let e = domains.entry(dom).or_insert_with(|| DomainReserve {
+                domain: dom,
+                ..Default::default()
+            });
+            e.designed_tonnes += t_core;
+            e.diluted_tonnes += t_dil;
+            e.designed_metal += t_core * g;
+            e.diluted_metal += t_dil * g;
+        }
+        let value = match rules.objective {
+            ObjectiveMode::TotalSubjectToCutoff => {
+                md * econ_params.p_net - td * econ_params.c_stope
+            }
+            ObjectiveMode::NetAboveCutoff => (md - rules.cutoff_grade * td) * econ_params.p_net,
+        };
+        let (centroid, volume) = solid_centroid(framework, rules, c)?;
+        let du = framework.section_spacing_m;
+        by_stope.push(StopeReserve {
+            stope_id: c.id,
+            level: c.level,
+            u_start: f64::from(c.u_start_idx) * du,
+            u_end: f64::from(c.u_end_idx) * du,
+            centroid,
+            designed_tonnes: tc,
+            skin_tonnes: td - tc,
+            diluted_tonnes: td,
+            designed_metal: mc,
+            skin_metal: md - mc,
+            diluted_metal: md,
+            designed_grade: if tc > 0.0 { mc / tc } else { 0.0 },
+            diluted_grade: if td > 0.0 { md / td } else { 0.0 },
+            value,
+            backfill_volume_m3: volume,
+            cure_lag_days,
+            is_primary: primary.contains(&c.id),
+        });
+    }
+    let mut levels: BTreeMap<i32, LevelReserve> = BTreeMap::new();
+    for l in &selection.opened_levels {
+        levels.insert(
+            *l,
+            LevelReserve {
+                level: *l,
+                ..Default::default()
+            },
+        );
+    }
+    for s in &by_stope {
+        let e = levels.entry(s.level).or_insert_with(|| LevelReserve {
+            level: s.level,
+            ..Default::default()
+        });
+        e.n_stopes += 1;
+        e.designed_tonnes += s.designed_tonnes;
+        e.skin_tonnes += s.skin_tonnes;
+        e.diluted_tonnes += s.diluted_tonnes;
+        e.designed_metal += s.designed_metal;
+        e.skin_metal += s.skin_metal;
+        e.diluted_metal += s.diluted_metal;
+        e.value += s.value;
+    }
+    for e in levels.values_mut() {
+        e.diluted_grade = if e.diluted_tonnes > 0.0 {
+            e.diluted_metal / e.diluted_tonnes
+        } else {
+            0.0
+        };
+        if selection.opened_levels.contains(&e.level) {
+            e.opening_cost = level_opening_costs.get(&e.level).copied().unwrap_or(0.0);
+        }
+    }
+    for e in domains.values_mut() {
+        e.diluted_grade = if e.diluted_tonnes > 0.0 {
+            e.diluted_metal / e.diluted_tonnes
+        } else {
+            0.0
+        };
+    }
+    Ok(StopeSelectionResult {
+        framework: framework.clone(),
+        rules: rules.clone(),
+        mode: graph.pillars.mode,
+        selection,
+        selected,
+        by_stope,
+        by_level: levels.into_values().collect(),
+        by_domain: domains.into_values().collect(),
+        shared_faces,
+        vertical_arcs,
+        precomputed_fractions,
+        expected_value: risk.expected_value,
+        cvar: risk.cvar,
+        alpha: risk.alpha,
+        scenario_values: risk.scenario_values,
+        probability_failed: risk.probability_failed,
+    })
+}
+
+/// Volume-weighted centroid and exact world volume of the diluted solid.
+fn solid_centroid(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    c: &StopeCandidate,
+) -> Result<([f64; 3], f64), MineplanningError> {
+    let mut acc = [0.0; 3];
+    let mut vol = 0.0;
+    for (_, b) in stope_parts(framework, rules, c)? {
+        let pp = to_world(framework, &b)?;
+        let v = pp.volume();
+        let ct = pp.centroid();
+        for k in 0..3 {
+            acc[k] += v * ct[k];
+        }
+        vol += v;
+    }
+    if vol > 0.0 {
+        for a in &mut acc {
+            *a /= vol;
+        }
+    }
+    Ok((acc, vol))
+}
+
+/// Primary stopes: all of them in `"pillar"` mode; in `"fill"` mode a breadth-first
+/// two-colouring of the touching graph from the smallest id of each component.
+fn primary_colouring(ids: &[u32], faces: &[(u32, u32)], mode: PillarMode) -> BTreeSet<u32> {
+    if mode == PillarMode::Pillar {
+        return ids.iter().copied().collect();
+    }
+    let mut adj: BTreeMap<u32, Vec<u32>> = ids.iter().map(|&i| (i, Vec::new())).collect();
+    for &(a, b) in faces {
+        adj.get_mut(&a).expect("selected").push(b);
+        adj.get_mut(&b).expect("selected").push(a);
+    }
+    let mut colour: BTreeMap<u32, bool> = BTreeMap::new();
+    for &s in ids {
+        if colour.contains_key(&s) {
+            continue;
+        }
+        colour.insert(s, true);
+        let mut q = VecDeque::from([s]);
+        while let Some(x) = q.pop_front() {
+            let cx = colour[&x];
+            let mut ns = adj[&x].clone();
+            ns.sort_unstable();
+            for y in ns {
+                if let std::collections::btree_map::Entry::Vacant(e) = colour.entry(y) {
+                    e.insert(!cx);
+                    q.push_back(y);
+                }
+            }
+        }
+    }
+    colour
+        .into_iter()
+        .filter(|&(_, c)| c)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn f64_col(name: &str, unit: Option<&str>, v: Vec<f64>) -> Column {
+    Column {
+        name: name.into(),
+        unit: unit.map(Into::into),
+        values: ColumnValues::F64(v),
+    }
+}
+
+fn i32_col(name: &str, v: Vec<i32>) -> Column {
+    Column {
+        name: name.into(),
+        unit: None,
+        values: ColumnValues::I32(v),
+    }
+}
+
+impl StopeSelectionResult {
+    fn table(&self, columns: Vec<Column>) -> Table {
+        Table {
+            columns,
+            crs: self.framework.grid.crs.clone(),
+            length_unit: self.framework.grid.length_unit.clone(),
+        }
+    }
+
+    pub fn by_stope_table(&self) -> Table {
+        let s = &self.by_stope;
+        let f = |g: fn(&StopeReserve) -> f64| s.iter().map(g).collect::<Vec<f64>>();
+        self.table(vec![
+            i32_col("stope_id", s.iter().map(|r| r.stope_id as i32).collect()),
+            i32_col("level", s.iter().map(|r| r.level).collect()),
+            f64_col("u_start", Some("m"), f(|r| r.u_start)),
+            f64_col("u_end", Some("m"), f(|r| r.u_end)),
+            f64_col("centroid_x", Some("m"), f(|r| r.centroid[0])),
+            f64_col("centroid_y", Some("m"), f(|r| r.centroid[1])),
+            f64_col("centroid_z", Some("m"), f(|r| r.centroid[2])),
+            f64_col("designed_tonnes", Some("t"), f(|r| r.designed_tonnes)),
+            f64_col("skin_tonnes", Some("t"), f(|r| r.skin_tonnes)),
+            f64_col("diluted_tonnes", Some("t"), f(|r| r.diluted_tonnes)),
+            f64_col("designed_grade", None, f(|r| r.designed_grade)),
+            f64_col("diluted_grade", None, f(|r| r.diluted_grade)),
+            f64_col("designed_metal", None, f(|r| r.designed_metal)),
+            f64_col("skin_metal", None, f(|r| r.skin_metal)),
+            f64_col("diluted_metal", None, f(|r| r.diluted_metal)),
+            f64_col("value", Some("currency"), f(|r| r.value)),
+            f64_col(
+                "backfill_volume_m3",
+                Some("m3"),
+                f(|r| r.backfill_volume_m3),
+            ),
+            f64_col("cure_lag_days", Some("d"), f(|r| r.cure_lag_days)),
+            Column {
+                name: "is_primary".into(),
+                unit: None,
+                values: ColumnValues::Bool(s.iter().map(|r| r.is_primary).collect()),
+            },
+        ])
+    }
+
+    pub fn by_level_table(&self) -> Table {
+        let s = &self.by_level;
+        let f = |g: fn(&LevelReserve) -> f64| s.iter().map(g).collect::<Vec<f64>>();
+        self.table(vec![
+            i32_col("level", s.iter().map(|r| r.level).collect()),
+            i32_col("n_stopes", s.iter().map(|r| r.n_stopes as i32).collect()),
+            f64_col("designed_tonnes", Some("t"), f(|r| r.designed_tonnes)),
+            f64_col("skin_tonnes", Some("t"), f(|r| r.skin_tonnes)),
+            f64_col("diluted_tonnes", Some("t"), f(|r| r.diluted_tonnes)),
+            f64_col("designed_metal", None, f(|r| r.designed_metal)),
+            f64_col("skin_metal", None, f(|r| r.skin_metal)),
+            f64_col("diluted_metal", None, f(|r| r.diluted_metal)),
+            f64_col("diluted_grade", None, f(|r| r.diluted_grade)),
+            f64_col("value", Some("currency"), f(|r| r.value)),
+            f64_col("opening_cost", Some("currency"), f(|r| r.opening_cost)),
+        ])
+    }
+
+    pub fn by_domain_table(&self) -> Table {
+        let s = &self.by_domain;
+        let f = |g: fn(&DomainReserve) -> f64| s.iter().map(g).collect::<Vec<f64>>();
+        self.table(vec![
+            i32_col("domain", s.iter().map(|r| r.domain).collect()),
+            f64_col("designed_tonnes", Some("t"), f(|r| r.designed_tonnes)),
+            f64_col("diluted_tonnes", Some("t"), f(|r| r.diluted_tonnes)),
+            f64_col("designed_metal", None, f(|r| r.designed_metal)),
+            f64_col("diluted_metal", None, f(|r| r.diluted_metal)),
+            f64_col("diluted_grade", None, f(|r| r.diluted_grade)),
+        ])
+    }
+
+    /// Viable candidates left out, with the selected neighbour that displaced them (-1
+    /// when a level opening cost did).
+    pub fn rejections_table(&self) -> Table {
+        let mut l: Vec<(u32, u32, bool)> = self
+            .selection
+            .lost
+            .iter()
+            .map(|&(a, b)| (a, b, false))
+            .collect();
+        l.extend(
+            self.probability_failed
+                .iter()
+                .map(|&a| (a, NO_WINNER, true)),
+        );
+        l.sort_unstable();
+        self.table(vec![
+            i32_col("stope_id", l.iter().map(|r| r.0 as i32).collect()),
+            Column {
+                name: "winner".into(),
+                unit: None,
+                values: ColumnValues::I64(
+                    l.iter()
+                        .map(|r| if r.1 == NO_WINNER { -1 } else { i64::from(r.1) })
+                        .collect(),
+                ),
+            },
+            Column {
+                name: "probability_target_failed".into(),
+                unit: None,
+                values: ColumnValues::Bool(l.iter().map(|r| r.2).collect()),
+            },
+        ])
+    }
+
+    /// Closed meshes of the selected stopes, by id: the core when `diluted` is false,
+    /// else core plus skins.
+    pub fn solids(&self, diluted: bool) -> Result<Vec<(u32, TriMesh)>, MineplanningError> {
+        self.selected
+            .iter()
+            .map(|c| {
+                let boxes: Vec<_> = stope_parts(&self.framework, &self.rules, c)?
+                    .into_iter()
+                    .filter(|(p, _)| diluted || *p == Part::Core)
+                    .map(|(_, b)| b)
+                    .collect();
+                Ok((c.id, union_mesh(&self.framework, &boxes)?))
+            })
+            .collect()
+    }
+
+    pub fn to_json(&self) -> Result<String, MineplanningError> {
+        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
+        serde_json::from_str(text).map_err(|e| {
+            MineplanningError::InvalidInput(format!("not a StopeSelectionResult JSON: {e}"))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conflict::tests::{cand, framework, rules};
+    use crate::conflict::{PillarRules, build_pillar_conflicts};
+    use mineplanning_core::{Destination, DestinationKind};
+
+    fn econ() -> EconomicModel {
+        let process = Destination::new(
+            "mill".into(),
+            DestinationKind::Process,
+            Some("au".into()),
+            50.0,
+            0.0,
+            0.9,
+            1.0,
+            5.0,
+            10.0,
+            0.0,
+            None,
+        );
+        EconomicModel::new(vec![process.unwrap()]).unwrap()
+    }
+
+    #[test]
+    fn dipping_stope_fractions_hold_the_exact_solid_volume_and_balance() {
+        let fw = framework(65.0, 12, 3, 20);
+        let r = rules((0.5, 0.75, 1.0, 0.5));
+        let grid = fw.grid.to_block_grid().unwrap();
+        let n = grid.n_blocks();
+        let density: Vec<f64> = (0..n).map(|b| 2.5 + 0.001 * (b % 97) as f64).collect();
+        let grade: Vec<f64> = (0..n).map(|b| (b % 13) as f64 * 0.3).collect();
+        let domain: Vec<i32> = (0..n).map(|b| (b % 3) as i32).collect();
+        // Walls far enough from the grid edges that the solids stay inside.
+        let pool = StopeCandidatePool {
+            candidates: vec![
+                cand(0, 1, 1, 4, 30.0, 34.0, 5.0),
+                cand(1, 1, 6, 10, 30.0, 33.0, 4.0),
+                cand(2, 1, 3, 7, 30.0, 34.0, 6.0),
+            ],
+        };
+        let p = PillarRules::new(PillarMode::Pillar, 3.0, 3.0, 0.0).unwrap();
+        let g = build_pillar_conflicts(&fw, &r, &pool, &p).unwrap();
+        let blocks = BlockAttributes {
+            density: &density,
+            grade: &grade,
+            domain: Some(&domain),
+        };
+        let res = select_and_evaluate(
+            &fw,
+            &r,
+            &pool,
+            &g,
+            &econ(),
+            &blocks,
+            &BTreeMap::new(),
+            &MipSettings::default(),
+            None,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(res.selection.selected_ids, vec![0, 1]);
+        assert_eq!(res.selection.lost, vec![(2, 0)]);
+        let cell = grid.cell_volume();
+        let mut phi = vec![0.0; n];
+        for c in &res.selected {
+            let f = exact_block_fractions(&fw, &r, c).unwrap();
+            let total: f64 = f.diluted.iter().sum::<f64>() * cell;
+            let (_, vol) = solid_centroid(&fw, &r, c).unwrap();
+            // Core volume per section: du * level height * wall width (unit determinant).
+            let core_exact = 4.0 * 20.0 * (c.walls[0].1 - c.walls[0].0) * c.walls.len() as f64;
+            let core: f64 = f.core.iter().sum::<f64>() * cell;
+            assert!(
+                (core - core_exact).abs() < 1e-9 * core_exact,
+                "{core} vs {core_exact}"
+            );
+            assert!((total - vol).abs() < 1e-9 * vol, "{total} vs {vol}");
+            for (k, &b) in f.nodes.iter().enumerate() {
+                phi[b] += f.diluted[k];
+            }
+            // The mesh encloses the same volume.
+            let mesh = res
+                .solids(true)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.0 == c.id)
+                .unwrap()
+                .1;
+            assert!((mesh.signed_volume() - vol).abs() < 1e-9 * vol);
+        }
+        assert!(phi.iter().all(|&x| x <= 1.0 + 1e-12));
+        let tonnes: f64 = (0..n).map(|b| phi[b] * cell * density[b]).sum();
+        let metal: f64 = (0..n).map(|b| phi[b] * cell * density[b] * grade[b]).sum();
+        for (t, m) in [
+            (
+                res.by_stope.iter().map(|s| s.diluted_tonnes).sum::<f64>(),
+                res.by_stope.iter().map(|s| s.diluted_metal).sum::<f64>(),
+            ),
+            (
+                res.by_level.iter().map(|s| s.diluted_tonnes).sum(),
+                res.by_level.iter().map(|s| s.diluted_metal).sum(),
+            ),
+            (
+                res.by_domain.iter().map(|s| s.diluted_tonnes).sum(),
+                res.by_domain.iter().map(|s| s.diluted_metal).sum(),
+            ),
+        ] {
+            assert!((t - tonnes).abs() < 1e-11 * tonnes);
+            assert!((m - metal).abs() < 1e-11 * metal);
+        }
+        for s in &res.by_stope {
+            assert!((s.designed_tonnes + s.skin_tonnes - s.diluted_tonnes).abs() < 1e-9);
+        }
+        let back = StopeSelectionResult::from_json(&res.to_json().unwrap()).unwrap();
+        assert_eq!(back, res);
+    }
+}

@@ -1,0 +1,160 @@
+# Pillar conflicts, stope selection, and reserves
+
+## Conflict graph
+
+`build_pillar_conflicts(framework, rules, pool, pillars)` compares every pair of viable
+candidates in a pool. Each candidate's mined envelope is its core plus the dilution skins
+of `rules`: per section, one box widened across `w` by the footwall and hangingwall
+skins and one box heightened by the roof and floor skins. On a planar framework each box
+maps to a parallelepiped in world space, and the library computes the exact Euclidean
+distance $d_{mn}$ between envelopes.
+
+`PillarRules` takes the mode and two required widths, `rib_pillar_m` for stopes on one
+level and `sill_pillar_m` for stopes on different levels, plus `substope_pillar_m`
+(default 0) for substopes of one stope column: candidates on different levels with the
+same strike window `[u_start_idx, u_end_idx)`. For those pairs `substope_pillar_m`
+replaces `sill_pillar_m`. It must be finite and at least 0 in both modes. JSON written
+before the field existed loads with 0. Two candidates conflict when
+
+$$\text{overlap} \;\lor\; 0 < d_{mn} < W_p \;\lor\; (d_{mn} = 0 \land \text{mode} = \texttt{"pillar"})$$
+
+In `"fill"` mode touching stopes stay compatible, since you backfill the primary stope
+before mining its neighbour, and `ConflictGraph.touching` lists those pairs. Thin rock
+slivers, $0 < d_{mn} < W_p$, conflict in both modes. In `"pillar"` mode both widths must be
+positive; in `"fill"` mode they may be zero.
+
+On a model-derived framework every section and level has its own affine frame, and the
+boxes of neighbouring sections do not meet exactly in world space: where the mid-surface
+turns they overlap on the inner side and open a sliver on the outer side. Boxes in
+different frames therefore touch ($d_{mn} = 0$) when their lattice boxes share a face or an
+edge, overlap when their lattice boxes overlap or their world parallelepipeds still meet
+while the lattice keeps them apart, and otherwise sit at their world distance.
+
+The graph stores a clique cover of its edges. A deterministic greedy pass grows one
+maximal clique from each uncovered edge in id order. When the conflicts on one level form
+an interval graph along strike, the cover also holds every maximal clique of that level, so
+a single-level selection has a clique matrix with the consecutive-ones property and its LP
+relaxation has an integral optimum.
+
+## Selection
+
+`select_stopes(framework, rules, pool, conflicts, econ, model, ...)` drops candidates with a
+non-positive value, splits the rest into connected components, and solves one set-packing
+MIP per component with the in-house branch-and-bound solver:
+
+$$\max \sum_m v_m z_m - \sum_\ell C_\ell y_\ell \quad \text{s.t.} \quad \sum_{m \in K} z_m \le 1 \;\; \forall K, \qquad z_m \le y_{\ell(m)}$$
+
+`level_opening_costs` sets $C_\ell$; candidates on a costed level join one component. The
+summed `report` adds component incumbents and proven bounds, and `component_reports` keeps
+each one. `rejections` names, for every viable candidate left out, the highest-value
+selected neighbour that displaced it, or -1 when an opening cost did. `MipSettings` sets the
+relative and absolute gaps, the time limit, and an optional node limit. The solver runs
+without randomness and without threads inside a component, so a rerun gives the same
+selection.
+
+## Risk-aware selection
+
+`select_stopes_cvar(framework, rules, pool, conflicts, econ, model, grade_realisations, ...)`
+selects over $S$ equally likely grade realisations, passed as
+`{grade_attr: array}` with shape `(N, S)` (block-major) or `(S, N)`. Every viable candidate
+is valued in every realisation in one pass over its exact diluted block fractions,
+$V = \Phi G$, so memory grows with the fraction non-zeros plus $M S$. With $V_s(z)$ the
+value of a selection in realisation $s$ net of level opening costs, the
+Rockafellar-Uryasev mixed-integer programme is
+
+$$\max_{z, \eta, u} \; \lambda \frac{1}{S} \sum_s V_s(z) + (1 - \lambda) \Bigl(\eta - \frac{1}{\alpha S} \sum_s u_s\Bigr) \quad \text{s.t.} \quad u_s \ge \eta - V_s(z), \;\; u_s \ge 0, \;\; \sum_{m \in K} z_m \le 1 \;\; \forall K$$
+
+At the optimum the bracket is the lower-tail $\mathrm{CVaR}_\alpha$: the mean of the worst
+$\alpha$ fraction of the realisations, the boundary realisation counted fractionally.
+`lambda_ev=1` is expected-value selection and `lambda_ev=0` maximizes the CVaR alone. The
+realisations couple every component, so one MIP covers the whole graph, and candidates with
+a negative mean stay in it because they can lift the tail. `probability_target` rejects,
+before the MIP, every candidate whose value is positive in fewer than that fraction of the
+realisations; `rejections["probability_target_failed"]` marks them.
+
+The result carries `expected_value`, `cvar`, `alpha`, and `scenario_values` (the net value
+in each realisation). Its reserve tables use the mean grade of the realisations; value is
+linear in grade, so `by_stope["value"]` sums to the expected value before level costs.
+
+`stope_cvar_frontier(...)` traces the expected value versus CVaR trade-off by the
+epsilon-constraint method. The first point maximizes expected value; each next point
+maximizes expected value subject to $\mathrm{CVaR}_\alpha \ge \varepsilon_{q+1}$ with
+
+$$\varepsilon_{q+1} = \mathrm{CVaR}_\alpha(z^{(q)}) + 10^{-3} \, \Delta_{\mathrm{CVaR}}$$
+
+and $\Delta_{\mathrm{CVaR}}$ the CVaR range between the expected-value optimum and the CVaR
+optimum. The loop stops at the largest CVaR, when no selection meets the constraint, or
+after `max_points` (at most 25) points, and returns the non-dominated points by ascending
+CVaR. Selection is binary, so the frontier can hold points below the chord joining their
+neighbours; no weighted sum $\lambda E + (1 - \lambda) \mathrm{CVaR}$ reaches them, and a
+sweep of `lambda_ev` misses them. A non-dominated point closer than
+$10^{-3} \Delta_{\mathrm{CVaR}}$ in CVaR to the previous one can be skipped. Pass
+`MipSettings(rel_gap=0.0)` for exactly non-dominated points.
+
+## Exact reserves
+
+Reserves come from the exact volume of each stope part inside each block: the library clips
+each world parallelepiped against the block boxes and integrates the clipped polyhedron.
+`stope_block_fractions(framework, rules, candidate)` returns those fractions. Selected
+stopes have disjoint solids, so their fractions sum to at most one per block, and
+
+- `designed_tonnes + skin_tonnes == diluted_tonnes` on every stope,
+- `by_stope`, `by_level`, and `by_domain` sum to the same tonnes and metal, equal to
+  $\sum_b \phi_b \rho_b V_b$ and $\sum_b \phi_b \rho_b V_b g_b$.
+
+Reserve values are recomputed from these exact tonnes and metal; the selection itself uses
+the candidate values of the pool. Pass `fractions={stope_id: (core, diluted)}` to use dense
+fractions from another solid engine, for example a mesh block-fraction routine applied to
+`to_solids()`.
+
+## Handoff to scheduling
+
+- `to_solids(part="diluted")` returns closed, outward-wound triangle meshes (protocol kind
+  `mesh`), one per selected stope, built from the lattice boundary of the stope boxes.
+  On a model-derived framework each section gets its own closed shell in its own frame,
+  so the mesh is a list of shells whose enclosed volume equals the section volumes the
+  reserves integrate.
+- `shared_faces` lists selected pairs that touch (`"fill"` mode) and `by_stope["is_primary"]`
+  two-colours them for primary and secondary sequencing.
+- `vertical_arcs` lists `(upper, lower)` selected pairs on adjacent levels whose strike
+  spans overlap.
+- `by_stope` carries `backfill_volume_m3` (exact diluted solid volume) and
+  `cure_lag_days`.
+
+## Solvers
+
+`solve_lp` and `solve_mip` expose the revised dual simplex and the branch-and-bound solver
+on a dense constraint matrix. `LpResult.row_duals` holds the derivative of the optimal
+objective with respect to each row's active bound. Rust code reaches the same solvers
+through `mineplanning_solver::{LpModel, SimplexSolver, MipModel, BranchAndBoundSolver}`.
+
+The simplex keeps a sparse LU factorization of the basis (Markowitz order, threshold
+pivoting at 0.1) current with Forrest-Tomlin updates. It rebuilds the factors every 60
+updates, or sooner when an entering column's residual exceeds `1e-8`. Pricing is dual
+steepest edge. The ratio test flips boxed variables to their other bound while the dual
+objective still improves (bound flipping). After 50 degenerate pivots the solver
+perturbs the costs deterministically, and a second stall falls back to Bland's rule.
+
+The branch-and-bound solver starts with a presolve. It tightens integer bounds, removes
+fixed columns and redundant rows, and absorbs set-packing rows that lie inside another
+one. At the root it runs up to five separation rounds on the conflict graph of the
+set-packing rows. Each round adds violated clique inequalities; a round with none
+separates odd-cycle cuts instead. Summing the conflict rows $x_a + x_b \le 1$ along an
+odd cycle $C$ gives $\sum_{v \in C} 2 x_v \le |C|$, a $\{0, \tfrac12\}$ Chvatal-Gomory
+combination, and mixed-integer rounding at divisor 2 turns it into
+$\sum_{v \in C} x_v \le (|C| - 1)/2$. On these binary rows MIR and Chvatal-Gomory
+rounding give the same cut. A shortest odd closed walk through each fractional column,
+with edge weights $1 - x_a - x_b$, finds the most violated cycle through it. On an odd
+hole such as $C_7$ the LP bound $7/2$ drops to the integer optimum 3 at the root. Branching uses reliability
+pseudocosts with strong branching. Every 16th node on a pure integer model runs
+LP-guided rounding with 1-swap and 2-swap moves. Nodes are solved in rounds of eight
+across `MipSettings(threads=...)` workers (0, the default, uses every core) and merged in
+node order. The tree, the incumbent and the bound therefore do not depend on the thread
+count. `seed` breaks ties between equally scored branching candidates. Only
+`time_limit_s` can make two runs differ. Performance: not measured.
+
+## Example
+
+```python
+--8<-- "examples/04-stope-selection/stope_selection.py"
+```

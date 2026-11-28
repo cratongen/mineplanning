@@ -4,6 +4,8 @@ UV_PYTHON = "3.13"
 # Windows consoles default to cp1252; examples and tests print non-ASCII text.
 PYTHONUTF8 = "1"
 PYTHONIOENCODING = "utf-8"
+# Sibling wireframes checkout for the optional cross-library oracle test (py:wireframes).
+WIREFRAMES_DIR = "{{config_root}}/../wireframes"
 
 [tools]
 python = ["3.13", "3.11", "3.15"]
@@ -18,6 +20,12 @@ run = "uv sync -q --inexact"
 [tasks."py:build"]
 depends = ["py:sync"]
 run = "uv run --no-sync maturin develop -q --uv --release"
+
+[tasks."py:wireframes"]
+description = "Build the sibling wireframes checkout into the dev venv so its block-fraction oracle test runs"
+depends = ["py:sync"]
+env = { CARGO_TARGET_DIR = "{{config_root}}/target/wireframes" }
+run = "uv pip install -q --no-deps --reinstall-package wireframes {{env.WIREFRAMES_DIR}}"
 
 [tasks.test]
 depends = ["py:build"]

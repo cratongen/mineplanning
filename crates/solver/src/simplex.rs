@@ -1,0 +1,1729 @@
+//! Revised dual simplex for linear programmes with bounded rows and columns.
+//!
+//! The model is
+//!
+//! ```text
+//! optimize  c^T x   subject to   row_lower <= A x <= row_upper,   col_lower <= x <= col_upper
+//! ```
+//!
+//! with either bound of a row or column allowed to be infinite. Internally each row gets a
+//! logical variable `s = A x` boxed by the row bounds, the problem is scaled by powers of
+//! two (exact in binary floating point), and the dual simplex runs from the all-logical
+//! basis or from a caller's [`Basis`]. Variables that need a finite position but have no
+//! finite bound on the dual-feasible side sit at an artificial position that grows until
+//! the optimum no longer touches it or a primal ray proves the problem unbounded.
+//!
+//! Sign conventions of [`LpSolution`], in the sense of the model (minimize or maximize):
+//! `row_duals[i]` is the rate of change of the optimal objective per unit increase of the
+//! active bound of row `i`, and `reduced_costs[j] = c_j - sum_i A_ij row_duals[i]` is the
+//! rate per unit increase of column `j` while it sits at a bound.
+
+use mineplanning_core::MineplanningError;
+use serde::{Deserialize, Serialize};
+
+use crate::lu::BasisFactor;
+
+/// Direction of the objective.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sense {
+    Minimize,
+    Maximize,
+}
+
+impl Sense {
+    /// `+1` for minimize, `-1` for maximize: the factor that turns the model into a minimization.
+    fn sign(self) -> f64 {
+        match self {
+            Self::Minimize => 1.0,
+            Self::Maximize => -1.0,
+        }
+    }
+}
+
+/// A sparse linear programme built row by row or column by column.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LpModel {
+    sense: Sense,
+    obj: Vec<f64>,
+    col_lower: Vec<f64>,
+    col_upper: Vec<f64>,
+    row_lower: Vec<f64>,
+    row_upper: Vec<f64>,
+    /// Column-wise non-zeros `(row, value)`, rows ascending, no duplicates.
+    cols: Vec<Vec<(usize, f64)>>,
+}
+
+fn check_bounds(what: &str, lo: f64, up: f64) -> Result<(), MineplanningError> {
+    if lo.is_nan() || up.is_nan() || lo > up || lo == f64::INFINITY || up == f64::NEG_INFINITY {
+        return Err(MineplanningError::InvalidInput(format!(
+            "{what} bounds must satisfy lower <= upper with lower < +inf and upper > -inf; got [{lo}, {up}]"
+        )));
+    }
+    Ok(())
+}
+
+impl LpModel {
+    /// An empty model with no rows and no columns.
+    pub fn new(sense: Sense) -> Self {
+        Self {
+            sense,
+            obj: Vec::new(),
+            col_lower: Vec::new(),
+            col_upper: Vec::new(),
+            row_lower: Vec::new(),
+            row_upper: Vec::new(),
+            cols: Vec::new(),
+        }
+    }
+
+    pub fn sense(&self) -> Sense {
+        self.sense
+    }
+
+    pub fn num_cols(&self) -> usize {
+        self.obj.len()
+    }
+
+    pub fn num_rows(&self) -> usize {
+        self.row_lower.len()
+    }
+
+    pub fn objective(&self) -> &[f64] {
+        &self.obj
+    }
+
+    pub fn col_lower(&self) -> &[f64] {
+        &self.col_lower
+    }
+
+    pub fn col_upper(&self) -> &[f64] {
+        &self.col_upper
+    }
+
+    pub fn row_lower(&self) -> &[f64] {
+        &self.row_lower
+    }
+
+    pub fn row_upper(&self) -> &[f64] {
+        &self.row_upper
+    }
+
+    /// Non-zeros `(row, value)` of column `j`, rows ascending.
+    pub fn column(&self, j: usize) -> &[(usize, f64)] {
+        &self.cols[j]
+    }
+
+    /// Adds a column with objective coefficient `obj` and bounds `[lower, upper]` and no
+    /// matrix entries. Returns its index.
+    pub fn add_col(
+        &mut self,
+        obj: f64,
+        lower: f64,
+        upper: f64,
+    ) -> Result<usize, MineplanningError> {
+        self.add_col_with(obj, lower, upper, &[])
+    }
+
+    /// Adds a column with entries `(row, value)` in existing rows. Repeated rows add up.
+    pub fn add_col_with(
+        &mut self,
+        obj: f64,
+        lower: f64,
+        upper: f64,
+        entries: &[(usize, f64)],
+    ) -> Result<usize, MineplanningError> {
+        let j = self.obj.len();
+        if !obj.is_finite() {
+            return Err(MineplanningError::InvalidInput(format!(
+                "objective coefficient of column {j} must be finite; got {obj}"
+            )));
+        }
+        check_bounds(&format!("column {j}"), lower, upper)?;
+        let mut col: Vec<(usize, f64)> = Vec::with_capacity(entries.len());
+        for &(i, v) in entries {
+            if i >= self.num_rows() {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "column {j} names row {i}; the model has {} rows",
+                    self.num_rows()
+                )));
+            }
+            if !v.is_finite() {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "coefficient ({i}, {j}) must be finite; got {v}"
+                )));
+            }
+            col.push((i, v));
+        }
+        col.sort_by_key(|&(i, _)| i);
+        col.dedup_by(|b, a| {
+            if a.0 == b.0 {
+                a.1 += b.1;
+                true
+            } else {
+                false
+            }
+        });
+        col.retain(|&(_, v)| v != 0.0);
+        self.obj.push(obj);
+        self.col_lower.push(lower);
+        self.col_upper.push(upper);
+        self.cols.push(col);
+        Ok(j)
+    }
+
+    /// Adds the row `lower <= sum_j value_j x_j <= upper` over entries `(col, value)` of
+    /// existing columns. Repeated columns add up. Returns the row index.
+    pub fn add_row(
+        &mut self,
+        lower: f64,
+        upper: f64,
+        entries: &[(usize, f64)],
+    ) -> Result<usize, MineplanningError> {
+        let i = self.row_lower.len();
+        check_bounds(&format!("row {i}"), lower, upper)?;
+        let n = self.num_cols();
+        for &(j, v) in entries {
+            if j >= n {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "row {i} names column {j}; the model has {n} columns"
+                )));
+            }
+            if !v.is_finite() {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "coefficient ({i}, {j}) must be finite; got {v}"
+                )));
+            }
+        }
+        self.row_lower.push(lower);
+        self.row_upper.push(upper);
+        for &(j, v) in entries {
+            let col = &mut self.cols[j];
+            match col.last_mut() {
+                Some(last) if last.0 == i => last.1 += v,
+                _ => col.push((i, v)),
+            }
+        }
+        for &(j, _) in entries {
+            self.cols[j].retain(|&(r, v)| r != i || v != 0.0);
+        }
+        Ok(i)
+    }
+
+    /// Replaces the bounds of column `j`.
+    pub fn set_col_bounds(
+        &mut self,
+        j: usize,
+        lower: f64,
+        upper: f64,
+    ) -> Result<(), MineplanningError> {
+        if j >= self.num_cols() {
+            return Err(MineplanningError::InvalidInput(format!(
+                "column {j} does not exist; the model has {} columns",
+                self.num_cols()
+            )));
+        }
+        check_bounds(&format!("column {j}"), lower, upper)?;
+        self.col_lower[j] = lower;
+        self.col_upper[j] = upper;
+        Ok(())
+    }
+
+    /// Replaces the bounds of row `i`.
+    pub fn set_row_bounds(
+        &mut self,
+        i: usize,
+        lower: f64,
+        upper: f64,
+    ) -> Result<(), MineplanningError> {
+        if i >= self.num_rows() {
+            return Err(MineplanningError::InvalidInput(format!(
+                "row {i} does not exist; the model has {} rows",
+                self.num_rows()
+            )));
+        }
+        check_bounds(&format!("row {i}"), lower, upper)?;
+        self.row_lower[i] = lower;
+        self.row_upper[i] = upper;
+        Ok(())
+    }
+
+    /// Replaces the objective coefficient of column `j`.
+    pub fn set_objective(&mut self, j: usize, obj: f64) -> Result<(), MineplanningError> {
+        if j >= self.num_cols() || !obj.is_finite() {
+            return Err(MineplanningError::InvalidInput(format!(
+                "set_objective needs an existing column and a finite coefficient; got column {j}, {obj}"
+            )));
+        }
+        self.obj[j] = obj;
+        Ok(())
+    }
+
+    /// `A x` for a full column vector `x`.
+    pub fn row_activity(&self, x: &[f64]) -> Vec<f64> {
+        let mut act = vec![0.0; self.num_rows()];
+        for (j, col) in self.cols.iter().enumerate() {
+            let xj = x[j];
+            if xj != 0.0 {
+                for &(i, v) in col {
+                    act[i] += v * xj;
+                }
+            }
+        }
+        act
+    }
+
+    /// `c^T x`.
+    pub fn objective_value(&self, x: &[f64]) -> f64 {
+        self.obj.iter().zip(x).map(|(c, v)| c * v).sum()
+    }
+
+    /// Solves with default [`LpSettings`].
+    pub fn solve(&self) -> Result<LpSolution, MineplanningError> {
+        SimplexSolver::default().solve(self)
+    }
+}
+
+/// Position of one variable (column first, then one logical per row) in a basis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VarStatus {
+    Basic,
+    AtLower,
+    AtUpper,
+    /// Non-basic at zero with no finite bound.
+    Free,
+}
+
+/// A simplex basis: the status of the `n` columns followed by the `m` row logicals.
+/// Exactly `m` entries are [`VarStatus::Basic`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Basis {
+    pub status: Vec<VarStatus>,
+}
+
+/// Outcome of an LP solve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LpStatus {
+    Optimal,
+    Infeasible,
+    Unbounded,
+    IterationLimit,
+}
+
+impl LpStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Optimal => "optimal",
+            Self::Infeasible => "infeasible",
+            Self::Unbounded => "unbounded",
+            Self::IterationLimit => "iteration_limit",
+        }
+    }
+}
+
+/// Primal and dual solution. The vectors are empty unless `status` is `Optimal`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LpSolution {
+    pub status: LpStatus,
+    /// `c^T x` in the model's sense, NaN unless optimal.
+    pub objective: f64,
+    pub x: Vec<f64>,
+    pub row_activity: Vec<f64>,
+    pub row_duals: Vec<f64>,
+    pub reduced_costs: Vec<f64>,
+    pub iterations: usize,
+    /// Optimal basis, for warm starts after bound changes or added columns' removal.
+    pub basis: Option<Basis>,
+}
+
+/// Tolerances and limits of [`SimplexSolver`]. Tolerances apply to the scaled problem.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LpSettings {
+    pub primal_tol: f64,
+    pub dual_tol: f64,
+    /// Iteration cap; None means `100 (m + n) + 1000`.
+    pub max_iterations: Option<usize>,
+    /// Pivots between basis refactorizations.
+    pub refactor_interval: usize,
+}
+
+impl Default for LpSettings {
+    fn default() -> Self {
+        Self {
+            primal_tol: 1e-7,
+            dual_tol: 1e-7,
+            max_iterations: None,
+            refactor_interval: 60,
+        }
+    }
+}
+
+/// Revised dual simplex solver.
+///
+/// Rows and columns are equilibrated by powers of two. The basis has a sparse LU
+/// factorization (Markowitz order, threshold pivoting at 0.1) kept current by
+/// Forrest-Tomlin updates and rebuilt every `refactor_interval` updates or when the
+/// residual `||B alpha - a_q||_inf` of an entering column exceeds `1e-8` (relative to the
+/// column). Pricing is dual steepest edge, and the entering column comes from a
+/// bound-flipping (long-step) ratio test with a Harris two-pass choice among the
+/// remaining breakpoints. After 50 consecutive degenerate pivots the non-basic costs get a
+/// deterministic lexicographic perturbation, removed at the perturbed optimum before the
+/// final iterations on the true costs; a second stall falls back to Bland's rule, which
+/// cannot cycle.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SimplexSolver {
+    pub settings: LpSettings,
+}
+
+impl SimplexSolver {
+    pub fn new(settings: LpSettings) -> Self {
+        Self { settings }
+    }
+
+    /// Cold solve from the all-logical basis.
+    pub fn solve(&self, model: &LpModel) -> Result<LpSolution, MineplanningError> {
+        self.solve_with(model, None, None)
+    }
+
+    /// Solve starting from `basis`, typically the optimal basis of a model that differs
+    /// only in bounds or objective.
+    pub fn solve_warm(
+        &self,
+        model: &LpModel,
+        basis: &Basis,
+    ) -> Result<LpSolution, MineplanningError> {
+        self.solve_with(model, None, Some(basis))
+    }
+
+    /// Solve with column bounds replaced by `bounds` (`(lower, upper)`, one entry per column)
+    /// and an optional starting basis.
+    pub fn solve_with(
+        &self,
+        model: &LpModel,
+        bounds: Option<(&[f64], &[f64])>,
+        basis: Option<&Basis>,
+    ) -> Result<LpSolution, MineplanningError> {
+        let n = model.num_cols();
+        let m = model.num_rows();
+        let (col_lo, col_up) = match bounds {
+            Some((lo, up)) => {
+                if lo.len() != n || up.len() != n {
+                    return Err(MineplanningError::InvalidInput(format!(
+                        "bound overrides need {n} entries; got {} and {}",
+                        lo.len(),
+                        up.len()
+                    )));
+                }
+                (lo, up)
+            }
+            None => (model.col_lower.as_slice(), model.col_upper.as_slice()),
+        };
+        for j in 0..n {
+            if col_lo[j].is_nan() || col_up[j].is_nan() {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "column {j} has a NaN bound"
+                )));
+            }
+            if col_lo[j] > col_up[j] {
+                return Ok(not_optimal(LpStatus::Infeasible, 0));
+            }
+        }
+        if let Some(b) = basis {
+            if b.status.len() != n + m {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "a basis for this model has {} entries; got {}",
+                    n + m,
+                    b.status.len()
+                )));
+            }
+            let basic = b.status.iter().filter(|s| **s == VarStatus::Basic).count();
+            if basic != m {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "a basis for this model has {m} basic entries; got {basic}"
+                )));
+            }
+        }
+        let mut work = Work::new(model, col_lo, col_up, &self.settings);
+        let max_iter = self.settings.max_iterations.unwrap_or(100 * (m + n) + 1000);
+        let (status, iterations) = work.run(basis, max_iter)?;
+        if status != LpStatus::Optimal {
+            return Ok(not_optimal(status, iterations));
+        }
+        Ok(work.solution(model, iterations))
+    }
+}
+
+fn not_optimal(status: LpStatus, iterations: usize) -> LpSolution {
+    LpSolution {
+        status,
+        objective: f64::NAN,
+        x: Vec::new(),
+        row_activity: Vec::new(),
+        row_duals: Vec::new(),
+        reduced_costs: Vec::new(),
+        iterations,
+        basis: None,
+    }
+}
+
+/// Powers of two that bring the matrix entries near one: alternating row and column
+/// geometric-mean passes.
+fn scale_factors(m: usize, cols: &[Vec<(usize, f64)>]) -> (Vec<f64>, Vec<f64>) {
+    let mut r = vec![1.0_f64; m];
+    let mut s = vec![1.0_f64; cols.len()];
+    let pow2 = |lo: f64, hi: f64| -> f64 {
+        if lo.is_finite() && hi > 0.0 {
+            (-(0.5 * (lo.log2() + hi.log2())).round()).exp2()
+        } else {
+            1.0
+        }
+    };
+    for _ in 0..4 {
+        let mut lo = vec![f64::INFINITY; m];
+        let mut hi = vec![0.0_f64; m];
+        for (j, col) in cols.iter().enumerate() {
+            for &(i, v) in col {
+                let a = (v * s[j]).abs();
+                lo[i] = lo[i].min(a);
+                hi[i] = hi[i].max(a);
+            }
+        }
+        for i in 0..m {
+            r[i] = pow2(lo[i], hi[i]);
+        }
+        for (j, col) in cols.iter().enumerate() {
+            let mut clo = f64::INFINITY;
+            let mut chi = 0.0_f64;
+            for &(i, v) in col {
+                let a = (v * r[i]).abs();
+                clo = clo.min(a);
+                chi = chi.max(a);
+            }
+            s[j] = pow2(clo, chi);
+        }
+    }
+    (r, s)
+}
+
+struct Work {
+    m: usize,
+    n: usize,
+    cols: Vec<Vec<(usize, f64)>>,
+    row_scale: Vec<f64>,
+    col_scale: Vec<f64>,
+    cost: Vec<f64>,
+    cost_orig: Vec<f64>,
+    gamma: Vec<f64>,
+    lo: Vec<f64>,
+    up: Vec<f64>,
+    x: Vec<f64>,
+    d: Vec<f64>,
+    status: Vec<VarStatus>,
+    artificial: Vec<bool>,
+    basis: Vec<usize>,
+    factor: Option<BasisFactor>,
+    big: f64,
+    tol_p: f64,
+    tol_d: f64,
+    refactor_interval: usize,
+}
+
+const PIVOT_TOL: f64 = 1e-9;
+/// Refactorize when `||B alpha - a_q||_inf` exceeds this times `max(1, ||a_q||_inf)`.
+const RESIDUAL_TOL: f64 = 1e-8;
+/// Numerical guard: dual steepest-edge weights never drop below this.
+const GAMMA_FLOOR: f64 = 1e-6;
+/// Consecutive degenerate pivots before the costs are perturbed.
+const STALL_PIVOTS: usize = 50;
+/// Scale of the lexicographic cost perturbation in the scaled problem.
+const PERTURBATION: f64 = 1e-7;
+
+/// Deterministic hash of a column index into `[0, 1)` (SplitMix64 finalizer).
+fn unit_hash(j: usize) -> f64 {
+    let mut z = (j as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64
+}
+
+impl Work {
+    fn new(model: &LpModel, col_lo: &[f64], col_up: &[f64], settings: &LpSettings) -> Self {
+        let n = model.num_cols();
+        let m = model.num_rows();
+        let (row_scale, col_scale) = scale_factors(m, &model.cols);
+        let sign = model.sense.sign();
+        let cols: Vec<Vec<(usize, f64)>> = model
+            .cols
+            .iter()
+            .enumerate()
+            .map(|(j, col)| {
+                col.iter()
+                    .map(|&(i, v)| (i, v * row_scale[i] * col_scale[j]))
+                    .collect()
+            })
+            .collect();
+        let mut cost = vec![0.0; n + m];
+        let mut lo = vec![0.0; n + m];
+        let mut up = vec![0.0; n + m];
+        for j in 0..n {
+            cost[j] = sign * model.obj[j] * col_scale[j];
+            lo[j] = col_lo[j] / col_scale[j];
+            up[j] = col_up[j] / col_scale[j];
+        }
+        for i in 0..m {
+            lo[n + i] = model.row_lower[i] * row_scale[i];
+            up[n + i] = model.row_upper[i] * row_scale[i];
+        }
+        Self {
+            m,
+            n,
+            cols,
+            row_scale,
+            col_scale,
+            cost_orig: cost.clone(),
+            cost,
+            gamma: vec![1.0; m],
+            lo,
+            up,
+            x: vec![0.0; n + m],
+            d: vec![0.0; n + m],
+            status: vec![VarStatus::AtLower; n + m],
+            artificial: vec![false; n + m],
+            basis: Vec::with_capacity(m),
+            factor: None,
+            big: 1e6,
+            tol_p: settings.primal_tol,
+            tol_d: settings.dual_tol,
+            refactor_interval: settings.refactor_interval.max(1),
+        }
+    }
+
+    fn column(&self, j: usize) -> Vec<(usize, f64)> {
+        if j < self.n {
+            self.cols[j].clone()
+        } else {
+            vec![(j - self.n, -1.0)]
+        }
+    }
+
+    /// `a_j^T y`.
+    fn dot_col(&self, j: usize, y: &[f64]) -> f64 {
+        if j < self.n {
+            self.cols[j].iter().map(|&(i, v)| v * y[i]).sum()
+        } else {
+            -y[j - self.n]
+        }
+    }
+
+    /// Places non-basic `j` at the dual-feasible side for reduced cost `dj`.
+    fn place(&mut self, j: usize, dj: f64) {
+        let (lo, up) = (self.lo[j], self.up[j]);
+        self.artificial[j] = false;
+        if lo == up {
+            self.status[j] = VarStatus::AtLower;
+            self.x[j] = lo;
+        } else if dj > self.tol_d {
+            if lo.is_finite() {
+                self.status[j] = VarStatus::AtLower;
+                self.x[j] = lo;
+            } else {
+                self.status[j] = VarStatus::AtLower;
+                self.artificial[j] = true;
+                self.x[j] = (-self.big).min(up);
+            }
+        } else if dj < -self.tol_d {
+            if up.is_finite() {
+                self.status[j] = VarStatus::AtUpper;
+                self.x[j] = up;
+            } else {
+                self.status[j] = VarStatus::AtUpper;
+                self.artificial[j] = true;
+                self.x[j] = self.big.max(lo);
+            }
+        } else if lo.is_finite() {
+            self.status[j] = VarStatus::AtLower;
+            self.x[j] = lo;
+        } else if up.is_finite() {
+            self.status[j] = VarStatus::AtUpper;
+            self.x[j] = up;
+        } else {
+            self.status[j] = VarStatus::Free;
+            self.x[j] = 0.0;
+        }
+    }
+
+    fn init_basis(&mut self, warm: Option<&Basis>) {
+        let (n, m) = (self.n, self.m);
+        self.basis.clear();
+        match warm {
+            Some(b) => {
+                for j in 0..n + m {
+                    match b.status[j] {
+                        VarStatus::Basic => {
+                            self.status[j] = VarStatus::Basic;
+                            self.basis.push(j);
+                        }
+                        VarStatus::AtLower => self.place(j, 1.0),
+                        VarStatus::AtUpper => self.place(j, -1.0),
+                        VarStatus::Free => self.place(j, 0.0),
+                    }
+                }
+            }
+            None => {
+                for j in 0..n {
+                    self.place(j, self.cost[j]);
+                }
+                for i in 0..m {
+                    self.status[n + i] = VarStatus::Basic;
+                    self.basis.push(n + i);
+                }
+            }
+        }
+    }
+
+    /// Factorizes the basis, swapping dependent columns for logicals of unclaimed rows.
+    fn refactor(&mut self) -> Result<(), MineplanningError> {
+        for _ in 0..3 {
+            let columns: Vec<Vec<(usize, f64)>> =
+                self.basis.iter().map(|&j| self.column(j)).collect();
+            match BasisFactor::factor(self.m, &columns) {
+                Ok(f) => {
+                    self.factor = Some(f);
+                    return Ok(());
+                }
+                Err(def) => {
+                    for (&k, &row) in def.positions.iter().zip(def.free_rows.iter()) {
+                        let out = self.basis[k];
+                        let logical = self.n + row;
+                        self.place(out, self.d[out]);
+                        // The logical may already be non-basic elsewhere; it becomes basic here.
+                        self.status[logical] = VarStatus::Basic;
+                        self.artificial[logical] = false;
+                        self.basis[k] = logical;
+                        self.gamma[k] = 1.0;
+                    }
+                }
+            }
+        }
+        Err(MineplanningError::SolverError {
+            solver: "simplex",
+            message: "the basis stayed singular after repair".into(),
+        })
+    }
+
+    fn factor(&self) -> &BasisFactor {
+        self.factor.as_ref().expect("factorized")
+    }
+
+    /// Recomputes duals, repairs dual infeasibilities, then recomputes basic values.
+    fn recompute(&mut self) {
+        let m = self.m;
+        let mut y: Vec<f64> = self.basis.iter().map(|&j| self.cost[j]).collect();
+        self.factor().btran(&mut y);
+        for j in 0..self.n + m {
+            if self.status[j] == VarStatus::Basic {
+                self.d[j] = 0.0;
+                continue;
+            }
+            let dj = self.cost[j] - self.dot_col(j, &y);
+            self.d[j] = dj;
+            let wrong = match self.status[j] {
+                VarStatus::AtLower => dj < -self.tol_d && self.lo[j] != self.up[j],
+                VarStatus::AtUpper => dj > self.tol_d && self.lo[j] != self.up[j],
+                VarStatus::Free => dj.abs() > self.tol_d,
+                VarStatus::Basic => false,
+            };
+            if wrong {
+                self.place(j, dj);
+            }
+        }
+        self.recompute_primal();
+    }
+
+    fn recompute_primal(&mut self) {
+        let m = self.m;
+        let mut rhs = vec![0.0; m];
+        for j in 0..self.n + m {
+            if self.status[j] == VarStatus::Basic {
+                continue;
+            }
+            let xj = self.x[j];
+            if xj == 0.0 {
+                continue;
+            }
+            if j < self.n {
+                for &(i, v) in &self.cols[j] {
+                    rhs[i] -= v * xj;
+                }
+            } else {
+                rhs[j - self.n] += xj;
+            }
+        }
+        self.factor().ftran(&mut rhs);
+        for (k, &j) in self.basis.iter().enumerate() {
+            self.x[j] = rhs[k];
+        }
+    }
+
+    fn infeasibility(&self, j: usize) -> f64 {
+        let x = self.x[j];
+        if x < self.lo[j] - self.tol_p {
+            self.lo[j] - x
+        } else if x > self.up[j] + self.tol_p {
+            x - self.up[j]
+        } else {
+            0.0
+        }
+    }
+
+    /// Leaving row by dual steepest edge: the largest `infeasibility^2 / gamma`, ties to the
+    /// smaller variable index; under Bland's rule the smallest infeasible variable index.
+    fn choose_leaving(&self, bland: bool) -> Option<usize> {
+        let mut best: Option<(usize, f64)> = None;
+        for (r, &j) in self.basis.iter().enumerate() {
+            let inf = self.infeasibility(j);
+            if inf <= 0.0 {
+                continue;
+            }
+            let score = inf * inf / self.gamma[r];
+            let better = match best {
+                None => true,
+                Some((br, bv)) => {
+                    let bj = self.basis[br];
+                    if bland {
+                        j < bj
+                    } else {
+                        score > bv || (score == bv && j < bj)
+                    }
+                }
+            };
+            if better {
+                best = Some((r, score));
+            }
+        }
+        best.map(|(r, _)| r)
+    }
+
+    /// Exact dual steepest-edge weights `gamma_r = ||e_r^T B^{-1}||^2`.
+    fn exact_weights(&mut self) {
+        let m = self.m;
+        let mut gamma = vec![1.0; m];
+        for (r, g) in gamma.iter_mut().enumerate() {
+            let mut rho = vec![0.0; m];
+            rho[r] = 1.0;
+            self.factor().btran(&mut rho);
+            *g = rho.iter().map(|v| v * v).sum::<f64>().max(GAMMA_FLOOR);
+        }
+        self.gamma = gamma;
+    }
+
+    /// `||B alpha - a_q||_inf` for the basis columns and the entering column `a_q`.
+    fn residual(&self, alpha: &[f64], q: usize) -> f64 {
+        let mut r = vec![0.0; self.m];
+        for (k, &b) in self.basis.iter().enumerate() {
+            let ak = alpha[k];
+            if ak == 0.0 {
+                continue;
+            }
+            if b < self.n {
+                for &(i, v) in &self.cols[b] {
+                    r[i] += v * ak;
+                }
+            } else {
+                r[b - self.n] -= ak;
+            }
+        }
+        for (i, v) in self.column(q) {
+            r[i] -= v;
+        }
+        r.iter().fold(0.0_f64, |a, v| a.max(v.abs()))
+    }
+
+    /// Lexicographic cost perturbation: every non-basic, non-fixed cost moves away from
+    /// zero reduced cost by a deterministic amount that grows with the column index hash,
+    /// so tied dual ratios separate. Basic costs stay, so the duals do not change.
+    fn perturb(&mut self) {
+        for j in 0..self.n + self.m {
+            if self.status[j] == VarStatus::Basic || self.lo[j] == self.up[j] {
+                continue;
+            }
+            let delta = PERTURBATION * (1.0 + self.cost_orig[j].abs()) * (1.0 + unit_hash(j));
+            let sign = match self.status[j] {
+                VarStatus::AtLower => 1.0,
+                VarStatus::AtUpper => -1.0,
+                _ => 0.0,
+            };
+            self.cost[j] += sign * delta;
+            self.d[j] += sign * delta;
+        }
+    }
+
+    /// Moves every artificial variable further out in its artificial direction.
+    fn enlarge(&mut self) {
+        self.big *= 100.0;
+        for j in 0..self.n + self.m {
+            if self.artificial[j] {
+                self.x[j] = match self.status[j] {
+                    VarStatus::AtLower => (-self.big).min(self.up[j]),
+                    _ => self.big.max(self.lo[j]),
+                };
+            }
+        }
+        self.recompute_primal();
+    }
+
+    /// True when non-basic `j` can move without bound in the direction that lowers the
+    /// cost, every basic variable staying feasible: a primal ray.
+    fn is_ray(&self, j: usize) -> bool {
+        let mut alpha = vec![0.0; self.m];
+        for (i, v) in self.column(j) {
+            alpha[i] = v;
+        }
+        self.factor().ftran(&mut alpha);
+        // Decreasing cost: x_j moves by -sign(d_j) * t, so x_B moves by sign(d_j) * t * alpha.
+        let dir = self.d[j].signum();
+        for (k, &b) in self.basis.iter().enumerate() {
+            let step = dir * alpha[k];
+            if step > PIVOT_TOL && self.up[b].is_finite() {
+                return false;
+            }
+            if step < -PIVOT_TOL && self.lo[b].is_finite() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn run(
+        &mut self,
+        warm: Option<&Basis>,
+        max_iter: usize,
+    ) -> Result<(LpStatus, usize), MineplanningError> {
+        let (n, m) = (self.n, self.m);
+        self.init_basis(warm);
+        self.refactor()?;
+        if warm.is_some() {
+            self.exact_weights();
+        }
+        self.recompute();
+        let mut iters = 0usize;
+        let mut degenerate = 0usize;
+        let mut bland = false;
+        let mut perturbed = false;
+        let mut perturbed_once = false;
+        let mut fresh = true;
+        let mut enlargements = 0usize;
+        let mut alpha_r = vec![0.0; n + m];
+        loop {
+            if self.factor().updates() >= self.refactor_interval {
+                self.refactor()?;
+                self.recompute();
+                fresh = true;
+            }
+            let Some(r) = self.choose_leaving(bland) else {
+                if !fresh {
+                    self.refactor()?;
+                    self.recompute();
+                    fresh = true;
+                    continue;
+                }
+                if perturbed {
+                    // Optimal for the perturbed costs: restore them; any reduced cost that
+                    // now has the wrong sign moves its variable to the other bound and the
+                    // dual simplex goes on.
+                    self.cost.copy_from_slice(&self.cost_orig);
+                    perturbed = false;
+                    degenerate = 0;
+                    self.recompute();
+                    continue;
+                }
+                let mut changed = false;
+                for j in 0..n + m {
+                    if !self.artificial[j] || self.status[j] == VarStatus::Basic {
+                        continue;
+                    }
+                    if self.d[j].abs() <= self.tol_d {
+                        self.place(j, 0.0);
+                        changed = true;
+                    } else if self.is_ray(j) {
+                        return Ok((LpStatus::Unbounded, iters));
+                    }
+                }
+                if changed {
+                    self.recompute_primal();
+                    continue;
+                }
+                if self.artificial.iter().any(|&a| a) {
+                    enlargements += 1;
+                    if enlargements > 5 {
+                        return Ok((LpStatus::Unbounded, iters));
+                    }
+                    self.enlarge();
+                    continue;
+                }
+                return Ok((LpStatus::Optimal, iters));
+            };
+            if iters >= max_iter {
+                return Ok((LpStatus::IterationLimit, iters));
+            }
+            iters += 1;
+
+            let p = self.basis[r];
+            let below = self.x[p] < self.lo[p];
+            let sigma = if below { 1.0 } else { -1.0 };
+            let target = if below { self.lo[p] } else { self.up[p] };
+            let mut rho = vec![0.0; m];
+            rho[r] = 1.0;
+            self.factor().btran(&mut rho);
+            for j in 0..n + m {
+                alpha_r[j] = if self.status[j] == VarStatus::Basic {
+                    0.0
+                } else {
+                    self.dot_col(j, &rho)
+                };
+            }
+
+            let infeasible_by = (self.x[p] - target).abs();
+            let Some((q, t, flips)) = self.ratio_test(&alpha_r, sigma, infeasible_by, bland) else {
+                if !fresh {
+                    self.refactor()?;
+                    self.recompute();
+                    fresh = true;
+                    continue;
+                }
+                let helps = (0..n + m).any(|j| {
+                    self.artificial[j]
+                        && self.status[j] != VarStatus::Basic
+                        && match self.status[j] {
+                            VarStatus::AtLower => sigma * alpha_r[j] > PIVOT_TOL,
+                            _ => sigma * alpha_r[j] < -PIVOT_TOL,
+                        }
+                });
+                if helps && enlargements < 5 {
+                    enlargements += 1;
+                    self.enlarge();
+                    continue;
+                }
+                return Ok((LpStatus::Infeasible, iters));
+            };
+
+            let mut alpha_q = vec![0.0; m];
+            for (i, v) in self.column(q) {
+                alpha_q[i] = v;
+            }
+            self.factor().ftran(&mut alpha_q);
+            let piv = alpha_q[r];
+            // Row and column computations of the pivot must agree, and the column must
+            // solve B alpha = a_q, or the factors drifted.
+            let col_norm = self
+                .column(q)
+                .iter()
+                .fold(1.0_f64, |a, &(_, v)| a.max(v.abs()));
+            let drifted = (piv - alpha_r[q]).abs() > 1e-7 * (1.0 + piv.abs())
+                || piv.abs() < PIVOT_TOL
+                || (!fresh && self.residual(&alpha_q, q) > RESIDUAL_TOL * col_norm);
+            if drifted {
+                if fresh {
+                    return Err(MineplanningError::SolverError {
+                        solver: "simplex",
+                        message: format!(
+                            "pivot {piv} disagrees with its row value {} on a fresh factorization",
+                            alpha_r[q]
+                        ),
+                    });
+                }
+                self.refactor()?;
+                self.recompute();
+                fresh = true;
+                continue;
+            }
+
+            // Bound flips of the long-step ratio test move the basic values first.
+            if !flips.is_empty() {
+                let mut delta = vec![0.0; m];
+                for &j in &flips {
+                    let (new_x, new_status) = match self.status[j] {
+                        VarStatus::AtLower => (self.up[j], VarStatus::AtUpper),
+                        _ => (self.lo[j], VarStatus::AtLower),
+                    };
+                    let dx = new_x - self.x[j];
+                    self.x[j] = new_x;
+                    self.status[j] = new_status;
+                    for (i, v) in self.column(j) {
+                        delta[i] += v * dx;
+                    }
+                }
+                self.factor().ftran(&mut delta);
+                for (k, &b) in self.basis.iter().enumerate() {
+                    self.x[b] -= delta[k];
+                }
+            }
+
+            let theta = (self.x[p] - target) / piv;
+            for (k, &b) in self.basis.iter().enumerate() {
+                self.x[b] -= theta * alpha_q[k];
+            }
+            self.x[q] += theta;
+            self.x[p] = target;
+            for j in 0..n + m {
+                if self.status[j] != VarStatus::Basic && j != q {
+                    self.d[j] += sigma * t * alpha_r[j];
+                }
+            }
+            self.d[q] = 0.0;
+            self.d[p] = sigma * t;
+
+            // Dual steepest-edge update (Forrest and Goldfarb), with tau = B^{-1} rho_r.
+            let gamma_r = rho.iter().map(|v| v * v).sum::<f64>();
+            let mut tau = rho;
+            self.factor().ftran(&mut tau);
+            for k in 0..m {
+                if k == r || alpha_q[k] == 0.0 {
+                    continue;
+                }
+                let ratio = alpha_q[k] / piv;
+                let g = self.gamma[k] - 2.0 * ratio * tau[k] + ratio * ratio * gamma_r;
+                self.gamma[k] = g.max(GAMMA_FLOOR);
+            }
+            self.gamma[r] = (gamma_r / (piv * piv)).max(GAMMA_FLOOR);
+
+            self.status[p] = if sigma > 0.0 {
+                VarStatus::AtLower
+            } else {
+                VarStatus::AtUpper
+            };
+            self.artificial[p] = false;
+            self.status[q] = VarStatus::Basic;
+            self.artificial[q] = false;
+            self.basis[r] = q;
+            let column = self.column(q);
+            if self
+                .factor
+                .as_mut()
+                .expect("factorized")
+                .replace(r, &column)
+            {
+                fresh = false;
+            } else {
+                self.refactor()?;
+                self.recompute();
+                fresh = true;
+            }
+
+            if t <= 1e-12 {
+                degenerate += 1;
+                if degenerate >= STALL_PIVOTS {
+                    degenerate = 0;
+                    if perturbed_once {
+                        bland = true;
+                    } else {
+                        self.perturb();
+                        perturbed = true;
+                        perturbed_once = true;
+                    }
+                }
+            } else {
+                degenerate = 0;
+            }
+        }
+    }
+
+    /// Entering variable, dual step length, and bound flips for leaving direction `sigma`
+    /// and primal infeasibility `infeasible_by` of the leaving variable.
+    ///
+    /// Long-step (bound-flipping) pass: breakpoints are taken by increasing ratio; a boxed
+    /// candidate whose flip leaves the dual objective slope positive is flipped to its other
+    /// bound instead of entering. The entering variable comes from a Harris two-pass test
+    /// over the remaining candidates.
+    fn ratio_test(
+        &self,
+        alpha_r: &[f64],
+        sigma: f64,
+        infeasible_by: f64,
+        bland: bool,
+    ) -> Option<(usize, f64, Vec<usize>)> {
+        let nt = self.n + self.m;
+        // (j, |alpha|, ratio, harris bound)
+        let mut cands: Vec<(usize, f64, f64, f64)> = Vec::new();
+        for j in 0..nt {
+            let st = self.status[j];
+            if st == VarStatus::Basic || self.lo[j] == self.up[j] {
+                continue;
+            }
+            let a = sigma * alpha_r[j];
+            let dj = self.d[j];
+            let (ok, slack) = match st {
+                VarStatus::AtLower => (a < -PIVOT_TOL, dj.max(0.0)),
+                VarStatus::AtUpper => (a > PIVOT_TOL, (-dj).max(0.0)),
+                VarStatus::Free => (a.abs() > PIVOT_TOL, 0.0),
+                VarStatus::Basic => (false, 0.0),
+            };
+            if !ok {
+                continue;
+            }
+            let aa = a.abs();
+            let room = match st {
+                VarStatus::AtLower => dj + self.tol_d,
+                VarStatus::AtUpper => -dj + self.tol_d,
+                _ => self.tol_d,
+            };
+            cands.push((j, aa, slack / aa, room.max(0.0) / aa));
+        }
+        if cands.is_empty() {
+            return None;
+        }
+        if bland {
+            let min_ratio = cands.iter().map(|c| c.2).fold(f64::INFINITY, f64::min);
+            let c = cands
+                .iter()
+                .filter(|c| c.2 <= min_ratio + 1e-12 * (1.0 + min_ratio))
+                .min_by_key(|c| c.0)?;
+            return Some((c.0, c.2, Vec::new()));
+        }
+        cands.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
+        let mut slope = infeasible_by;
+        let mut start = 0;
+        let mut flips = Vec::new();
+        while start + 1 < cands.len() {
+            let (j, aa, _, _) = cands[start];
+            let range = self.up[j] - self.lo[j];
+            if self.artificial[j] || self.status[j] == VarStatus::Free || !range.is_finite() {
+                break;
+            }
+            let next = slope - aa * range;
+            if next <= 0.0 {
+                break;
+            }
+            slope = next;
+            flips.push(j);
+            start += 1;
+        }
+        let rest = &cands[start..];
+        let bound = rest.iter().map(|c| c.3).fold(f64::INFINITY, f64::min);
+        let mut best: Option<(usize, f64, f64)> = None;
+        for &(j, aa, ratio, _) in rest {
+            if ratio <= bound {
+                let better = match best {
+                    None => true,
+                    Some((bj, ba, _)) => aa > ba || (aa == ba && j < bj),
+                };
+                if better {
+                    best = Some((j, aa, ratio));
+                }
+            }
+        }
+        let (q, _, t) = best?;
+        Some((q, t, flips))
+    }
+
+    fn solution(&mut self, model: &LpModel, iterations: usize) -> LpSolution {
+        let (n, m) = (self.n, self.m);
+        let sign = model.sense.sign();
+        let x: Vec<f64> = (0..n).map(|j| self.x[j] * self.col_scale[j]).collect();
+        let mut y: Vec<f64> = self.basis.iter().map(|&j| self.cost[j]).collect();
+        self.factor().btran(&mut y);
+        let row_duals: Vec<f64> = (0..m).map(|i| sign * y[i] * self.row_scale[i]).collect();
+        let reduced_costs: Vec<f64> = (0..n)
+            .map(|j| {
+                model.obj[j]
+                    - model.cols[j]
+                        .iter()
+                        .map(|&(i, v)| v * row_duals[i])
+                        .sum::<f64>()
+            })
+            .collect();
+        let row_activity = model.row_activity(&x);
+        let objective = model.objective_value(&x);
+        LpSolution {
+            status: LpStatus::Optimal,
+            objective,
+            x,
+            row_activity,
+            row_duals,
+            reduced_costs,
+            iterations,
+            basis: Some(Basis {
+                status: self.status.clone(),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use mineplanning_core::rng::Xoshiro256PlusPlus;
+
+    pub(crate) struct Rng(Xoshiro256PlusPlus);
+
+    impl Rng {
+        pub(crate) fn new(seed: u64) -> Self {
+            Self(Xoshiro256PlusPlus::seed(seed))
+        }
+        pub(crate) fn unif(&mut self) -> f64 {
+            (self.0.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        }
+        pub(crate) fn range(&mut self, a: f64, b: f64) -> f64 {
+            a + (b - a) * self.unif()
+        }
+        pub(crate) fn int(&mut self, a: i64, b: i64) -> i64 {
+            a + (self.0.next_u64() % ((b - a + 1) as u64)) as i64
+        }
+    }
+
+    /// Solves the square system `a x = b` (row-major); None when singular.
+    pub(crate) fn solve_square(mut a: Vec<f64>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+        let n = b.len();
+        for k in 0..n {
+            let p = (k..n).max_by(|&i, &j| a[i * n + k].abs().total_cmp(&a[j * n + k].abs()))?;
+            if a[p * n + k].abs() < 1e-10 {
+                return None;
+            }
+            for c in 0..n {
+                a.swap(k * n + c, p * n + c);
+            }
+            b.swap(k, p);
+            for i in (k + 1)..n {
+                let l = a[i * n + k] / a[k * n + k];
+                for c in k..n {
+                    a[i * n + c] -= l * a[k * n + c];
+                }
+                b[i] -= l * b[k];
+            }
+        }
+        let mut x = vec![0.0; n];
+        for k in (0..n).rev() {
+            let s: f64 = ((k + 1)..n).map(|c| a[k * n + c] * x[c]).sum();
+            x[k] = (b[k] - s) / a[k * n + k];
+        }
+        Some(x)
+    }
+
+    /// Best objective over all vertices of a model whose columns all have finite bounds:
+    /// every choice of `n` tight hyperplanes among row and column bounds. None when no
+    /// vertex is feasible, which for a bounded polytope means the LP is infeasible.
+    pub(crate) fn brute_force_lp(model: &LpModel) -> Option<(f64, Vec<f64>)> {
+        let n = model.num_cols();
+        let mut planes: Vec<(Vec<f64>, f64)> = Vec::new();
+        for j in 0..n {
+            let mut e = vec![0.0; n];
+            e[j] = 1.0;
+            planes.push((e.clone(), model.col_lower()[j]));
+            planes.push((e, model.col_upper()[j]));
+        }
+        for i in 0..model.num_rows() {
+            let mut a = vec![0.0; n];
+            for j in 0..n {
+                for &(r, v) in model.column(j) {
+                    if r == i {
+                        a[j] = v;
+                    }
+                }
+            }
+            for b in [model.row_lower()[i], model.row_upper()[i]] {
+                if b.is_finite() {
+                    planes.push((a.clone(), b));
+                }
+            }
+        }
+        let sign = if model.sense() == Sense::Maximize {
+            1.0
+        } else {
+            -1.0
+        };
+        let mut best: Option<(f64, Vec<f64>)> = None;
+        let p = planes.len();
+        let mut idx: Vec<usize> = (0..n).collect();
+        loop {
+            let a: Vec<f64> = idx.iter().flat_map(|&k| planes[k].0.clone()).collect();
+            let b: Vec<f64> = idx.iter().map(|&k| planes[k].1).collect();
+            if let Some(x) = solve_square(a, b) {
+                let ok = (0..n).all(|j| {
+                    x[j] >= model.col_lower()[j] - 1e-9 && x[j] <= model.col_upper()[j] + 1e-9
+                }) && {
+                    let act = model.row_activity(&x);
+                    (0..model.num_rows()).all(|i| {
+                        act[i] >= model.row_lower()[i] - 1e-9
+                            && act[i] <= model.row_upper()[i] + 1e-9
+                    })
+                };
+                if ok {
+                    let v = model.objective_value(&x);
+                    if best.as_ref().is_none_or(|(bv, _)| sign * v > sign * bv) {
+                        best = Some((v, x));
+                    }
+                }
+            }
+            // Next n-combination of p planes.
+            let mut k = n;
+            loop {
+                if k == 0 {
+                    return best;
+                }
+                k -= 1;
+                if idx[k] < p - n + k {
+                    idx[k] += 1;
+                    for t in (k + 1)..n {
+                        idx[t] = idx[t - 1] + 1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn random_lp(rng: &mut Rng, n: usize, m: usize, sense: Sense) -> LpModel {
+        let mut lp = LpModel::new(sense);
+        for _ in 0..n {
+            let lo = rng.range(-3.0, 1.0);
+            let up = lo + rng.range(0.5, 5.0);
+            lp.add_col(rng.range(-4.0, 4.0), lo, up).unwrap();
+        }
+        for _ in 0..m {
+            let mut entries: Vec<(usize, f64)> = Vec::new();
+            for j in 0..n {
+                if rng.unif() < 0.8 {
+                    entries.push((j, rng.range(-3.0, 3.0)));
+                }
+            }
+            let kind = rng.int(0, 2);
+            let c = rng.range(-2.0, 4.0);
+            let (lo, up) = match kind {
+                0 => (f64::NEG_INFINITY, c),
+                1 => (c - rng.range(0.0, 3.0), f64::INFINITY),
+                _ => (c - rng.range(0.0, 3.0), c),
+            };
+            lp.add_row(lo, up, &entries).unwrap();
+        }
+        lp
+    }
+
+    #[test]
+    fn dual_simplex_matches_vertex_enumeration_on_random_boxed_lps() {
+        let mut rng = Rng::new(20261128);
+        let mut feasible = 0;
+        for trial in 0..400 {
+            let n = rng.int(1, 4) as usize;
+            let m = rng.int(1, 4) as usize;
+            let sense = if trial % 2 == 0 {
+                Sense::Maximize
+            } else {
+                Sense::Minimize
+            };
+            let lp = random_lp(&mut rng, n, m, sense);
+            let sol = lp.solve().unwrap();
+            match brute_force_lp(&lp) {
+                Some((best, _)) => {
+                    feasible += 1;
+                    assert_eq!(sol.status, LpStatus::Optimal, "trial {trial}");
+                    assert!(
+                        (sol.objective - best).abs() <= 1e-7 * (1.0 + best.abs()),
+                        "trial {trial}: simplex {} vs brute force {best}",
+                        sol.objective
+                    );
+                    let act = lp.row_activity(&sol.x);
+                    for i in 0..m {
+                        assert!(
+                            act[i] >= lp.row_lower()[i] - 1e-7
+                                && act[i] <= lp.row_upper()[i] + 1e-7
+                        );
+                    }
+                }
+                None => assert_eq!(sol.status, LpStatus::Infeasible, "trial {trial}"),
+            }
+        }
+        assert!(feasible > 150, "only {feasible} feasible trials");
+    }
+
+    /// The dual of a row is the slope of the optimal objective in that row's active bound,
+    /// checked by central differences of the brute-force optimum.
+    #[test]
+    fn row_duals_are_brute_force_objective_slopes() {
+        let mut rng = Rng::new(7);
+        let mut checked = 0;
+        for trial in 0..300 {
+            let n = rng.int(2, 3) as usize;
+            let m = rng.int(1, 3) as usize;
+            let sense = if trial % 2 == 0 {
+                Sense::Maximize
+            } else {
+                Sense::Minimize
+            };
+            let lp = random_lp(&mut rng, n, m, sense);
+            let sol = lp.solve().unwrap();
+            if sol.status != LpStatus::Optimal {
+                continue;
+            }
+            for i in 0..m {
+                let act = sol.row_activity[i];
+                let (lo, up) = (lp.row_lower()[i], lp.row_upper()[i]);
+                let at_up = (act - up).abs() < 1e-9;
+                let at_lo = (act - lo).abs() < 1e-9;
+                if at_up == at_lo {
+                    // Inactive rows have zero duals; equality rows are skipped.
+                    if !at_up {
+                        assert!(sol.row_duals[i].abs() < 1e-9, "trial {trial} row {i}");
+                    }
+                    continue;
+                }
+                let h = 1e-5;
+                let shifted = |delta: f64| {
+                    let mut p = lp.clone();
+                    if at_up {
+                        p.set_row_bounds(i, lo, up + delta).unwrap();
+                    } else {
+                        p.set_row_bounds(i, lo + delta, up).unwrap();
+                    }
+                    brute_force_lp(&p).map(|(v, _)| v)
+                };
+                let (Some(fp), Some(fm)) = (shifted(h), shifted(-h)) else {
+                    continue;
+                };
+                let right = (fp - sol.objective) / h;
+                let left = (sol.objective - fm) / h;
+                if (right - left).abs() > 1e-6 {
+                    continue; // degenerate kink: the dual is any subgradient
+                }
+                assert!(
+                    (sol.row_duals[i] - right).abs() < 1e-5,
+                    "trial {trial} row {i}: dual {} vs slope {right}",
+                    sol.row_duals[i]
+                );
+                checked += 1;
+            }
+            // Reduced costs follow from the duals by definition.
+            for j in 0..n {
+                let ay: f64 = lp
+                    .column(j)
+                    .iter()
+                    .map(|&(r, v)| v * sol.row_duals[r])
+                    .sum();
+                assert!((sol.reduced_costs[j] - (lp.objective()[j] - ay)).abs() < 1e-9);
+            }
+        }
+        assert!(checked > 50, "only {checked} slopes checked");
+    }
+
+    /// KKT certificate on larger LPs: primal feasibility plus sign-correct reduced costs and
+    /// row duals prove optimality without an external solver.
+    #[test]
+    fn optimal_solutions_of_larger_lps_carry_a_kkt_certificate() {
+        let mut rng = Rng::new(4242);
+        let mut optimal = 0;
+        for trial in 0..40 {
+            let sense = if trial % 2 == 0 {
+                Sense::Maximize
+            } else {
+                Sense::Minimize
+            };
+            let lp = random_lp(&mut rng, 30, 20, sense);
+            let sol = lp.solve().unwrap();
+            if sol.status != LpStatus::Optimal {
+                continue;
+            }
+            optimal += 1;
+            let s = if sense == Sense::Maximize { 1.0 } else { -1.0 };
+            let tol = 1e-6;
+            for j in 0..30 {
+                let (x, lo, up, d) = (
+                    sol.x[j],
+                    lp.col_lower()[j],
+                    lp.col_upper()[j],
+                    s * sol.reduced_costs[j],
+                );
+                assert!(x >= lo - tol && x <= up + tol);
+                if x > lo + tol {
+                    assert!(d >= -tol, "trial {trial} col {j}: d {d} above lower");
+                }
+                if x < up - tol {
+                    assert!(d <= tol, "trial {trial} col {j}: d {d} below upper");
+                }
+            }
+            for i in 0..20 {
+                let (a, lo, up, y) = (
+                    sol.row_activity[i],
+                    lp.row_lower()[i],
+                    lp.row_upper()[i],
+                    s * sol.row_duals[i],
+                );
+                assert!(a >= lo - tol && a <= up + tol);
+                if a > lo + tol {
+                    assert!(y >= -tol, "trial {trial} row {i}");
+                }
+                if a < up - tol {
+                    assert!(y <= tol, "trial {trial} row {i}");
+                }
+            }
+        }
+        assert!(optimal > 10, "only {optimal} optimal trials");
+    }
+
+    #[test]
+    fn detects_unbounded_and_infeasible_and_handles_free_columns() {
+        // max x + y, x - y <= 1, x, y >= 0: unbounded along (1, 1).
+        let mut lp = LpModel::new(Sense::Maximize);
+        let x = lp.add_col(1.0, 0.0, f64::INFINITY).unwrap();
+        let y = lp.add_col(1.0, 0.0, f64::INFINITY).unwrap();
+        lp.add_row(f64::NEG_INFINITY, 1.0, &[(x, 1.0), (y, -1.0)])
+            .unwrap();
+        assert_eq!(lp.solve().unwrap().status, LpStatus::Unbounded);
+
+        // x + y >= 3 with x, y in [0, 1]: infeasible.
+        let mut lp = LpModel::new(Sense::Minimize);
+        let x = lp.add_col(1.0, 0.0, 1.0).unwrap();
+        let y = lp.add_col(1.0, 0.0, 1.0).unwrap();
+        lp.add_row(3.0, f64::INFINITY, &[(x, 1.0), (y, 1.0)])
+            .unwrap();
+        assert_eq!(lp.solve().unwrap().status, LpStatus::Infeasible);
+
+        // min |t - 2.5| style: min e, e >= t - 2.5, e >= 2.5 - t, t free, 1 <= t <= 2 by rows.
+        let mut lp = LpModel::new(Sense::Minimize);
+        let t = lp.add_col(0.0, f64::NEG_INFINITY, f64::INFINITY).unwrap();
+        let e = lp.add_col(1.0, f64::NEG_INFINITY, f64::INFINITY).unwrap();
+        lp.add_row(-2.5, f64::INFINITY, &[(e, 1.0), (t, -1.0)])
+            .unwrap();
+        lp.add_row(2.5, f64::INFINITY, &[(e, 1.0), (t, 1.0)])
+            .unwrap();
+        lp.add_row(1.0, 2.0, &[(t, 1.0)]).unwrap();
+        let sol = lp.solve().unwrap();
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!((sol.objective - 0.5).abs() < 1e-9);
+        assert!((sol.x[t] - 2.0).abs() < 1e-9);
+
+        // A model with no rows sits at the cost-preferred bounds.
+        let mut lp = LpModel::new(Sense::Maximize);
+        lp.add_col(2.0, -1.0, 3.0).unwrap();
+        lp.add_col(-1.0, -1.0, 3.0).unwrap();
+        let sol = lp.solve().unwrap();
+        assert_eq!(sol.x, vec![3.0, -1.0]);
+    }
+
+    #[test]
+    fn warm_start_after_bound_change_equals_cold_solve() {
+        let mut rng = Rng::new(99);
+        let solver = SimplexSolver::default();
+        let mut warm_used = 0;
+        for _ in 0..200 {
+            let lp = random_lp(&mut rng, 4, 4, Sense::Maximize);
+            let sol = lp.solve().unwrap();
+            let Some(basis) = sol.basis.clone() else {
+                continue;
+            };
+            let mut lo = lp.col_lower().to_vec();
+            let mut up = lp.col_upper().to_vec();
+            let j = rng.int(0, 3) as usize;
+            let mid = 0.5 * (lo[j] + up[j]);
+            if rng.unif() < 0.5 {
+                up[j] = mid;
+            } else {
+                lo[j] = mid;
+            }
+            let warm = solver
+                .solve_with(&lp, Some((&lo, &up)), Some(&basis))
+                .unwrap();
+            let cold = solver.solve_with(&lp, Some((&lo, &up)), None).unwrap();
+            assert_eq!(warm.status, cold.status);
+            if warm.status == LpStatus::Optimal {
+                warm_used += 1;
+                assert!(
+                    (warm.objective - cold.objective).abs() <= 1e-8 * (1.0 + cold.objective.abs())
+                );
+            }
+        }
+        assert!(warm_used > 50);
+    }
+
+    #[test]
+    fn degenerate_set_packing_lp_terminates_at_the_clique_optimum() {
+        // Interval-graph clique rows: totally unimodular, so the LP optimum is integral.
+        let mut lp = LpModel::new(Sense::Maximize);
+        let w = [3.0, 2.0, 2.0, 4.0, 1.0, 3.0, 2.0, 2.0];
+        for &v in &w {
+            lp.add_col(v, 0.0, 1.0).unwrap();
+        }
+        // Intervals [0,2) [1,3) [2,4) [3,5) [4,6) [5,7) [6,8) [7,9): clique {k, k+1}.
+        for k in 0..w.len() - 1 {
+            lp.add_row(f64::NEG_INFINITY, 1.0, &[(k, 1.0), (k + 1, 1.0)])
+                .unwrap();
+        }
+        let sol = lp.solve().unwrap();
+        assert_eq!(sol.status, LpStatus::Optimal);
+        // Weighted independent set on a path by DP.
+        let (mut take, mut skip) = (0.0_f64, 0.0_f64);
+        for &v in &w {
+            let t = skip + v;
+            skip = skip.max(take);
+            take = t;
+        }
+        assert!((sol.objective - take.max(skip)).abs() < 1e-9);
+        assert!(sol.x.iter().all(|v| (v - v.round()).abs() < 1e-9));
+    }
+
+    #[test]
+    fn long_step_ratio_test_solves_fractional_knapsacks() {
+        // max c^T x, a^T x <= b, 0 <= x <= 1: the optimum fills by c_j / a_j (closed form).
+        let mut rng = Rng::new(77);
+        for trial in 0..20 {
+            let n = 20 + 10 * trial;
+            let c: Vec<f64> = (0..n).map(|_| rng.range(0.5, 5.0)).collect();
+            let a: Vec<f64> = (0..n).map(|_| rng.range(0.5, 3.0)).collect();
+            let b = 0.3 * a.iter().sum::<f64>();
+            let mut lp = LpModel::new(Sense::Maximize);
+            for j in 0..n {
+                lp.add_col(c[j], 0.0, 1.0).unwrap();
+            }
+            let row: Vec<(usize, f64)> = a.iter().copied().enumerate().collect();
+            lp.add_row(f64::NEG_INFINITY, b, &row).unwrap();
+            let sol = lp.solve().unwrap();
+            assert_eq!(sol.status, LpStatus::Optimal);
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&i, &j| (c[j] / a[j]).total_cmp(&(c[i] / a[i])));
+            let (mut room, mut best) = (b, 0.0);
+            for &j in &order {
+                let take = (room / a[j]).clamp(0.0, 1.0);
+                best += take * c[j];
+                room -= take * a[j];
+            }
+            assert!(
+                (sol.objective - best).abs() < 1e-9 * best,
+                "trial {trial}: {} vs {best}",
+                sol.objective
+            );
+            // Few pivots: the flips take most breakpoints in one iteration.
+            assert!(
+                sol.iterations <= 3,
+                "trial {trial}: {} iterations",
+                sol.iterations
+            );
+        }
+    }
+
+    #[test]
+    fn fully_degenerate_edge_packing_reaches_the_half_integral_optimum() {
+        // Edge rows x_i + x_j <= 1 on the complete graph with unit weights: LP optimum n / 2.
+        for n in [6usize, 9, 14] {
+            let mut lp = LpModel::new(Sense::Maximize);
+            for _ in 0..n {
+                lp.add_col(1.0, 0.0, 1.0).unwrap();
+            }
+            for i in 0..n {
+                for j in i + 1..n {
+                    lp.add_row(f64::NEG_INFINITY, 1.0, &[(i, 1.0), (j, 1.0)])
+                        .unwrap();
+                }
+            }
+            let sol = lp.solve().unwrap();
+            assert_eq!(sol.status, LpStatus::Optimal);
+            assert!(
+                (sol.objective - n as f64 / 2.0).abs() < 1e-9,
+                "n {n}: {}",
+                sol.objective
+            );
+            let act = lp.row_activity(&sol.x);
+            assert!(act.iter().all(|&v| v <= 1.0 + 1e-9));
+        }
+    }
+}

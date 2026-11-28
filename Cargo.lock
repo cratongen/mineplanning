@@ -120,6 +120,7 @@ name = "mineplanning-stope"
 version = "0.1.0"
 dependencies = [
  "mineplanning-core",
+ "mineplanning-solver",
  "rayon",
  "serde",
  "serde_json",

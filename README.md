@@ -213,6 +213,18 @@ runnable example, and the acceptance check below.
   interval dynamic programme and brute-force independent-set enumeration with
   zero gap; and total selected stope tonnes and contained metal equal the sum of
   exact block-fraction tonnes and metal extracted from the input block model.
+- **Status**: done: solver (sparse Markowitz LU with Forrest-Tomlin updates,
+  dual steepest edge, bound flipping, cost perturbation; presolve, root clique
+  cuts and odd-cycle Chvatal-Gomory and MIR cuts over up to five rounds,
+  reliability pseudocost branching, rounding with 1-swap and 2-swap,
+  thread-count-independent parallel search), pillar conflict graph with rib,
+  sill, and `substope_pillar_m` widths and lattice-face touching across the
+  section frames of model-derived frameworks, clique cover, component
+  selection, CVaR risk-aware selection with its epsilon-constraint frontier,
+  exact reserves, and closed solids on planar (one shell) and model-derived
+  (one shell per section) frameworks pass the acceptance check. Run
+  `mise run py:wireframes` once to install the sibling `wireframes` checkout
+  so the cross-library block-fraction test runs instead of skipping.
 
 ### M5: Pushback selection with minimum mining width and pit reserves (Open pit)
 

@@ -1,12 +1,17 @@
-"""Open-pit and underground mine planning: block value, slope precedence, pits and nested shells, stope candidates, and shared solvers."""
+"""Open-pit and underground mine planning: block value, slope precedence, pits and nested shells, stope candidates and selection, and shared solvers."""
 
 import copyreg
 
 from mineplanning._mineplanning import (
     BlockValuation,
+    ConflictGraph,
     Destination,
     EconomicModel,
+    LpResult,
+    MipReport,
+    MipSettings,
     NestedShellsResult,
+    PillarRules,
     PitResult,
     PrecedenceGraph,
     SlopeSectorRow,
@@ -16,16 +21,25 @@ from mineplanning._mineplanning import (
     StopeCandidatePool,
     StopeFramework,
     StopeRules,
+    StopeSelectionResult,
     __version__,
+    solve_lp,
+    solve_mip,
+    stope_block_fractions,
 )
 from mineplanning._protocol import (
+    Mesh,
     Table,
+    build_pillar_conflicts,
     build_slope_precedence,
     evaluate_economics,
     generate_stope_candidates,
     pseudoflow_max_closure,
+    select_stopes,
+    select_stopes_cvar,
     solve_nested_shells,
     solve_ultimate_pit,
+    stope_cvar_frontier,
 )
 from mineplanning.errors import (
     InvalidInput,
@@ -36,9 +50,14 @@ from mineplanning.errors import (
 )
 
 for _cls in (
+    ConflictGraph,
     Destination,
     EconomicModel,
+    LpResult,
+    MipReport,
+    MipSettings,
     NestedShellsResult,
+    PillarRules,
     PitResult,
     PrecedenceGraph,
     SlopeSectorRow,
@@ -48,18 +67,25 @@ for _cls in (
     StopeCandidatePool,
     StopeFramework,
     StopeRules,
+    StopeSelectionResult,
 ):
     copyreg.pickle(_cls, lambda obj, cls=_cls: (cls.from_json, (obj.to_json(),)))
 del _cls
 
 __all__ = [
     "BlockValuation",
+    "ConflictGraph",
     "Destination",
     "EconomicModel",
     "InvalidInput",
+    "LpResult",
     "MemoryLimitExceeded",
+    "Mesh",
     "MineplanningError",
+    "MipReport",
+    "MipSettings",
     "NestedShellsResult",
+    "PillarRules",
     "PitResult",
     "PrecedenceCycle",
     "PrecedenceGraph",
@@ -71,12 +97,20 @@ __all__ = [
     "StopeCandidatePool",
     "StopeFramework",
     "StopeRules",
+    "StopeSelectionResult",
     "Table",
     "__version__",
+    "build_pillar_conflicts",
     "build_slope_precedence",
     "evaluate_economics",
     "generate_stope_candidates",
     "pseudoflow_max_closure",
+    "select_stopes",
+    "select_stopes_cvar",
+    "solve_lp",
+    "solve_mip",
     "solve_nested_shells",
     "solve_ultimate_pit",
+    "stope_block_fractions",
+    "stope_cvar_frontier",
 ]
