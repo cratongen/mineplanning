@@ -16,8 +16,10 @@ mineplanning-core.workspace = true
 mineplanning-solver.workspace = true
 mineplanning-pit.workspace = true
 mineplanning-stope.workspace = true
+mineplanning-design.workspace = true
 numpy.workspace = true
 pyo3.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [lints]

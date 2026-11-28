@@ -122,7 +122,7 @@ def optimize_stopes_with_development(
     *,
     max_iterations: int = 5,
     mip: MipSettings | None = None,
-) -> tuple[StopeSelectionResult, DevelopmentLayout]: ...
+) -> DevelopmentFeedback: ...  # (selection, layout or None, passes)
 ```
 
 ### 2.2 Short Usage Sketch
@@ -142,7 +142,7 @@ dev_rules = mp.DevelopmentRules(
     drive_cost_per_m=4800.0,
 )
 
-sel, layout = mp.optimize_stopes_with_development(
+sel, layout, passes = mp.optimize_stopes_with_development(
     fw,
     rules,
     pool,
@@ -287,3 +287,35 @@ Test file: `python/tests/test_m6_underground_development.py`
 ### 7.2 Deliberately Left Out
 - **Ventilation airflow network simulation, electrical reticulation, and refuge chamber layout**: out of scope for `mineplanning`.
 - **Detailed roadbed super-elevation, drainage ditches, and curve widening**: excluded by the owner's 2026-11-19 decision.
+
+## 8. As Built
+
+The implementation differs from the plan above in these points:
+
+- `optimize_stopes_with_development` returns a `DevelopmentFeedback` named tuple
+  `(selection, layout, passes)`: the best pass's selection, its layout (None when no stope
+  pays), and one `FeedbackPass` per pass with the costs it selected under, its stope value,
+  its opening cost, and its net value. Opening costs merge into a running table, so a
+  dropped level keeps its last cost.
+- `dubins_path_2d` takes `(x, y, azimuth_deg)` poses and returns a `DubinsPath3D` with zero
+  climb. `dubins_path_3d` also takes `loop_turn` and `loops_at`.
+- Medium altitude bisects only inside brackets where the word's arc angles change
+  continuously with the radius. When no word brackets the climb up to `50 r`, a second
+  medium search prepends (or appends) a detour arc of radius `r` and bisects its angle so
+  the climb fits at full grade; the plan length still equals `L*`. On the 400 seeded pairs
+  of the acceptance test no path reaches `"fallback_loop"`.
+- The layout uses no offset kernel. Each level gets one straight footwall ore drive along
+  strike at `footwall_drive_offset_m` beyond its most footwall-ward stope point, a crosscut
+  junction at the standoff, and a straight connector between them. The decline spirals
+  about one plan point; the layout moves that point into the footwall (deficit plus 1 m)
+  until every sampled decline and access point keeps the standoff from every selected
+  stope part, not only those on adjacent levels. Clearance is exact per sample and the
+  samples are `sample_step_m` apart.
+- The `segments` table stores `kind` as an integer code (0 decline, 1 access, 2 ore drive),
+  since reserve tables hold numeric columns only.
+- Tunnel profiles are rectangular. Arched profiles are not implemented.
+- `to_tunnel_mesh` builds the swept shells in Rust and returns a protocol `mesh`; the
+  `wireframes` library only reads it, in an optional test.
+- Test 2 sweeps the 5,476-pair heading grid at a chord of one turning radius. Test 4 checks
+  stope tonnes and metal against a closed-form box-overlap oracle on a dip-90 framework,
+  where every stope part is an axis-aligned box.

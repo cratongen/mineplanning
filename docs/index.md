@@ -31,6 +31,12 @@ Release 0.1 covers the inputs every later step needs:
   minimum mining and pushback widths bench by bench while keeping every phase
   closed, and return reserve tables by phase, bench, and panel.
   `mp.evaluate_pit_reserves` tabulates any phase assignment the same way.
+- `mp.dubins_path_2d` and `mp.dubins_path_3d` find the shortest curve between two
+  poses under a turning radius and, in 3D, an inside-wall gradient limit.
+  `mp.design_underground_development` lays out a graded decline, level accesses,
+  and footwall ore drives that keep a standoff from the selected stopes, and
+  `mp.optimize_stopes_with_development` feeds each level's development cost back
+  into stope selection.
 
 ## Inputs
 

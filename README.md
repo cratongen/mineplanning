@@ -262,6 +262,13 @@ runnable example, and the acceptance check below.
   solids, and has plan length equal to $\max(L_{\text{planar}}, L^*)$ where
   $L^*$ is the minimum grade-feasible plan length accounting for inside-edge
   curvature scaling ($L^* = |\Delta z|/g_{\max}$ when tunnel width $W = 0$).
+- **Status**: done: planar Dubins words with `atan2`, graded 3D paths (low, medium
+  with radius bisection or a detour arc, high with loops), decline, access, and
+  footwall ore drive layout with an exact sampled standoff, combined precedence
+  arcs, `polylines` centrelines and swept `mesh` tunnel shells, and level cost
+  feedback into stope selection pass
+  `python/tests/test_m6_underground_development.py`. Tunnel profiles are
+  rectangular only; arched profiles are not implemented.
 
 ### M7: Parametric pit and dump design and shell-versus-design reconciliation (Open pit)
 

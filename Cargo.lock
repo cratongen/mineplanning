@@ -84,6 +84,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mineplanning-design"
+version = "0.1.0"
+dependencies = [
+ "mineplanning-core",
+ "mineplanning-stope",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mineplanning-pit"
 version = "0.1.0"
 dependencies = [
@@ -98,11 +108,13 @@ name = "mineplanning-py"
 version = "0.1.0"
 dependencies = [
  "mineplanning-core",
+ "mineplanning-design",
  "mineplanning-pit",
  "mineplanning-solver",
  "mineplanning-stope",
  "numpy",
  "pyo3",
+ "serde",
  "serde_json",
 ]
 

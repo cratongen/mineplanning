@@ -1194,3 +1194,291 @@ class Mesh:
             "crs": self._crs,
             "length_unit": self._length_unit,
         }
+
+
+class Polylines:
+    """3D strings, protocol kind ``polylines``: parts of vertices grouped into features."""
+
+    __slots__ = (
+        "_closed",
+        "_columns",
+        "_coords",
+        "_crs",
+        "_feature_offsets",
+        "_length_unit",
+        "_offsets",
+        "_units",
+    )
+
+    def __init__(
+        self,
+        coords: Any,
+        part_offsets: Any,
+        *,
+        feature_offsets: Any = None,
+        closed: Any = None,
+        columns: Mapping[str, Any] | None = None,
+        units: Mapping[str, str] | None = None,
+        crs: str | None = None,
+        length_unit: str | None = None,
+    ) -> None:
+        c = np.ascontiguousarray(coords, dtype=np.float64)
+        if c.ndim != 2 or c.shape[1] != 3 or not np.all(np.isfinite(c)):
+            raise InvalidInput("coords must be finite with shape (V, 3)")
+        off = np.ascontiguousarray(part_offsets, dtype=np.uint32)
+        if (
+            off.ndim != 1
+            or len(off) < 1
+            or off[0] != 0
+            or off[-1] != len(c)
+            or np.any(np.diff(off.astype(np.int64)) < 0)
+        ):
+            raise InvalidInput("part_offsets must run non-decreasing from 0 to the vertex count")
+        n_parts = len(off) - 1
+        feat = np.arange(n_parts + 1, dtype=np.uint32) if feature_offsets is None else feature_offsets
+        feat = np.ascontiguousarray(feat, dtype=np.uint32)
+        if (
+            feat.ndim != 1
+            or len(feat) < 1
+            or feat[0] != 0
+            or feat[-1] != n_parts
+            or np.any(np.diff(feat.astype(np.int64)) < 0)
+        ):
+            raise InvalidInput("feature_offsets must run non-decreasing from 0 to the part count")
+        shut = np.zeros(n_parts, dtype=bool) if closed is None else np.ascontiguousarray(closed, dtype=bool)
+        if shut.shape != (n_parts,):
+            raise InvalidInput(f"closed must have shape ({n_parts},)")
+        sizes = np.diff(off.astype(np.int64))
+        if np.any(sizes < np.where(shut, 3, 2)):
+            raise InvalidInput("an open part needs 2 vertices and a closed part 3")
+        cols = {}
+        for name, values in (columns or {}).items():
+            arr = np.ascontiguousarray(values)
+            if arr.shape != (len(feat) - 1,):
+                raise InvalidInput(f"feature column {name!r} must have one value per feature")
+            arr.flags.writeable = False
+            cols[str(name)] = arr
+        for arr in (c, off, feat, shut):
+            arr.flags.writeable = False
+        self._coords, self._offsets, self._feature_offsets, self._closed = c, off, feat, shut
+        self._columns, self._units = cols, dict(units or {})
+        self._crs, self._length_unit = crs, length_unit
+
+    @property
+    def coords(self) -> np.ndarray:
+        return self._coords
+
+    @property
+    def part_offsets(self) -> np.ndarray:
+        return self._offsets
+
+    @property
+    def feature_offsets(self) -> np.ndarray:
+        return self._feature_offsets
+
+    @property
+    def closed(self) -> np.ndarray:
+        return self._closed
+
+    @property
+    def columns(self) -> dict[str, np.ndarray]:
+        return dict(self._columns)
+
+    def part(self, p: int) -> np.ndarray:
+        """Vertices of part ``p``, shape ``(n, 3)``."""
+        return self._coords[self._offsets[p] : self._offsets[p + 1]]
+
+    def __len__(self) -> int:
+        return len(self._offsets) - 1
+
+    def __repr__(self) -> str:
+        return f"Polylines({len(self)} parts, {len(self._coords)} vertices)"
+
+    def __minetypes__(self) -> dict[str, Any]:
+        return {
+            "protocol": PROTOCOL,
+            "kind": "polylines",
+            "coords": self._coords,
+            "part_offsets": self._offsets,
+            "feature_offsets": self._feature_offsets,
+            "closed": self._closed,
+            "columns": dict(self._columns),
+            "units": dict(self._units),
+            "categories": {},
+            "vertex_columns": {},
+            "vertex_units": {},
+            "vertex_categories": {},
+            "crs": self._crs,
+            "length_unit": self._length_unit,
+        }
+
+
+def design_underground_development(
+    framework: _ext.StopeFramework,
+    selection: _ext.StopeSelectionResult,
+    dev_rules: _ext.DevelopmentRules,
+) -> _ext.DevelopmentLayout:
+    """Lay out the decline, level crosscuts, and footwall ore drives of a stope selection.
+
+    The decline is a chain of graded 3D Dubins legs from ``dev_rules.portal_pose`` to one
+    waypoint per level with selected stopes, nearest level to the portal first. All
+    waypoints share one plan point at the strike midpoint of the selected stopes, in the
+    footwall, with heading along strike, and every leg puts its helical loops at the
+    waypoint, turning toward the footwall, so the decline is a spiral whose loops lie on the
+    far side of that point from the orebody. Each level gets a crosscut from its waypoint to
+    a junction at the level's strike midpoint, and an ore drive from the junction to a line
+    ``footwall_drive_offset_m`` beyond the most footwall-ward point of the level's stopes,
+    then both ways along strike past every stope of the level. Centrelines run at the
+    level's stope floor plus half the drive height.
+
+    Junctions start at ``max(stope_standoff_m, footwall_drive_offset_m)`` from the level's
+    stopes and the decline ``2 min_radius_m`` beyond the farthest junction; both move
+    outward along the footwall normal until every sampled decline and crosscut point keeps
+    ``stope_standoff_m`` from every selected stope solid (core plus skins, exact
+    point-to-parallelepiped distances). Ore drives serve the stopes and are exempt.
+
+    Parameters
+    ----------
+    framework
+        The framework the selection was made on.
+    selection
+        A :class:`StopeSelectionResult` with at least one stope.
+    dev_rules
+        :class:`DevelopmentRules`.
+
+    Returns
+    -------
+    DevelopmentLayout
+        Segments and per-level tables, opening costs, the precedence network (decline legs
+        in order, crosscut after its leg, ore drives after the crosscut, each stope after
+        the drive pieces that pass it), centrelines, and tunnel solids.
+
+    Raises
+    ------
+    InvalidInput
+        When the selection is empty or made on another framework, or when no position keeps
+        the standoff (for example a portal inside the keep-out zone).
+
+    Examples
+    --------
+    >>> layout = mp.design_underground_development(fw, sel, dev_rules)  # doctest: +SKIP
+    >>> layout.min_stope_clearance_m >= dev_rules.stope_standoff_m  # doctest: +SKIP
+    True
+    """
+    for name, value, cls in (
+        ("framework", framework, _ext.StopeFramework),
+        ("selection", selection, _ext.StopeSelectionResult),
+        ("dev_rules", dev_rules, _ext.DevelopmentRules),
+    ):
+        if not isinstance(value, cls):
+            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
+    return _ext._design_underground_development(framework, selection, dev_rules)
+
+
+class FeedbackPass(NamedTuple):
+    """One selection and layout of :func:`optimize_stopes_with_development`."""
+
+    selected_ids: tuple[int, ...]
+    level_opening_costs: dict[int, float]
+    stope_value: float
+    opening_cost: float
+    net_value: float
+
+
+class DevelopmentFeedback(NamedTuple):
+    """Best selection and layout of the level-cost feedback loop, and every pass."""
+
+    selection: _ext.StopeSelectionResult
+    layout: _ext.DevelopmentLayout | None
+    passes: tuple[FeedbackPass, ...]
+
+
+def optimize_stopes_with_development(
+    framework: _ext.StopeFramework,
+    stope_rules: _ext.StopeRules,
+    pool: _ext.StopeCandidatePool,
+    conflicts: _ext.ConflictGraph,
+    dev_rules: _ext.DevelopmentRules,
+    econ: _ext.EconomicModel,
+    model_or_density: Any,
+    grades: Mapping[str, Any] | None = None,
+    *,
+    domain: Any = None,
+    max_iterations: int = 5,
+    mip: _ext.MipSettings | None = None,
+    fractions: Mapping[int, tuple[Any, Any]] | None = None,
+    cure_lag_days: float = 0.0,
+) -> DevelopmentFeedback:
+    """Feed level development costs back into stope selection until the selection repeats.
+
+    Pass 0 selects stopes with no level costs. Every pass lays out development for its
+    selection, then merges that layout's opening costs (decline leg plus crosscut) into the
+    running cost table, so a level keeps the last cost it was laid out with after it is
+    dropped. The next pass selects with that table. The loop stops when a selection repeats
+    an earlier one (converged, or a cycle) or after ``max_iterations`` re-selections, and
+    returns the pass with the highest net value: selected candidate values minus the
+    opening costs of its own layout (ties keep the earlier pass).
+
+    Parameters
+    ----------
+    framework, stope_rules, pool, conflicts, econ, model_or_density, grades
+        As in :func:`select_stopes`.
+    dev_rules
+        :class:`DevelopmentRules`.
+    domain, mip, fractions, cure_lag_days
+        Passed to :func:`select_stopes`.
+    max_iterations
+        Maximum number of re-selections after pass 0.
+
+    Returns
+    -------
+    DevelopmentFeedback
+        ``(selection, layout, passes)``: the best pass's selection and layout (None when
+        nothing is selected) and a :class:`FeedbackPass` per laid-out selection.
+
+    Examples
+    --------
+    >>> sel, layout, passes = mp.optimize_stopes_with_development(
+    ...     fw, rules, pool, graph, dev_rules, econ, model)  # doctest: +SKIP
+    """
+    if not isinstance(max_iterations, (int, np.integer)) or max_iterations < 0:
+        raise InvalidInput(f"max_iterations must be a non-negative integer; got {max_iterations!r}")
+    if not isinstance(dev_rules, _ext.DevelopmentRules):
+        raise InvalidInput(f"dev_rules must be a DevelopmentRules; got {type(dev_rules).__name__}")
+    costs: dict[int, float] = {}
+    seen: set[tuple[int, ...]] = set()
+    passes: list[FeedbackPass] = []
+    best: tuple[float, Any, Any] | None = None
+    for _ in range(int(max_iterations) + 1):
+        sel = select_stopes(
+            framework,
+            stope_rules,
+            pool,
+            conflicts,
+            econ,
+            model_or_density,
+            grades,
+            domain=domain,
+            level_opening_costs=costs or None,
+            mip=mip,
+            fractions=fractions,
+            cure_lag_days=cure_lag_days,
+        )
+        key = tuple(sorted(int(i) for i in sel.selected_ids))
+        if key in seen:
+            break
+        seen.add(key)
+        if not key:
+            passes.append(FeedbackPass(key, dict(costs), 0.0, 0.0, 0.0))
+            if best is None or best[0] < 0.0:
+                best = (0.0, sel, None)
+            break
+        layout = design_underground_development(framework, sel, dev_rules)
+        value = float(sum(c.value for c in sel.selected))
+        opening = float(sum(layout.level_opening_costs.values()))
+        passes.append(FeedbackPass(key, dict(costs), value, opening, value - opening))
+        if best is None or value - opening > best[0]:
+            best = (value - opening, sel, layout)
+        costs = {**costs, **layout.level_opening_costs}
+    assert best is not None
+    return DevelopmentFeedback(best[1], best[2], tuple(passes))
