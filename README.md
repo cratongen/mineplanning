@@ -317,6 +317,15 @@ runnable example, and the acceptance check below.
   Morgenstern-Price $F^*$ and $\lambda^*$ are invariant to the choice of moment
   point within `1e-6` on non-circular surfaces; and at $\lambda = 0$ the solver
   reproduces exact Bishop moment and Janbu force identities within `1e-7`.
+- **Status**: done. Shipped: section cutting that follows the design topography
+  behind the daylight line, one section at the maximum wall height of each sector
+  run plus one every `section_spacing_m`, ramp-aware inter-ramp windows (ramps
+  enter as the wide berms of the bench strings), block-model domains on the
+  section plane, Morgenstern-Price, Spencer, Bishop, and Janbu from one slice
+  march, circular and 12-vertex non-circular search, Mohr-Coulomb, Hoek-Brown,
+  and bedding strength, tension cracks with water, and seeded Gaussian-copula
+  Monte Carlo PoF. The M7 ramp-edge gap does not affect M8, which cuts sections
+  from the bench strings and not from the surface mesh.
 
 ## Decisions
 

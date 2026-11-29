@@ -22,6 +22,7 @@ mineplanning-solver = { version = "0.1.0", path = "crates/solver" }
 mineplanning-pit = { version = "0.1.0", path = "crates/pit" }
 mineplanning-stope = { version = "0.1.0", path = "crates/stope" }
 mineplanning-design = { version = "0.1.0", path = "crates/design" }
+mineplanning-slope = { version = "0.1.0", path = "crates/slope" }
 
 [workspace.lints.clippy]
 needless_range_loop = "allow"

@@ -28,3 +28,4 @@ nav:
       - Pushbacks and pit reserves: guide/pushbacks-and-pit-reserves.md
       - Underground development and graded Dubins paths: guide/underground-development.md
       - Parametric pit and dump design: guide/pit-design.md
+      - Limit-equilibrium slope checks: guide/slope-checks.md

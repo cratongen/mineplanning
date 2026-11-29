@@ -1,4 +1,4 @@
-"""Open-pit and underground mine planning: block value, slope precedence, pits, nested shells and pushbacks, stope candidates and selection, graded Dubins development layout, parametric pit and dump design, and shared solvers."""
+"""Open-pit and underground mine planning: block value, slope precedence, pits, nested shells and pushbacks, stope candidates and selection, graded Dubins development layout, parametric pit and dump design, limit-equilibrium slope checks, and shared solvers."""
 
 import copyreg
 
@@ -11,6 +11,7 @@ from mineplanning._mineplanning import (
     Destination,
     DevelopmentLayout,
     DevelopmentRules,
+    DomainStrength,
     DubinsPath3D,
     EconomicModel,
     LpResult,
@@ -23,6 +24,11 @@ from mineplanning._mineplanning import (
     PushbackResult,
     PushbackRules,
     RampRule,
+    SectionSlopeResult,
+    SlopeAcceptance,
+    SlopeCheckParams,
+    SlopeCheckResult,
+    SlopeSection,
     SlopeSectorRow,
     SlopeSectorTable,
     SolveRecord,
@@ -31,7 +37,9 @@ from mineplanning._mineplanning import (
     StopeFramework,
     StopeRules,
     StopeSelectionResult,
+    StrengthUncertainty,
     __version__,
+    check_section_2d,
     clean_string,
     dubins_path_2d,
     dubins_path_3d,
@@ -40,6 +48,7 @@ from mineplanning._mineplanning import (
     polygon_boolean,
     simplify_polyline,
     snap_bench,
+    solve_gle_surface,
     solve_lp,
     solve_mip,
     stope_block_fractions,
@@ -73,6 +82,7 @@ from mineplanning._protocol import (
     solve_ultimate_pit,
     stope_cvar_frontier,
 )
+from mineplanning._slope import check_pit_slopes, cut_slope_sections
 from mineplanning.errors import (
     InvalidInput,
     MemoryLimitExceeded,
@@ -88,6 +98,7 @@ for _cls in (
     Destination,
     DevelopmentLayout,
     DevelopmentRules,
+    DomainStrength,
     DubinsPath3D,
     EconomicModel,
     LpResult,
@@ -100,6 +111,11 @@ for _cls in (
     PushbackResult,
     PushbackRules,
     RampRule,
+    SectionSlopeResult,
+    SlopeAcceptance,
+    SlopeCheckParams,
+    SlopeCheckResult,
+    SlopeSection,
     SlopeSectorRow,
     SlopeSectorTable,
     SolveRecord,
@@ -108,6 +124,7 @@ for _cls in (
     StopeFramework,
     StopeRules,
     StopeSelectionResult,
+    StrengthUncertainty,
 ):
     copyreg.pickle(_cls, lambda obj, cls=_cls: (cls.from_json, (obj.to_json(),)))
 del _cls
@@ -123,6 +140,7 @@ __all__ = [
     "DevelopmentFeedback",
     "DevelopmentLayout",
     "DevelopmentRules",
+    "DomainStrength",
     "DubinsPath3D",
     "EconomicModel",
     "FeedbackPass",
@@ -143,6 +161,11 @@ __all__ = [
     "PushbackResult",
     "PushbackRules",
     "RampRule",
+    "SectionSlopeResult",
+    "SlopeAcceptance",
+    "SlopeCheckParams",
+    "SlopeCheckResult",
+    "SlopeSection",
     "SlopeSectorRow",
     "SlopeSectorTable",
     "SolveRecord",
@@ -152,11 +175,15 @@ __all__ = [
     "StopeFramework",
     "StopeRules",
     "StopeSelectionResult",
+    "StrengthUncertainty",
     "Table",
     "__version__",
     "build_pillar_conflicts",
     "build_slope_precedence",
+    "check_pit_slopes",
+    "check_section_2d",
     "clean_string",
+    "cut_slope_sections",
     "design_dump",
     "design_pit",
     "design_underground_development",
@@ -177,6 +204,7 @@ __all__ = [
     "select_stopes_cvar",
     "simplify_polyline",
     "snap_bench",
+    "solve_gle_surface",
     "solve_lp",
     "solve_mip",
     "solve_nested_shells",

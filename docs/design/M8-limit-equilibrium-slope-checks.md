@@ -1,5 +1,23 @@
 # M8: 2D Limit-Equilibrium Slope Checks on Designed Pits
 
+> **Implementation status (done).** The shipped code differs from this note in
+> these points. Sections come from the toe and crest strings and the design
+> topography, not the surface mesh. Each sector run is sampled every 2 m of crest; one
+> section goes through the sample with the largest wall height (daylight elevation
+> minus floor toe) and one through the sample nearest every `section_spacing_m` from
+> it. Ramps enter a section as the wide berms the bench strings carry, at the bench
+> elevation, not as the graded road surface. Crest samples whose normal line leaves
+> the pit before the floor toe (beside a ramp exit) are passed over, and a sector run
+> with no usable sample is reported as a warning. `SlopeCheckResult.validation`
+> and `SectionSlopeResult.validation` are lists of `(severity, message)`, as on
+> `DesignedPit`. `fos_bishop` is the smallest Bishop value met in the search and
+> `fos_bishop_surface` is Bishop on the final surface. Two signs differ from section 3:
+> the horizontal base-force term of the moment residual is `-(y_m - y_O) F_x` with
+> `F_x = N sin(alpha) - S cos(alpha)`, and the `lambda f_i` term of the slice normal
+> force enters the denominator as `-lambda f_i (sin(alpha) - m cos(alpha))`; the tests
+> check both against lever-arm and force-ratio oracles. Pit checks take `ru` pore
+> pressure only.
+
 ## 1. Purpose and User-Facing Workflow
 
 Milestone 8 introduces `crates/slope` (`mineplanning-slope`) to verify the geotechnical stability of the designed pit walls produced in M7:

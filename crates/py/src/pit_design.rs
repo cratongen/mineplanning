@@ -541,7 +541,7 @@ impl PyRampRule {
 )]
 #[derive(Clone, PartialEq)]
 pub struct PyBenchString {
-    inner: BenchString,
+    pub(crate) inner: BenchString,
 }
 
 #[pymethods]

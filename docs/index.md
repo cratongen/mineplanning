@@ -37,6 +37,10 @@ Release 0.1 covers the inputs every later step needs:
   and footwall ore drives that keep a standoff from the selected stopes, and
   `mp.optimize_stopes_with_development` feeds each level's development cost back
   into stope selection.
+- `mp.check_pit_slopes` cuts sections normal to the walls of a designed pit and
+  checks them with Morgenstern-Price, Spencer, Bishop, and Janbu limit equilibrium,
+  with an optional Monte Carlo probability of failure. `mp.check_section_2d` and
+  `mp.solve_gle_surface` work on one profile.
 
 ## Inputs
 

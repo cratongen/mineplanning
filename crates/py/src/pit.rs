@@ -11,7 +11,7 @@ use crate::economics::PyEconomicModel;
 use crate::precedence::PyPrecedenceGraph;
 use crate::{GridArgs, frozen, grid, invalid, to_py};
 
-fn table_to_py<'py>(py: Python<'py>, table: Table) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn table_to_py<'py>(py: Python<'py>, table: Table) -> PyResult<Bound<'py, PyAny>> {
     let columns = PyDict::new(py);
     let units = PyDict::new(py);
     for col in table.columns {

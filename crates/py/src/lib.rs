@@ -10,6 +10,7 @@ mod pit_design;
 mod precedence;
 mod pushbacks;
 mod selection;
+mod slope;
 mod slope_table;
 mod stope;
 
@@ -91,5 +92,6 @@ fn _mineplanning(m: &Bound<PyModule>) -> PyResult<()> {
     pushbacks::register(m)?;
     design::register(m)?;
     pit_design::register(m)?;
+    slope::register(m)?;
     Ok(())
 }

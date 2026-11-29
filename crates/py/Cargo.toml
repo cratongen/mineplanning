@@ -17,6 +17,7 @@ mineplanning-solver.workspace = true
 mineplanning-pit.workspace = true
 mineplanning-stope.workspace = true
 mineplanning-design.workspace = true
+mineplanning-slope.workspace = true
 numpy.workspace = true
 pyo3.workspace = true
 serde.workspace = true
