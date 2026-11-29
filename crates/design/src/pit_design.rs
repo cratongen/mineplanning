@@ -1,0 +1,2882 @@
+//! Parametric open-pit design: floor opening, bench face and berm projection
+//! from a target shell, an inside-edge graded spiral haul ramp carved into the
+//! walls, pinned-vertex and segment edits replayed from a recipe, a design
+//! validator, and shell-versus-design block fractions. Ramps may reverse in
+//! switchbacks (flat or graded Dubins turns), leave the rim through a Dubins exit
+//! connector that ends on the exit pose, and stop where they reach the
+//! topography. With a topography the benches continue until the walls daylight.
+//!
+//! Plan coordinates are metres in the block model frame (x east, y north).
+//! Bench `k` spans block layer `floor_layer + k`: its toe string sits at the layer
+//! bottom `z_k` and its crest string at `z_k + H`, where `H` is the block height.
+
+use mineplanning_core::{
+    BlockGrid, MineplanningError, Severity, SlopeSectorTable, ValidationFinding, ValidationReport,
+};
+use serde::{Deserialize, Serialize};
+
+use std::collections::{HashMap, HashSet};
+
+use crate::cdt;
+use crate::dubins::{Centreline, azimuth_of, heading_of, shortest_planar};
+use crate::geom2d::{
+    BoolOp, FillRule, Join, P2, Region, Ring, RingPath, add, bbox, boolean, boundary_distance,
+    box_overlap_area, contains, cross, dist, main_ring, norm, offset_region, offset_uniform,
+    raster_region, region_area, scale, signed_area, sub, union_all,
+};
+use crate::topo::{Topography, Void, clip_to_ground, void_below};
+
+fn invalid(msg: impl Into<String>) -> MineplanningError {
+    MineplanningError::InvalidInput(msg.into())
+}
+
+fn default_switchback_radius() -> f64 {
+    25.0
+}
+
+/// Haul ramp rule: exit pose, running width, gradient limit, turning radius, and
+/// switchbacks (plan azimuths about the floor centroid where the ramp reverses).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RampRule {
+    pub exit_point: [f64; 3],
+    pub exit_azimuth_deg: f64,
+    pub width_m: f64,
+    pub max_gradient: f64,
+    pub clockwise: bool,
+    pub single_lane_width_m: Option<f64>,
+    pub single_lane_benches: u32,
+    pub min_turn_radius_m: f64,
+    #[serde(default = "default_switchback_radius")]
+    pub switchback_radius_m: f64,
+    #[serde(default)]
+    pub switchback_graded: bool,
+    #[serde(default)]
+    pub switchback_azimuths_deg: Vec<f64>,
+}
+
+impl RampRule {
+    pub fn validate(&self) -> Result<(), MineplanningError> {
+        if !self.exit_point.iter().all(|v| v.is_finite()) || !self.exit_azimuth_deg.is_finite() {
+            return Err(invalid(
+                "ramp exit_point and exit_azimuth_deg must be finite",
+            ));
+        }
+        if !(self.width_m > 0.0 && self.width_m.is_finite()) {
+            return Err(invalid(format!(
+                "ramp width_m must be > 0; got {}",
+                self.width_m
+            )));
+        }
+        if !(self.max_gradient > 0.0 && self.max_gradient < 1.0) {
+            return Err(invalid(format!(
+                "ramp max_gradient must be in (0, 1); got {}",
+                self.max_gradient
+            )));
+        }
+        if let Some(w1) = self.single_lane_width_m
+            && !(w1 > 0.0 && w1 <= self.width_m)
+        {
+            return Err(invalid(format!(
+                "single_lane_width_m must be in (0, width_m]; got {w1}"
+            )));
+        }
+        if self.single_lane_benches > 0 && self.single_lane_width_m.is_none() {
+            return Err(invalid("single_lane_benches > 0 needs single_lane_width_m"));
+        }
+        if !(self.min_turn_radius_m > 0.5 * self.width_m && self.min_turn_radius_m.is_finite()) {
+            return Err(invalid(format!(
+                "min_turn_radius_m must exceed half the ramp width ({}); got {}",
+                0.5 * self.width_m,
+                self.min_turn_radius_m
+            )));
+        }
+        if !(self.switchback_radius_m > 0.5 * self.width_m && self.switchback_radius_m.is_finite())
+        {
+            return Err(invalid(format!(
+                "switchback_radius_m must exceed half the ramp width ({}); got {}",
+                0.5 * self.width_m,
+                self.switchback_radius_m
+            )));
+        }
+        if !self.switchback_azimuths_deg.is_empty()
+            && self.switchback_radius_m < self.min_turn_radius_m
+        {
+            return Err(invalid(format!(
+                "switchback_radius_m ({}) must be at least min_turn_radius_m ({})",
+                self.switchback_radius_m, self.min_turn_radius_m
+            )));
+        }
+        if self.switchback_azimuths_deg.iter().any(|a| !a.is_finite()) {
+            return Err(invalid("switchback_azimuths_deg must be finite"));
+        }
+        Ok(())
+    }
+
+    fn width_at(&self, level: u32, u: f64) -> f64 {
+        let w1 = self.single_lane_width_m.unwrap_or(self.width_m);
+        let n1 = self.single_lane_benches;
+        if level < n1 {
+            w1
+        } else if level == n1 && n1 > 0 {
+            w1 + (self.width_m - w1) * u
+        } else {
+            self.width_m
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StringKind {
+    Toe,
+    Crest,
+}
+
+impl StringKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Toe => "toe",
+            Self::Crest => "crest",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, MineplanningError> {
+        match text {
+            "toe" => Ok(Self::Toe),
+            "crest" => Ok(Self::Crest),
+            other => Err(invalid(format!(
+                "string kind {other:?} is not toe or crest"
+            ))),
+        }
+    }
+}
+
+/// Vertices of the main string of one bench moved to fixed plan positions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VertexPin {
+    pub bench: u32,
+    pub kind: StringKind,
+    pub indices: Vec<u32>,
+    pub coords: Vec<[f64; 2]>,
+}
+
+/// A face angle on one toe segment or a berm width on one crest segment of a
+/// bench's main string.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SegmentOverride {
+    pub bench: u32,
+    pub segment: u32,
+    pub face_angle_deg: Option<f64>,
+    pub berm_width_m: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PitDesignParams {
+    pub min_floor_width_m: f64,
+    pub smoothing_radius_m: f64,
+    pub arc_step_deg: f64,
+    pub ramps: Vec<RampRule>,
+    #[serde(default)]
+    pub topography: Option<Topography>,
+}
+
+impl PitDesignParams {
+    fn validate(&self) -> Result<(), MineplanningError> {
+        if !(self.min_floor_width_m > 0.0 && self.min_floor_width_m.is_finite()) {
+            return Err(invalid(format!(
+                "min_floor_width_m must be > 0; got {}",
+                self.min_floor_width_m
+            )));
+        }
+        if !(self.smoothing_radius_m >= 0.0 && self.smoothing_radius_m.is_finite()) {
+            return Err(invalid(format!(
+                "smoothing_radius_m must be >= 0; got {}",
+                self.smoothing_radius_m
+            )));
+        }
+        if !(self.arc_step_deg > 0.0 && self.arc_step_deg <= 45.0) {
+            return Err(invalid(format!(
+                "arc_step_deg must be in (0, 45]; got {}",
+                self.arc_step_deg
+            )));
+        }
+        for r in &self.ramps {
+            r.validate()?;
+        }
+        if let Some(t) = &self.topography {
+            Topography::new(t.vertices.clone(), t.triangles.clone())?;
+        }
+        Ok(())
+    }
+}
+
+/// Every input of one design except the block model and slope table, plus the
+/// resolved ramp anchor, so a replay rebuilds the same strings bit for bit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DesignRecipe {
+    pub version: u32,
+    pub n_blocks: u64,
+    pub shell: Vec<u64>,
+    pub params: PitDesignParams,
+    pub pins: Vec<VertexPin>,
+    pub overrides: Vec<SegmentOverride>,
+    pub ramp_anchor_rad: Option<f64>,
+    #[serde(default)]
+    pub ramp_anchors_rad: Vec<f64>,
+    pub steps: Vec<String>,
+}
+
+/// One horizontal toe or crest string with per-segment wall parameters
+/// (segment `i` runs from vertex `i` to vertex `i + 1`, closing at the end).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BenchString {
+    pub bench: u32,
+    pub elevation: f64,
+    pub kind: StringKind,
+    pub ring: u32,
+    pub coords: Vec<[f64; 2]>,
+    pub domain: Vec<i32>,
+    pub azimuth_deg: Vec<f64>,
+    pub offset_m: Vec<f64>,
+    pub pinned: Vec<bool>,
+}
+
+/// JSON has no infinity: serde writes it as null, read back here as infinity.
+fn inf_from_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::INFINITY))
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RampStation {
+    pub chainage: f64,
+    pub p: [f64; 3],
+    pub width: f64,
+    #[serde(deserialize_with = "inf_from_null")]
+    pub radius: f64,
+    pub left: [f64; 2],
+    pub right: [f64; 2],
+    pub level: u32,
+    pub centre_gradient: f64,
+    #[serde(deserialize_with = "inf_from_null")]
+    pub inside_gradient: f64,
+    #[serde(default)]
+    pub ramp: u32,
+    #[serde(default)]
+    pub switchback: bool,
+    #[serde(default)]
+    pub exit: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PitDesign {
+    pub floor_layer: u32,
+    pub bench_height: f64,
+    pub floor_elevation: f64,
+    pub n_benches: u32,
+    pub strings: Vec<BenchString>,
+    /// Toe and crest regions cut to where the ground stands above them (empty
+    /// without a topography).
+    pub clipped_strings: Vec<BenchString>,
+    pub ramp: Vec<RampStation>,
+    pub sections: Vec<Region>,
+    pub fractions: Vec<f64>,
+    pub fractions_no_ramp: Vec<f64>,
+    pub bench_of_block: Vec<i32>,
+    pub validation: ValidationReport,
+    pub recipe: DesignRecipe,
+    pub ramp_passes: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Seg {
+    domain: i32,
+    az: f64,
+    alpha: f64,
+    berm: f64,
+    min_berm: f64,
+    clamped: bool,
+}
+
+struct Ctx<'a> {
+    grid: &'a BlockGrid,
+    domain: &'a [i32],
+    slopes: &'a SlopeSectorTable,
+    h: f64,
+    floor_layer: u32,
+    n: u32,
+    floor: Region,
+    layers: Vec<Region>,
+    arc: f64,
+    floor_steps: Vec<String>,
+    topo: Option<&'a Topography>,
+    /// Ground at or above the toe elevation of bench k (index k = 0 ..= n).
+    ground: Vec<Region>,
+    /// Ground at or above the mid-height of bench k.
+    ground_mid: Vec<Region>,
+    centre: P2,
+}
+
+/// Maps a wavefront offset failure to a solver error.
+fn wf(r: Result<Region, String>) -> Result<Region, MineplanningError> {
+    r.map_err(|message| MineplanningError::SolverError {
+        solver: "wavefront offset",
+        message,
+    })
+}
+
+fn smooth(
+    region: &Region,
+    r_open: f64,
+    r_close: f64,
+    arc: f64,
+) -> Result<Region, MineplanningError> {
+    let mut r = region.clone();
+    if r_open > 0.0 {
+        r = wf(offset_uniform(&r, -r_open, Join::Round, arc))?;
+        if r.is_empty() {
+            return Ok(r);
+        }
+        r = wf(offset_uniform(&r, r_open, Join::Round, arc))?;
+    }
+    if r_close > 0.0 && !r.is_empty() {
+        r = wf(offset_uniform(&r, r_close, Join::Round, arc))?;
+        r = wf(offset_uniform(&r, -r_close, Join::Round, arc))?;
+    }
+    Ok(r)
+}
+
+fn layer_mask(grid: &BlockGrid, shell: &[bool], iz: u32) -> Vec<bool> {
+    let (nx, ny) = (grid.nx() as usize, grid.ny() as usize);
+    let mut m = vec![false; nx * ny];
+    for iy in 0..ny {
+        for ix in 0..nx {
+            if let Some(node) = grid.node_at(ix as i32, iy as i32, iz as i32)
+                && shell[node as usize]
+            {
+                m[iy * nx + ix] = true;
+            }
+        }
+    }
+    m
+}
+
+fn context<'a>(
+    grid: &'a BlockGrid,
+    domain: &'a [i32],
+    shell: &[bool],
+    slopes: &'a SlopeSectorTable,
+    params: &'a PitDesignParams,
+) -> Result<Ctx<'a>, MineplanningError> {
+    params.validate()?;
+    let n = grid.n_blocks();
+    if domain.len() != n || shell.len() != n {
+        return Err(invalid(format!(
+            "domain and shell need one value per block ({n}); got {} and {}",
+            domain.len(),
+            shell.len()
+        )));
+    }
+    if grid.rotation.iter().any(|&r| r != 0.0) {
+        return Err(invalid("design_pit needs an unrotated block model"));
+    }
+    let mut layers_with: Vec<bool> = vec![false; grid.nz() as usize];
+    for (node, &s) in shell.iter().enumerate() {
+        if s {
+            layers_with[grid.ijk_of_node(node).2 as usize] = true;
+        }
+    }
+    let Some(lo) = layers_with.iter().position(|&b| b) else {
+        return Err(invalid("the target shell holds no blocks"));
+    };
+    let hi = layers_with.iter().rposition(|&b| b).unwrap();
+    let arc = params.arc_step_deg.to_radians();
+    let r_open = (0.5 * params.min_floor_width_m).max(params.smoothing_radius_m);
+    let r_close = params.smoothing_radius_m;
+    let origin = [grid.origin[0], grid.origin[1]];
+    let cell = [grid.size[0], grid.size[1]];
+    let (nx, ny) = (grid.nx() as usize, grid.ny() as usize);
+    let mut floor_layer = None;
+    let mut floor = Vec::new();
+    let mut steps = Vec::new();
+    for iz in lo..=hi {
+        let raw = raster_region(&layer_mask(grid, shell, iz as u32), nx, ny, origin, cell);
+        if raw.is_empty() {
+            continue;
+        }
+        let f = smooth(&raw, r_open, r_close, arc)?;
+        if !f.is_empty() {
+            steps.push(format!(
+                "FloorOpen(layer={iz}, open_radius_m={r_open}, close_radius_m={r_close})"
+            ));
+            floor_layer = Some(iz as u32);
+            floor = f;
+            break;
+        }
+        steps.push(format!("FloorTooNarrow(layer={iz})"));
+    }
+    let Some(floor_layer) = floor_layer else {
+        return Err(MineplanningError::SolverError {
+            solver: "design_pit",
+            message: format!(
+                "no shell bench footprint is at least min_floor_width_m = {} wide",
+                params.min_floor_width_m
+            ),
+        });
+    };
+    let topo = params.topography.as_ref();
+    // With a topography the walls continue above the shell until they daylight.
+    let nb = match topo {
+        Some(_) => grid.nz() - floor_layer,
+        None => hi as u32 - floor_layer + 1,
+    };
+    let mut layers = vec![Vec::new(); nb as usize];
+    for k in 1..nb {
+        let raw = raster_region(
+            &layer_mask(grid, shell, floor_layer + k),
+            nx,
+            ny,
+            origin,
+            cell,
+        );
+        if !raw.is_empty() {
+            layers[k as usize] = smooth(&raw, r_open, r_close, arc)?;
+        }
+    }
+    let h = grid.size[2];
+    let zk = |k: u32| grid.origin[2] + f64::from(floor_layer + k) * h;
+    let (mut ground, mut ground_mid) = (Vec::new(), Vec::new());
+    if let Some(t) = topo {
+        let (w, d) = (
+            f64::from(grid.nx()) * grid.size[0],
+            f64::from(grid.ny()) * grid.size[1],
+        );
+        let m = w.max(d);
+        let bb = [
+            origin[0] - m,
+            origin[1] - m,
+            origin[0] + w + m,
+            origin[1] + d + m,
+        ];
+        for k in 0..=nb {
+            ground.push(t.ground_at_or_above(zk(k), Some(bb)));
+            if k < nb {
+                ground_mid.push(t.ground_at_or_above(zk(k) + 0.5 * h, Some(bb)));
+            }
+        }
+    }
+    let centre = main_ring(&floor).map(|r| centroid(r)).unwrap_or([0.0, 0.0]);
+    Ok(Ctx {
+        grid,
+        domain,
+        slopes,
+        h,
+        floor_layer,
+        n: nb,
+        floor,
+        layers,
+        arc,
+        floor_steps: steps,
+        topo,
+        ground,
+        ground_mid,
+        centre,
+    })
+}
+
+impl Ctx<'_> {
+    fn z(&self, k: u32) -> f64 {
+        self.grid.origin[2] + f64::from(self.floor_layer + k) * self.h
+    }
+
+    fn domain_at(&self, p: P2, layer: u32) -> Result<i32, MineplanningError> {
+        let g = self.grid;
+        let ix = ((p[0] - g.origin[0]) / g.size[0])
+            .floor()
+            .clamp(0.0, f64::from(g.nx() - 1));
+        let iy = ((p[1] - g.origin[1]) / g.size[1])
+            .floor()
+            .clamp(0.0, f64::from(g.ny() - 1));
+        let d = g
+            .node_at(ix as i32, iy as i32, layer as i32)
+            .map(|node| self.domain[node as usize])
+            .unwrap_or(-1);
+        if d < 0 {
+            return Err(invalid(format!(
+                "no geotechnical domain at ({:.3}, {:.3}) on block layer {layer}; the wall needs a domain code there",
+                p[0], p[1]
+            )));
+        }
+        Ok(d)
+    }
+
+    fn seg(&self, domain: i32, t: P2) -> Result<Seg, MineplanningError> {
+        let az = t[1].atan2(-t[0]).to_degrees().rem_euclid(360.0);
+        let (alpha, h, berm, clamped) = self.slopes.face_parameters(domain, az)?;
+        if (h - self.h).abs() > 1e-9 * self.h.max(1.0) {
+            return Err(invalid(format!(
+                "domain {domain} has bench height {h} m at azimuth {az:.1}; the block height is {} m",
+                self.h
+            )));
+        }
+        let min_berm = self.slopes.min_berm_width(domain, az)?;
+        Ok(Seg {
+            domain,
+            az,
+            alpha,
+            berm,
+            min_berm,
+            clamped,
+        })
+    }
+
+    /// Splits each ring where the wall-rock domain changes and looks up the wall
+    /// parameters of every segment (with `split = false` only the lookups).
+    fn wall(
+        &self,
+        region: &Region,
+        layer: u32,
+        split: bool,
+    ) -> Result<(Region, Vec<Vec<Seg>>), MineplanningError> {
+        let g = self.grid;
+        let eps = 0.25 * g.size[0].min(g.size[1]);
+        let mut out_r = Vec::with_capacity(region.len());
+        let mut out_s = Vec::with_capacity(region.len());
+        for ring in region {
+            let n = ring.len();
+            let mut pts = Vec::with_capacity(n);
+            let mut doms = Vec::with_capacity(n);
+            for i in 0..n {
+                let (a, b) = (ring[i], ring[(i + 1) % n]);
+                let t = sub(b, a);
+                let l = norm(t);
+                let nr = [t[1] / l, -t[0] / l];
+                let sa = add(a, scale(nr, eps));
+                let sb = add(b, scale(nr, eps));
+                let mut ts = vec![0.0, 1.0];
+                if split {
+                    for axis in 0..2 {
+                        let (o, c) = (g.origin[axis], g.size[axis]);
+                        let (u0, u1) = (sa[axis], sb[axis]);
+                        if (u1 - u0).abs() < 1e-12 {
+                            continue;
+                        }
+                        let (lo, hi) = (u0.min(u1), u0.max(u1));
+                        let mut kk = ((lo - o) / c).ceil();
+                        while o + kk * c < hi {
+                            let tt = (o + kk * c - u0) / (u1 - u0);
+                            if tt > 1e-9 && tt < 1.0 - 1e-9 {
+                                ts.push(tt);
+                            }
+                            kk += 1.0;
+                        }
+                    }
+                    ts.sort_by(f64::total_cmp);
+                }
+                let mut last_dom = None;
+                for w in ts.windows(2) {
+                    let tm = 0.5 * (w[0] + w[1]);
+                    let d = self.domain_at(add(sa, scale(sub(sb, sa), tm)), layer)?;
+                    if last_dom != Some(d) {
+                        pts.push(add(a, scale(t, w[0])));
+                        doms.push(d);
+                        last_dom = Some(d);
+                    }
+                }
+            }
+            let m = pts.len();
+            let mut segs = Vec::with_capacity(m);
+            // Wall azimuth from the chord one block either side of the segment
+            // midpoint, so a block staircase reads as its mean direction rather
+            // than alternating between the sectors of its two step directions.
+            let path = RingPath::new(&pts);
+            let span = g.size[0].max(g.size[1]);
+            for i in 0..m {
+                let own = sub(pts[(i + 1) % m], pts[i]);
+                let l = norm(own);
+                let mut t = own;
+                if l < 2.0 * span && path.length > 4.0 * span {
+                    let s = path.cum[i] + 0.5 * l;
+                    let chord = sub(path.at(s + span), path.at(s - span));
+                    if norm(chord) > 1e-9 * span {
+                        t = chord;
+                    }
+                }
+                segs.push(self.seg(doms[i], t)?);
+            }
+            out_r.push(pts);
+            out_s.push(segs);
+        }
+        Ok((out_r, out_s))
+    }
+}
+
+struct Level {
+    toe: Region,
+    toe_segs: Vec<Vec<Seg>>,
+    toe_pinned: Vec<bool>,
+    crest: Region,
+    crest_segs: Vec<Vec<Seg>>,
+    crest_pinned: Vec<bool>,
+}
+
+struct Built {
+    levels: Vec<Level>,
+    ramp: Vec<RampStation>,
+    /// Stations of each ramp, in ramp order.
+    ramp_sets: Vec<Vec<RampStation>>,
+    /// In-pit end of each ramp (before any exit connector) and the guide it ran on.
+    ramp_ends: Vec<RampEnd>,
+    top_strip: Region,
+    top_crest_raw: Region,
+    steps: Vec<String>,
+}
+
+#[derive(Clone)]
+struct RampEnd {
+    end: P2,
+    dir: f64,
+    guide: Option<RingPath>,
+    unreached_switchbacks: Vec<f64>,
+    reached_ground: bool,
+    /// Integrated end heading (azimuth) of the exit connector.
+    exit_heading: Option<f64>,
+    /// Plan length of the exit connector.
+    exit_length: Option<f64>,
+}
+
+fn apply_pins(
+    region: &mut Region,
+    pinned: &mut Vec<bool>,
+    pins: &[VertexPin],
+    bench: u32,
+    kind: StringKind,
+) -> Result<bool, MineplanningError> {
+    let mut any = false;
+    for pin in pins.iter().filter(|p| p.bench == bench && p.kind == kind) {
+        let Some(ring) = region.first_mut() else {
+            return Err(invalid(format!(
+                "bench {bench} has no {} string to pin",
+                kind.as_str()
+            )));
+        };
+        if pinned.len() != ring.len() {
+            pinned.resize(ring.len(), false);
+        }
+        for (&i, &c) in pin.indices.iter().zip(&pin.coords) {
+            let i = i as usize;
+            if i >= ring.len() {
+                return Err(invalid(format!(
+                    "pin vertex {i} is outside the {} string of bench {bench} ({} vertices)",
+                    kind.as_str(),
+                    ring.len()
+                )));
+            }
+            ring[i] = c;
+            pinned[i] = true;
+            any = true;
+        }
+    }
+    Ok(any)
+}
+
+fn apply_overrides(
+    segs: &mut [Vec<Seg>],
+    overrides: &[SegmentOverride],
+    bench: u32,
+    kind: StringKind,
+) -> Result<(), MineplanningError> {
+    for o in overrides.iter().filter(|o| o.bench == bench) {
+        let value = match kind {
+            StringKind::Toe => o.face_angle_deg,
+            StringKind::Crest => o.berm_width_m,
+        };
+        let Some(v) = value else { continue };
+        let Some(main) = segs.first_mut() else {
+            return Err(invalid(format!("bench {bench} has no string to override")));
+        };
+        let j = o.segment as usize;
+        if j >= main.len() {
+            return Err(invalid(format!(
+                "override segment {j} is outside the {} string of bench {bench} ({} segments)",
+                kind.as_str(),
+                main.len()
+            )));
+        }
+        match kind {
+            StringKind::Toe => {
+                if !(v > 0.0 && v < 90.0) {
+                    return Err(invalid(format!(
+                        "face_angle_deg must be in (0, 90); got {v}"
+                    )));
+                }
+                main[j].alpha = v;
+            }
+            StringKind::Crest => {
+                if !(v >= 0.0 && v.is_finite()) {
+                    return Err(invalid(format!("berm_width_m must be >= 0; got {v}")));
+                }
+                main[j].berm = v;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn face_dists(h: f64, segs: &[Vec<Seg>], factor: f64) -> Vec<Vec<f64>> {
+    segs.iter()
+        .map(|r| {
+            r.iter()
+                .map(|s| factor * h / s.alpha.to_radians().tan())
+                .collect()
+        })
+        .collect()
+}
+
+fn berm_dists(segs: &[Vec<Seg>]) -> Vec<Vec<f64>> {
+    segs.iter()
+        .map(|r| r.iter().map(|s| s.berm).collect())
+        .collect()
+}
+
+/// One bench run of the ramp: stations blend from guide ring `a` (start, `u = 0`)
+/// to guide ring `b` (end, `u = 1`) while the road climbs one bench height.
+struct Run {
+    p: Vec<P2>,
+    width: Vec<f64>,
+    left: Vec<P2>,
+    right: Vec<P2>,
+    z: Vec<f64>,
+}
+
+/// Binomial smoothing passes on the raw centreline of each run (ends fixed).
+const SMOOTH_PASSES: usize = 24;
+
+fn smooth_open(p: &mut [P2], passes: usize) {
+    let n = p.len();
+    for _ in 0..passes {
+        let prev = p.to_vec();
+        for i in 1..n.saturating_sub(1) {
+            p[i] = [
+                0.25 * prev[i - 1][0] + 0.5 * prev[i][0] + 0.25 * prev[i + 1][0],
+                0.25 * prev[i - 1][1] + 0.5 * prev[i][1] + 0.25 * prev[i + 1][1],
+            ];
+        }
+    }
+}
+
+fn unit(v: P2) -> P2 {
+    let l = norm(v);
+    if l > 0.0 {
+        [v[0] / l, v[1] / l]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+fn run_geometry(
+    a: &RingPath,
+    b: &RingPath,
+    start: f64,
+    dir: f64,
+    len: f64,
+    stations: usize,
+    widths: &dyn Fn(f64) -> f64,
+    t0: Option<P2>,
+    radius: f64,
+    hist: &[P2],
+) -> (Run, f64) {
+    let mut p = Vec::with_capacity(stations + 1);
+    let mut width = Vec::with_capacity(stations + 1);
+    for j in 0..=stations {
+        let u = j as f64 / stations as f64;
+        let pa = a.at(start + dir * len * u);
+        let pb = b.project(pa).1;
+        p.push(add(pa, scale(sub(pb, pa), u)));
+        width.push(widths(u));
+    }
+    smooth_open(&mut p, SMOOTH_PASSES);
+    if let Some(t) = t0 {
+        lead_in(&mut p, t, radius);
+    }
+    hold_radius(&mut p, hist, radius);
+    let n = p.len();
+    let mut left = Vec::with_capacity(n);
+    let mut right = Vec::with_capacity(n);
+    for j in 0..n {
+        // The first station reuses the previous run's end tangent, so both runs
+        // put identical road-edge points on the shared station.
+        let t = match (j, t0) {
+            (0, Some(t)) => t,
+            _ => unit(sub(p[(j + 1).min(n - 1)], p[j.saturating_sub(1)])),
+        };
+        let nl = [-t[1], t[0]];
+        left.push(add(p[j], scale(nl, 0.5 * width[j])));
+        right.push(add(p[j], scale(nl, -0.5 * width[j])));
+    }
+    // Climb per station is the shortest of the two road-edge steps and the
+    // centreline step, so no window of either edge or the centreline is steeper
+    // than the run's gradient.
+    let mut short = 0.0;
+    let mut steps = Vec::with_capacity(n);
+    for j in 0..n - 1 {
+        let m = dist(left[j + 1], left[j])
+            .min(dist(right[j + 1], right[j]))
+            .min(dist(p[j + 1], p[j]));
+        steps.push(m);
+        short += m;
+    }
+    let run = Run {
+        p,
+        width,
+        left,
+        right,
+        z: steps,
+    };
+    (run, short)
+}
+
+/// Bends the start of a run onto the incoming tangent `t`: the stations follow
+/// `raw + w (line - raw)`, with `line` the straight continuation of `t` and `w` a
+/// smoothstep falling from 1 to 0 over a lead length that keeps the extra
+/// curvature (at most `1.5 theta / lead` for a heading change `theta`) within
+/// `1 / radius`.
+fn lead_in(p: &mut [P2], t: P2, radius: f64) {
+    let n = p.len();
+    if n < 3 || norm(t) < 1e-12 {
+        return;
+    }
+    let mut s = vec![0.0; n];
+    for j in 1..n {
+        s[j] = s[j - 1] + dist(p[j], p[j - 1]);
+    }
+    let total = s[n - 1];
+    let ahead = p
+        .iter()
+        .zip(&s)
+        .find(|(_, sj)| **sj >= 2.0)
+        .map_or(p[n - 1], |(q, _)| *q);
+    let raw = unit(sub(ahead, p[0]));
+    let theta = cross(t, raw).atan2(t[0] * raw[0] + t[1] * raw[1]).abs();
+    if theta < 1e-9 {
+        return;
+    }
+    let lead = (3.0 * theta * radius + 2.0).min(0.45 * total);
+    let p0 = p[0];
+    for j in 1..n {
+        let u = s[j] / lead;
+        if u >= 1.0 {
+            break;
+        }
+        let w = 1.0 - u * u * (3.0 - 2.0 * u);
+        let line = add(p0, scale(t, s[j]));
+        p[j] = add(p[j], scale(sub(line, p[j]), w));
+    }
+}
+
+/// Relaxes the interior stations of a run (both ends fixed) where the turning
+/// radius measured as the validator does (circumradius over `WINDOW` stations
+/// either side, reaching back into the previous stations `hist`) falls below
+/// `radius`. Each pass moves the stations of a tight window towards their
+/// neighbours' mean by a weight that grows from 0 with the radius deficit, so the
+/// stations (and the run length and end) move continuously with the input.
+fn hold_radius(p: &mut [P2], hist: &[P2], radius: f64) {
+    const PASSES: usize = 1500;
+    let n = p.len();
+    if n < 3 {
+        return;
+    }
+    let h = hist.len();
+    // The next run leaves along the end tangent, so `WINDOW` stations continue the
+    // end straight (rebuilt every pass, never moved) to measure the last windows.
+    let mut q: Vec<P2> = hist.iter().copied().chain(p.iter().copied()).collect();
+    let e = q.len();
+    q.extend(std::iter::repeat_n([0.0, 0.0], WINDOW));
+    let m = q.len();
+    let extend = |q: &mut [P2]| {
+        let step = sub(q[e - 1], q[e - 2]);
+        for k in 0..WINDOW {
+            q[e + k] = add(q[e - 1], scale(step, (k + 1) as f64));
+        }
+    };
+    let target = radius * 1.005;
+    let band = 0.02 * radius;
+    let mut weight = vec![0.0f64; m];
+    for _ in 0..PASSES {
+        extend(&mut q);
+        weight.iter_mut().for_each(|v| *v = 0.0);
+        let mut tight = false;
+        for c in WINDOW..m.saturating_sub(WINDOW) {
+            if c + WINDOW <= h {
+                continue;
+            }
+            let r = circumradius(q[c - WINDOW], q[c], q[c + WINDOW]);
+            if r >= target {
+                continue;
+            }
+            tight = true;
+            let w = ((target - r) / band).min(1.0);
+            for v in &mut weight[(c - WINDOW).max(h + 1)..(c + WINDOW + 1).min(e - 1)] {
+                *v = v.max(w);
+            }
+        }
+        if !tight {
+            break;
+        }
+        let prev = q.clone();
+        for i in h + 1..e - 1 {
+            let w = 0.5 * weight[i];
+            if w > 0.0 {
+                let mid = scale(add(prev[i - 1], prev[i + 1]), 0.5);
+                q[i] = add(prev[i], scale(sub(mid, prev[i]), w));
+            }
+        }
+    }
+    p.copy_from_slice(&q[h..e]);
+}
+
+/// Plan length along `a` whose shortest edge measure is `h / g`, then the
+/// stations of that run with elevations that climb exactly `h`.
+fn ramp_run(
+    a: &RingPath,
+    b: &RingPath,
+    start: f64,
+    dir: f64,
+    h: f64,
+    g: f64,
+    z0: f64,
+    widths: &dyn Fn(f64) -> f64,
+    t0: Option<P2>,
+    radius: f64,
+    hist: &[P2],
+) -> Run {
+    // One percent of margin keeps every window strictly below the limit.
+    let target = 1.01 * h / g;
+    let need = h / g;
+    let stations = (target.ceil() as usize).max(8);
+    let short_of = |l: f64| run_geometry(a, b, start, dir, l, stations, widths, t0, radius, hist).1;
+    // Evaluated (length, short) pairs; the chosen length is the one closest to the
+    // target among those whose short measure reaches `h / g`.
+    let mut seen: Vec<(f64, f64)> = Vec::new();
+    let mut l0 = target;
+    let s0 = short_of(l0);
+    seen.push((l0, s0));
+    let mut f0 = s0 - target;
+    let mut l1 = if s0 > 0.0 { l0 * target / s0 } else { 2.0 * l0 };
+    for _ in 0..16 {
+        let s1 = short_of(l1);
+        seen.push((l1, s1));
+        let f1 = s1 - target;
+        if f1.abs() <= 1e-10 * target {
+            break;
+        }
+        let denom = f1 - f0;
+        let next = if denom.abs() > 1e-300 {
+            l1 - f1 * (l1 - l0) / denom
+        } else {
+            l1 * target / s1.max(1e-9)
+        };
+        l0 = l1;
+        f0 = f1;
+        l1 = next.clamp(0.25 * target, 4.0 * target + a.length);
+    }
+    let pick = |seen: &[(f64, f64)]| {
+        seen.iter()
+            .filter(|(_, s)| *s >= need)
+            .min_by(|x, y| (x.1 - target).abs().total_cmp(&(y.1 - target).abs()))
+            .copied()
+    };
+    if pick(&seen).is_none_or(|(_, s)| s - target > 0.005 * target) {
+        // The secant stalled (the short measure is not smooth in the length where
+        // the radius hold kicks in): bisect between the longest length that falls
+        // short and the shortest that reaches the target.
+        let mut lo = seen
+            .iter()
+            .filter(|(_, s)| *s < target)
+            .map(|p| p.0)
+            .fold(0.0f64, f64::max);
+        let mut hi = seen
+            .iter()
+            .filter(|(_, s)| *s >= target)
+            .map(|p| p.0)
+            .fold(f64::INFINITY, f64::min);
+        let cap = 4.0 * target + a.length;
+        while !hi.is_finite() {
+            let l = (2.0 * lo.max(target)).min(cap);
+            let s = short_of(l);
+            seen.push((l, s));
+            if s >= target || l >= cap {
+                hi = l;
+            } else {
+                lo = l;
+            }
+        }
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            let s = short_of(mid);
+            seen.push((mid, s));
+            if s >= target {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+            if hi - lo <= 1e-9 * target {
+                break;
+            }
+        }
+    }
+    let l_best = pick(&seen).map_or_else(
+        || {
+            seen.iter()
+                .max_by(|x, y| x.1.total_cmp(&y.1))
+                .map_or(target, |p| p.0)
+        },
+        |p| p.0,
+    );
+    let (mut run, short) =
+        run_geometry(a, b, start, dir, l_best, stations, widths, t0, radius, hist);
+    let g_eff = if short > 0.0 {
+        h / short
+    } else {
+        f64::INFINITY
+    };
+    let mut z = Vec::with_capacity(run.p.len());
+    z.push(z0);
+    let mut acc = 0.0;
+    let last = run.z.len();
+    for (j, step) in run.z.iter().enumerate() {
+        acc += step;
+        z.push(if j + 1 == last {
+            z0 + h
+        } else {
+            z0 + g_eff * acc
+        });
+    }
+    run.z = z;
+    run
+}
+
+fn strip_region(run: &Run) -> Region {
+    let mut ring: Ring = run.left.clone();
+    ring.extend(run.right.iter().rev().copied());
+    let ring = if signed_area(&ring) < 0.0 {
+        ring.into_iter().rev().collect()
+    } else {
+        ring
+    };
+    union_all(&[ring])
+}
+
+fn centroid(ring: &[P2]) -> P2 {
+    let n = ring.len();
+    let o = ring[0];
+    let (mut cx, mut cy, mut a2) = (0.0, 0.0, 0.0);
+    for i in 0..n {
+        let p = sub(ring[i], o);
+        let q = sub(ring[(i + 1) % n], o);
+        let c = cross(p, q);
+        a2 += c;
+        cx += (p[0] + q[0]) * c;
+        cy += (p[1] + q[1]) * c;
+    }
+    if a2.abs() < 1e-300 {
+        return o;
+    }
+    [o[0] + cx / (3.0 * a2), o[1] + cy / (3.0 * a2)]
+}
+
+fn guide(region: &Region, d: f64, arc: f64, what: &str) -> Result<RingPath, MineplanningError> {
+    let off = wf(offset_uniform(region, d, Join::Round, arc))?;
+    main_ring(&off)
+        .map(|r| RingPath::new(r))
+        .ok_or_else(|| MineplanningError::SolverError {
+            solver: "design_pit",
+            message: format!("the ramp guide ring vanished: {what}"),
+        })
+}
+
+struct RampState<'r> {
+    rule: &'r RampRule,
+    id: u32,
+    anchor: f64,
+    prev_guide: Option<RingPath>,
+    pos: Option<f64>,
+    prev_tan: Option<P2>,
+    dir: f64,
+    /// Start elevation of the next leg when a graded switchback climbed.
+    z_start: Option<f64>,
+    pending_az: Vec<f64>,
+    stations: Vec<RampStation>,
+    reached_ground: bool,
+}
+
+impl RampState<'_> {
+    /// Appends stations; the first point is shared with the previous run and skipped.
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        p: &[P2],
+        z: &[f64],
+        width: &[f64],
+        left: &[P2],
+        right: &[P2],
+        level: u32,
+        switchback: bool,
+        exit: bool,
+    ) {
+        let skip = usize::from(!self.stations.is_empty());
+        let mut last_p = self.stations.last().map(|s| [s.p[0], s.p[1]]);
+        let mut chain = self.stations.last().map_or(0.0, |s| s.chainage);
+        for j in skip..p.len() {
+            if let Some(lp) = last_p {
+                chain += dist(lp, p[j]);
+            }
+            last_p = Some(p[j]);
+            self.stations.push(RampStation {
+                chainage: chain,
+                p: [p[j][0], p[j][1], z[j]],
+                width: width[j],
+                radius: f64::INFINITY,
+                left: left[j],
+                right: right[j],
+                level,
+                centre_gradient: 0.0,
+                inside_gradient: 0.0,
+                ramp: self.id,
+                switchback,
+                exit,
+            });
+        }
+    }
+
+    fn end(&self) -> P2 {
+        let s = self.stations.last().expect("a ramp leg has stations");
+        [s.p[0], s.p[1]]
+    }
+}
+
+/// Cuts a run at the first station that reaches the ground, interpolating the
+/// crossing; returns whether it reached the ground.
+fn truncate_at_ground(run: &mut Run, topo: &Topography) -> bool {
+    let gap = |p: P2, z: f64| topo.height(p).map_or(f64::NEG_INFINITY, |g| g - z);
+    let n = run.p.len();
+    let mut prev = gap(run.p[0], run.z[0]);
+    for j in 1..n {
+        let cur = gap(run.p[j], run.z[j]);
+        if cur <= 0.0 {
+            let f = if prev.is_finite() && cur.is_finite() && prev > cur {
+                (prev / (prev - cur)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let p = add(run.p[j - 1], scale(sub(run.p[j], run.p[j - 1]), f));
+            let z = run.z[j - 1] + f * (run.z[j] - run.z[j - 1]);
+            let w = run.width[j - 1] + f * (run.width[j] - run.width[j - 1]);
+            // Road edges along the interpolated normal keep the full width at the cut
+            // and step by about `f` of their own step, like the elevation.
+            let normal = |k: usize| unit(sub(run.left[k], run.right[k]));
+            let nl = unit(add(scale(normal(j - 1), 1.0 - f), scale(normal(j), f)));
+            let (l, r) = (add(p, scale(nl, 0.5 * w)), add(p, scale(nl, -0.5 * w)));
+            run.p.truncate(j);
+            run.left.truncate(j);
+            run.right.truncate(j);
+            run.z.truncate(j);
+            run.width.truncate(j);
+            run.p.push(p);
+            run.left.push(l);
+            run.right.push(r);
+            run.z.push(z);
+            run.width.push(w);
+            return true;
+        }
+        prev = cur;
+    }
+    false
+}
+
+/// Stations every metre along a planar Dubins path, with road edges and
+/// elevations: flat at `z0`, or climbing `g` times the shortest of the
+/// two edge steps and the centreline step.
+fn dubins_run(
+    start: [f64; 4],
+    end: [f64; 4],
+    radius: f64,
+    width: f64,
+    g: Option<f64>,
+) -> (Run, f64) {
+    let word = shortest_planar(start, end, radius);
+    let line = Centreline {
+        start,
+        segments: word.segments(0.0, 0.0),
+    };
+    let end_psi = line.end().1;
+    let mut states = line.sample(1.0);
+    // A near-zero last segment leaves a sample next to the end; drop it so no
+    // station pair is too short to measure a radius on.
+    let k = states.len();
+    let (a, b) = (states[k - 1].p, states[k.saturating_sub(2)].p);
+    if k >= 3 && dist([a[0], a[1]], [b[0], b[1]]) < 1e-3 {
+        states.remove(k - 2);
+    }
+    let n = states.len();
+    let mut run = Run {
+        p: Vec::with_capacity(n),
+        width: vec![width; n],
+        left: Vec::with_capacity(n),
+        right: Vec::with_capacity(n),
+        z: Vec::with_capacity(n),
+    };
+    for st in &states {
+        let p = [st.p[0], st.p[1]];
+        let nl = [-st.psi.sin(), st.psi.cos()];
+        run.p.push(p);
+        run.left.push(add(p, scale(nl, 0.5 * width)));
+        run.right.push(add(p, scale(nl, -0.5 * width)));
+    }
+    let mut z = start[2];
+    run.z.push(z);
+    for j in 1..n {
+        if let Some(g) = g {
+            let m = dist(run.left[j], run.left[j - 1])
+                .min(dist(run.right[j], run.right[j - 1]))
+                .min(dist(run.p[j], run.p[j - 1]));
+            z += g * m;
+        }
+        run.z.push(z);
+    }
+    (run, end_psi)
+}
+
+fn angle_about(c: P2, p: P2) -> f64 {
+    let d = sub(p, c);
+    d[1].atan2(d[0])
+}
+
+/// Signed plan sweep (in the travel direction) of a run about `c`.
+fn sweep(c: P2, pts: &[P2], dir: f64) -> f64 {
+    let mut total = 0.0;
+    for w in pts.windows(2) {
+        total += wrap(angle_about(c, w[1]) - angle_about(c, w[0]));
+    }
+    dir * total
+}
+
+/// Point on `guide` (with its travel heading) whose flat Dubins connector to
+/// the exit pose is shortest within 2 m either side, searched every metre within a
+/// turning-circle reach of the exit's projection; returns the point and that length.
+fn exit_target(guide: &RingPath, dir: f64, rule: &RampRule, z: f64) -> (P2, f64) {
+    let exit = [rule.exit_point[0], rule.exit_point[1]];
+    let end = [exit[0], exit[1], z, rule.exit_azimuth_deg];
+    let s0 = guide.project(exit).0;
+    let reach = (4.0 * rule.min_turn_radius_m + 2.0 * rule.width_m).min(0.5 * guide.length);
+    let m = reach.ceil() as i64;
+    let point = |s: f64| {
+        let p = guide.at(s);
+        let t = sub(guide.at(s + 0.5 * dir), guide.at(s - 0.5 * dir));
+        if norm(t) < 1e-12 {
+            return f64::INFINITY;
+        }
+        let az = azimuth_of(t[1].atan2(t[0]));
+        shortest_planar([p[0], p[1], z, az], end, rule.min_turn_radius_m).length()
+    };
+    // The shortest connector jumps to a loop just past the best point, and a ramp end
+    // lands only near its target, so each point is scored by the longest connector
+    // within 2 m either side of it.
+    let cost = |s: f64| {
+        (-2..=2)
+            .map(|k| point(s + dir * f64::from(k)))
+            .fold(0.0f64, f64::max)
+    };
+    let mut best = (f64::INFINITY, s0);
+    for i in -m..=m {
+        let s = s0 + i as f64;
+        let len = cost(s);
+        if len < best.0 {
+            best = (len, s);
+        }
+    }
+    // Golden-section refinement within a metre either side, so the target moves
+    // continuously with the guide.
+    let phi = 0.5 * (5f64.sqrt() - 1.0);
+    let (mut a, mut b) = (best.1 - 1.0, best.1 + 1.0);
+    let (mut c, mut d) = (b - phi * (b - a), a + phi * (b - a));
+    let (mut fc, mut fd) = (cost(c), cost(d));
+    for _ in 0..40 {
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - phi * (b - a);
+            fc = cost(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + phi * (b - a);
+            fd = cost(d);
+        }
+    }
+    let s = 0.5 * (a + b);
+    let len = cost(s);
+    if len <= best.0 {
+        (guide.at(s), len)
+    } else {
+        (guide.at(best.1), best.0)
+    }
+}
+
+fn build(
+    ctx: &Ctx,
+    pins: &[VertexPin],
+    overrides: &[SegmentOverride],
+    ramps: &[(&RampRule, f64)],
+) -> Result<Built, MineplanningError> {
+    let n = ctx.n;
+    let h = ctx.h;
+    let arc = ctx.arc;
+    let mut steps = ctx.floor_steps.clone();
+    let mut levels: Vec<Level> = Vec::with_capacity(n as usize);
+    let mut pending_strip: Region = Vec::new();
+    let mut top_strip: Region = Vec::new();
+    let mut top_crest_raw: Region = Vec::new();
+    let mut states: Vec<RampState> = ramps
+        .iter()
+        .enumerate()
+        .map(|(i, &(rule, anchor))| RampState {
+            rule,
+            id: i as u32,
+            anchor,
+            prev_guide: None,
+            pos: None,
+            prev_tan: None,
+            dir: if rule.clockwise { -1.0 } else { 1.0 },
+            z_start: None,
+            pending_az: rule.switchback_azimuths_deg.clone(),
+            stations: Vec::new(),
+            reached_ground: false,
+        })
+        .collect();
+    for k in 0..n {
+        let layer = ctx.floor_layer + k;
+        let raw_toe = if k == 0 {
+            ctx.floor.clone()
+        } else {
+            let prev = &levels[k as usize - 1];
+            let berm = wf(offset_region(
+                &prev.crest,
+                &berm_dists(&prev.crest_segs),
+                true,
+                Join::Round,
+                arc,
+            ))?;
+            steps.push(format!("BermOffset(bench={k})"));
+            let mut parts: Vec<Ring> = berm;
+            parts.extend(ctx.layers[k as usize].iter().cloned());
+            if !pending_strip.is_empty() {
+                parts.append(&mut pending_strip);
+                steps.push(format!("RampCut(bench={k})"));
+            }
+            union_all(&parts)
+        };
+        if raw_toe.is_empty() {
+            return Err(MineplanningError::SolverError {
+                solver: "design_pit",
+                message: format!("bench {k} toe vanished"),
+            });
+        }
+        let (mut toe, mut toe_segs) = ctx.wall(&raw_toe, layer, true)?;
+        let mut toe_pinned = vec![false; toe[0].len()];
+        if apply_pins(&mut toe, &mut toe_pinned, pins, k, StringKind::Toe)? {
+            toe_segs = ctx.wall(&toe, layer, false)?.1;
+            steps.push(format!("PinVertices(bench={k}, kind=toe)"));
+        }
+        apply_overrides(&mut toe_segs, overrides, k, StringKind::Toe)?;
+        let crest_raw = wf(offset_region(
+            &toe,
+            &face_dists(h, &toe_segs, 1.0),
+            true,
+            Join::Mitre,
+            arc,
+        ))?;
+        steps.push(format!("FaceOffset(bench={k})"));
+
+        let mut strips: Vec<Ring> = Vec::new();
+        let mut legs: Vec<(usize, Vec<P2>, P2)> = Vec::new();
+        for (i, st) in states.iter_mut().enumerate() {
+            if st.reached_ground {
+                continue;
+            }
+            let rule = st.rule;
+            let w_start = rule.width_at(k, 0.0);
+            let w_end = rule.width_at(k, 1.0);
+            let a = match st.prev_guide.take() {
+                Some(g) => g,
+                None => guide(
+                    &toe,
+                    -0.5 * w_start,
+                    arc,
+                    "floor inset by half the ramp width",
+                )?,
+            };
+            let start = match st.pos {
+                Some(s) => s,
+                None => a.ray_hit(ctx.centre, st.anchor).0,
+            };
+            let b = guide(
+                &crest_raw,
+                0.5 * w_end,
+                arc,
+                "crest outset by half the ramp width",
+            )?;
+            let widths = |u: f64| rule.width_at(k, u);
+            let z0 = st.z_start.take().unwrap_or(ctx.z(k));
+            let ns = st.stations.len();
+            let hist: Vec<P2> = st.stations
+                [ns.saturating_sub(2 * WINDOW + 1)..ns.saturating_sub(1)]
+                .iter()
+                .map(|s| [s.p[0], s.p[1]])
+                .collect();
+            let mut run = ramp_run(
+                &a,
+                &b,
+                start,
+                st.dir,
+                ctx.z(k + 1) - z0,
+                rule.max_gradient,
+                z0,
+                &widths,
+                st.prev_tan,
+                rule.min_turn_radius_m,
+                &hist,
+            );
+            if let Some(t) = ctx.topo
+                && truncate_at_ground(&mut run, t)
+            {
+                st.reached_ground = true;
+                steps.push(format!("RampDaylight(ramp={i}, bench={k})"));
+            }
+            let np = run.p.len();
+            if np >= 2 {
+                st.prev_tan = Some(unit(sub(run.p[np - 1], run.p[np - 2])));
+                strips.extend(strip_region(&run));
+            }
+            st.push(
+                &run.p, &run.z, &run.width, &run.left, &run.right, k, false, false,
+            );
+            let end = st.end();
+            st.pos = Some(b.project(end).0);
+            st.prev_guide = Some(b);
+            legs.push((i, run.p, end));
+        }
+
+        let top = match ctx.topo {
+            None => k + 1 == n,
+            Some(_) => {
+                let mut parts = crest_raw.clone();
+                parts.extend(strips.iter().cloned());
+                let test = union_all(&parts);
+                let wet = clip_to_ground(&test, &ctx.ground[k as usize + 1]);
+                let daylit = region_area(&wet) <= 1e-9 * region_area(&test).max(1.0);
+                if !daylit && k + 1 == n {
+                    return Err(MineplanningError::SolverError {
+                        solver: "design_pit",
+                        message: format!(
+                            "the pit walls reach the top of the block model (z = {}) before they daylight; extend the model above the topography",
+                            ctx.z(n)
+                        ),
+                    });
+                }
+                daylit
+            }
+        };
+
+        if !top {
+            for (i, pts, end) in &legs {
+                let st = &mut states[*i];
+                if st.reached_ground {
+                    continue;
+                }
+                let Some(&az) = st.pending_az.first() else {
+                    continue;
+                };
+                let a0 = angle_about(ctx.centre, pts[0]);
+                let reach = sweep(ctx.centre, pts, st.dir);
+                let to_az = (st.dir * (heading_of(az) - a0)).rem_euclid(std::f64::consts::TAU);
+                if to_az > reach {
+                    continue;
+                }
+                st.pending_az.remove(0);
+                let rule = st.rule;
+                let r_s = rule.switchback_radius_m;
+                let w = rule.width_at(k + 1, 0.0);
+                let b_ring = st
+                    .prev_guide
+                    .as_ref()
+                    .expect("a leg leaves its guide")
+                    .pts
+                    .clone();
+                let lane = wf(offset_uniform(&[b_ring], 2.0 * r_s, Join::Round, arc))?;
+                let lane = main_ring(&lane).map(|r| RingPath::new(r)).ok_or_else(|| {
+                    MineplanningError::SolverError {
+                        solver: "design_pit",
+                        message: format!("the switchback lane of ramp {i} vanished on bench {k}"),
+                    }
+                })?;
+                let q = lane.project(*end).1;
+                let t = st.prev_tan.unwrap_or([1.0, 0.0]);
+                let psi = t[1].atan2(t[0]);
+                let z = ctx.z(k + 1);
+                let g = rule.switchback_graded.then_some(rule.max_gradient / 1.01);
+                let (pad, pad_psi) = dubins_run(
+                    [end[0], end[1], z, azimuth_of(psi)],
+                    [q[0], q[1], z, azimuth_of(psi + std::f64::consts::PI)],
+                    r_s,
+                    w,
+                    g,
+                );
+                let climb = pad.z.last().copied().unwrap_or(z) - z;
+                if climb >= h {
+                    return Err(MineplanningError::SolverError {
+                        solver: "design_pit",
+                        message: format!(
+                            "the graded switchback of ramp {i} on bench {k} climbs {climb:.3} m, at least a bench height ({h} m)"
+                        ),
+                    });
+                }
+                if g.is_some() {
+                    st.z_start = Some(z + climb);
+                }
+                st.prev_tan = Some([pad_psi.cos(), pad_psi.sin()]);
+                st.push(
+                    &pad.p, &pad.z, &pad.width, &pad.left, &pad.right, k, true, false,
+                );
+                strips.extend(strip_region(&pad));
+                let qe = st.end();
+                st.pos = Some(lane.project(qe).0);
+                st.prev_guide = Some(lane);
+                st.dir = -st.dir;
+                steps.push(format!(
+                    "Switchback(ramp={i}, bench={k}, azimuth_deg={az}, radius_m={r_s}, graded={})",
+                    rule.switchback_graded
+                ));
+            }
+        }
+
+        let crest_region = if top {
+            top_crest_raw = crest_raw.clone();
+            if strips.is_empty() {
+                crest_raw
+            } else {
+                let mut parts = crest_raw;
+                top_strip = union_all(&strips);
+                parts.extend(top_strip.iter().cloned());
+                steps.push(format!("RampCut(bench={k}, rim)"));
+                union_all(&parts)
+            }
+        } else {
+            pending_strip = strips;
+            crest_raw
+        };
+        let (mut crest, mut crest_segs) = ctx.wall(&crest_region, layer, true)?;
+        let mut crest_pinned = vec![false; crest[0].len()];
+        if apply_pins(&mut crest, &mut crest_pinned, pins, k, StringKind::Crest)? {
+            crest_segs = ctx.wall(&crest, layer, false)?.1;
+            steps.push(format!("PinVertices(bench={k}, kind=crest)"));
+        }
+        apply_overrides(&mut crest_segs, overrides, k, StringKind::Crest)?;
+        if overrides.iter().any(|o| o.bench == k) {
+            steps.push(format!("SegmentOverride(bench={k})"));
+        }
+        levels.push(Level {
+            toe,
+            toe_segs,
+            toe_pinned,
+            crest,
+            crest_segs,
+            crest_pinned,
+        });
+        if top {
+            break;
+        }
+    }
+    let nl = levels.len() as u32;
+    let z_top = ctx.z(nl);
+    let mut ramp_ends = Vec::with_capacity(states.len());
+    let mut ramp_sets = Vec::with_capacity(states.len());
+    for (i, mut st) in states.into_iter().enumerate() {
+        let end = st.end();
+        let tan = st.prev_tan.unwrap_or([1.0, 0.0]);
+        ramp_ends.push(RampEnd {
+            end,
+            dir: st.dir,
+            guide: st.prev_guide.clone(),
+            unreached_switchbacks: st.pending_az.clone(),
+            reached_ground: st.reached_ground,
+            exit_heading: None,
+            exit_length: None,
+        });
+        if ctx.topo.is_none() {
+            let rule = st.rule;
+            let exit = [rule.exit_point[0], rule.exit_point[1]];
+            let az = azimuth_of(tan[1].atan2(tan[0]));
+            let (conn, end_psi) = dubins_run(
+                [end[0], end[1], z_top, az],
+                [exit[0], exit[1], z_top, rule.exit_azimuth_deg],
+                rule.min_turn_radius_m,
+                rule.width_at(nl - 1, 1.0),
+                None,
+            );
+            ramp_ends[i].exit_heading = Some(azimuth_of(end_psi));
+            ramp_ends[i].exit_length = Some(
+                shortest_planar(
+                    [end[0], end[1], z_top, az],
+                    [exit[0], exit[1], z_top, rule.exit_azimuth_deg],
+                    rule.min_turn_radius_m,
+                )
+                .length(),
+            );
+            if conn.p.len() >= 2 {
+                st.push(
+                    &conn.p,
+                    &conn.z,
+                    &conn.width,
+                    &conn.left,
+                    &conn.right,
+                    nl - 1,
+                    false,
+                    true,
+                );
+                steps.push(format!("ExitConnector(ramp={i})"));
+            }
+        } else if let Some(topo) = ctx.topo
+            && st.reached_ground
+        {
+            // On a topography the exit road runs on the ground from the daylight
+            // point to the exit pose.
+            let rule = st.rule;
+            let z0 = st.stations.last().map_or(z_top, |s| s.p[2]);
+            let exit = [rule.exit_point[0], rule.exit_point[1]];
+            let az = azimuth_of(tan[1].atan2(tan[0]));
+            let start = [end[0], end[1], z0, az];
+            let goal = [exit[0], exit[1], z0, rule.exit_azimuth_deg];
+            let (mut conn, end_psi) = dubins_run(
+                start,
+                goal,
+                rule.min_turn_radius_m,
+                rule.width_at(nl - 1, 1.0),
+                None,
+            );
+            for (j, p) in conn.p.iter().enumerate().skip(1) {
+                conn.z[j] = topo
+                    .height(*p)
+                    .ok_or_else(|| MineplanningError::SolverError {
+                        solver: "design_pit",
+                        message: format!(
+                            "the exit road of ramp {i} leaves the topography at ({:.3}, {:.3})",
+                            p[0], p[1]
+                        ),
+                    })?;
+            }
+            ramp_ends[i].exit_heading = Some(azimuth_of(end_psi));
+            ramp_ends[i].exit_length =
+                Some(shortest_planar(start, goal, rule.min_turn_radius_m).length());
+            if conn.p.len() >= 2 {
+                st.push(
+                    &conn.p,
+                    &conn.z,
+                    &conn.width,
+                    &conn.left,
+                    &conn.right,
+                    nl - 1,
+                    false,
+                    true,
+                );
+                steps.push(format!("ExitRoad(ramp={i})"));
+            }
+        }
+        finish_stations(&mut st.stations);
+        ramp_sets.push(st.stations);
+    }
+    Ok(Built {
+        levels,
+        ramp: ramp_sets.iter().flatten().cloned().collect(),
+        ramp_sets,
+        ramp_ends,
+        top_strip,
+        top_crest_raw,
+        steps,
+    })
+}
+
+const WINDOW: usize = 5;
+const MAX_RAMP_PASSES: u32 = 12;
+
+fn circumradius(a: P2, b: P2, c: P2) -> f64 {
+    let ab = dist(a, b);
+    let bc = dist(b, c);
+    let ca = dist(c, a);
+    let area2 = cross(sub(b, a), sub(c, a)).abs();
+    if area2 <= 1e-12 * (ab * bc).max(1e-300) {
+        f64::INFINITY
+    } else {
+        ab * bc * ca / (2.0 * area2)
+    }
+}
+
+fn finish_stations(st: &mut [RampStation]) {
+    let n = st.len();
+    if n < 2 {
+        return;
+    }
+    let xy = |s: &RampStation| [s.p[0], s.p[1]];
+    for j in 0..n {
+        let (lo, hi) = (j.saturating_sub(WINDOW), (j + WINDOW).min(n - 1));
+        st[j].radius = if lo < j && j < hi {
+            circumradius(xy(&st[lo]), xy(&st[j]), xy(&st[hi]))
+        } else {
+            f64::INFINITY
+        };
+    }
+    for j in 0..n {
+        let (i0, i1) = if j + 1 < n { (j, j + 1) } else { (j - 1, j) };
+        let dz = st[i1].p[2] - st[i0].p[2];
+        let ds = dist(xy(&st[i0]), xy(&st[i1]));
+        let dl = dist(st[i0].left, st[i1].left);
+        let dr = dist(st[i0].right, st[i1].right);
+        st[j].centre_gradient = if ds > 0.0 { dz / ds } else { 0.0 };
+        let edge = dl.min(dr);
+        st[j].inside_gradient = if edge > 0.0 {
+            dz / edge
+        } else if dz == 0.0 {
+            0.0
+        } else {
+            f64::INFINITY
+        };
+    }
+}
+
+fn push(report: &mut ValidationReport, severity: Severity, message: String) {
+    report
+        .findings
+        .push(ValidationFinding { severity, message });
+}
+
+/// Nearest segment to `p`; among segments tied within 1e-6 m (at a shared vertex)
+/// `steepest` keeps the one with the steepest face angle, the others the first.
+fn nearest_seg(p: P2, region: &Region, segs: &[Vec<Seg>], steepest: bool) -> (f64, Option<Seg>) {
+    let mut best: (f64, Option<Seg>) = (f64::INFINITY, None);
+    for (ring, rs) in region.iter().zip(segs) {
+        let n = ring.len();
+        for i in 0..n {
+            let (q, _) = crate::geom2d::closest_on_segment(p, ring[i], ring[(i + 1) % n]);
+            let d = dist(p, q);
+            let tied = (d - best.0).abs() <= 1e-6;
+            if (d < best.0 && !tied)
+                || (tied && steepest && best.1.is_some_and(|b| rs[i].alpha > b.alpha))
+            {
+                best = (d.min(best.0), Some(rs[i]));
+            } else if tied {
+                best.0 = best.0.min(d);
+            }
+        }
+    }
+    best
+}
+
+fn validate(ctx: &Ctx, built: &Built, params: &PitDesignParams) -> ValidationReport {
+    let mut report = ValidationReport::default();
+    let h = ctx.h;
+    // Snap rounding moves vertices by micrometres; findings start at 10 micrometres.
+    let tol = 1e-5;
+    let nl = built.levels.len();
+    let floor_ok = offset_uniform(
+        &built.levels[0].toe,
+        -0.5 * params.min_floor_width_m * (1.0 - 1e-9),
+        Join::Round,
+        ctx.arc,
+    )
+    .is_ok_and(|r| !r.is_empty());
+    if !floor_ok {
+        push(
+            &mut report,
+            Severity::Error,
+            format!(
+                "floor width: the bench 0 toe is narrower than min_floor_width_m = {}",
+                params.min_floor_width_m
+            ),
+        );
+    }
+    let mut clamped = 0usize;
+    for (k, lv) in built.levels.iter().enumerate() {
+        // Face angle: every crest vertex sits at least H cot(alpha) from the toe,
+        // with alpha the slope-table face angle of its nearest toe segment.
+        let (mut bad, mut worst) = (0usize, 0.0f64);
+        for ring in &lv.crest {
+            for &v in ring {
+                let (d_act, seg) = nearest_seg(v, &lv.toe, &lv.toe_segs, true);
+                let Some(seg) = seg else { continue };
+                let table_alpha = ctx
+                    .slopes
+                    .face_parameters(seg.domain, seg.az)
+                    .map(|p| p.0)
+                    .unwrap_or(seg.alpha);
+                let d_req = h / table_alpha.to_radians().tan();
+                let inside = contains(&lv.toe, v);
+                if inside || d_act < d_req - tol * d_req.max(1.0) {
+                    bad += 1;
+                    let achieved = if inside {
+                        90.0
+                    } else {
+                        (h / d_act).atan().to_degrees()
+                    };
+                    worst = worst.max(achieved - table_alpha);
+                }
+            }
+        }
+        if bad > 0 {
+            push(
+                &mut report,
+                Severity::Error,
+                format!(
+                    "face angle: {bad} crest vertices on bench {k} are steeper than the slope table (worst by {worst:.4} deg)"
+                ),
+            );
+        }
+        clamped += lv.crest_segs.iter().flatten().filter(|s| s.clamped).count();
+        if k + 1 < nl {
+            let next = &built.levels[k + 1];
+            let (mut bad, mut worst) = (0usize, f64::INFINITY);
+            for ring in &next.toe {
+                for &v in ring {
+                    let (d_act, seg) = nearest_seg(v, &lv.crest, &lv.crest_segs, false);
+                    let Some(seg) = seg else { continue };
+                    if contains(&lv.crest, v) || d_act < seg.min_berm - tol * seg.min_berm.max(1.0)
+                    {
+                        bad += 1;
+                        worst = worst.min(d_act);
+                    }
+                }
+            }
+            if bad > 0 {
+                push(
+                    &mut report,
+                    Severity::Error,
+                    format!(
+                        "berm width: {bad} toe vertices on bench {} are closer than the minimum berm to the bench {k} crest (narrowest {worst:.4} m)",
+                        k + 1
+                    ),
+                );
+            }
+        }
+    }
+    if clamped > 0 {
+        push(
+            &mut report,
+            Severity::Warning,
+            format!("berm width held at the slope-table minimum on {clamped} crest segments"),
+        );
+    }
+    for (i, rule) in params.ramps.iter().enumerate() {
+        validate_ramp(ctx, built, i, rule, &mut report);
+    }
+    validate_ramp_overlap(ctx, built, params, &mut report);
+    if let Some(t) = ctx.topo {
+        let top = &built.levels[nl - 1].crest;
+        let outside = region_area(&boolean(
+            top,
+            &t.coverage(),
+            BoolOp::Difference,
+            FillRule::NonZero,
+        ));
+        if outside > 1e-6 * region_area(top).max(1.0) {
+            push(
+                &mut report,
+                Severity::Error,
+                format!(
+                    "topography coverage: {outside:.3} m2 of the top crest lies outside the topography, so the daylight line there is unknown"
+                ),
+            );
+        }
+    }
+    report
+}
+
+/// Plan overlap of road stations at different elevations: between ramps, and
+/// along one ramp beyond a switchback's reach in chainage.
+fn validate_ramp_overlap(
+    ctx: &Ctx,
+    built: &Built,
+    params: &PitDesignParams,
+    report: &mut ValidationReport,
+) {
+    let st = &built.ramp;
+    let mut bad = 0usize;
+    for i in 0..st.len() {
+        for j in i + 1..st.len() {
+            let (a, b) = (&st[i], &st[j]);
+            if (a.p[2] - b.p[2]).abs() < 0.25 * ctx.h {
+                continue;
+            }
+            if a.ramp == b.ramp {
+                let rule = &params.ramps[a.ramp as usize];
+                let reach = 4.0 * rule.width_m + std::f64::consts::PI * rule.switchback_radius_m;
+                if (b.chainage - a.chainage).abs() < reach {
+                    continue;
+                }
+            }
+            if dist([a.p[0], a.p[1]], [b.p[0], b.p[1]]) < 0.5 * (a.width + b.width) - 1e-6 {
+                bad += 1;
+            }
+        }
+    }
+    if bad > 0 {
+        push(
+            report,
+            Severity::Error,
+            format!("ramp overlap: {bad} station pairs share road in plan at different elevations"),
+        );
+    }
+}
+
+fn validate_ramp(
+    ctx: &Ctx,
+    built: &Built,
+    id: usize,
+    rule: &RampRule,
+    report: &mut ValidationReport,
+) {
+    let st = &built.ramp_sets[id];
+    let end = &built.ramp_ends[id];
+    let n = st.len();
+    let g = rule.max_gradient;
+    let (mut w_bad, mut r_bad, mut gi_bad, mut gc_bad, mut cut_bad) = (0, 0, 0, 0, 0);
+    let (mut sw_bad, mut sw_min, mut sw_n) = (0, f64::INFINITY, 0usize);
+    let mut conn_bad = 0;
+    let (mut r_min, mut gi_max, mut gc_max) = (f64::INFINITY, 0.0f64, 0.0f64);
+    let nb = built.levels.len();
+    let tag = if id == 0 {
+        String::new()
+    } else {
+        format!(" (ramp {id})")
+    };
+    for s in st {
+        if dist(s.left, s.right) < s.width - 1e-5 {
+            w_bad += 1;
+        }
+        if s.radius < rule.min_turn_radius_m * (1.0 - 1e-6) {
+            r_bad += 1;
+        }
+        r_min = r_min.min(s.radius);
+        if s.switchback {
+            sw_n += 1;
+            sw_min = sw_min.min(s.radius);
+            if s.radius < rule.switchback_radius_m * (1.0 - 1e-6) {
+                sw_bad += 1;
+            }
+        }
+        if s.exit {
+            let p = [s.p[0], s.p[1]];
+            let inside = match ctx.topo {
+                None => contains(&built.top_crest_raw, p),
+                // Over the pit opening: inside a bench crest that lies below the ground.
+                Some(t) => t.height(p).is_some_and(|g| {
+                    built
+                        .levels
+                        .iter()
+                        .enumerate()
+                        .any(|(k, l)| g > ctx.z(k as u32 + 1) + 1e-6 && contains(&l.crest, p))
+                }),
+            };
+            if inside {
+                conn_bad += 1;
+            }
+            continue;
+        }
+        let lv = s.level as usize;
+        let cut: &Region = if lv + 1 < nb {
+            &built.levels[lv + 1].toe
+        } else {
+            &built.levels[nb - 1].crest
+        };
+        for e in [s.left, s.right] {
+            if !contains(cut, e) && boundary_distance(e, cut) > 1e-5 {
+                cut_bad += 1;
+            }
+        }
+    }
+    // Gradients over windows of stations along both road edges and the centreline.
+    let xy = |s: &RampStation| [s.p[0], s.p[1]];
+    for j in 0..n.saturating_sub(1) {
+        let hi = (j + WINDOW).min(n - 1);
+        let dz = st[hi].p[2] - st[j].p[2];
+        let (mut dl, mut dr, mut dc) = (0.0, 0.0, 0.0);
+        for i in j..hi {
+            dl += dist(st[i].left, st[i + 1].left);
+            dr += dist(st[i].right, st[i + 1].right);
+            dc += dist(xy(&st[i]), xy(&st[i + 1]));
+        }
+        let gi = dz.abs() / dl.min(dr);
+        let gc = dz.abs() / dc;
+        gi_max = gi_max.max(gi);
+        gc_max = gc_max.max(gc);
+        if gi > g * (1.0 + 1e-9) {
+            gi_bad += 1;
+        }
+        if gc > g * (1.0 + 1e-9) {
+            gc_bad += 1;
+        }
+    }
+    let checks = [
+        (
+            w_bad,
+            format!("ramp width{tag}: {w_bad} stations narrower than the rule width"),
+        ),
+        (
+            r_bad,
+            format!(
+                "turn radius{tag}: {r_bad} stations turn tighter than {} m (tightest {r_min:.3} m)",
+                rule.min_turn_radius_m
+            ),
+        ),
+        (
+            sw_bad,
+            format!(
+                "switchback radius{tag}: {sw_bad} of {sw_n} switchback stations turn tighter than {} m (tightest {sw_min:.3} m)",
+                rule.switchback_radius_m
+            ),
+        ),
+        (
+            gi_bad,
+            format!("inside gradient{tag}: {gi_bad} windows exceed {g} (steepest {gi_max:.6})"),
+        ),
+        (
+            gc_bad,
+            format!("centreline gradient{tag}: {gc_bad} windows exceed {g} (steepest {gc_max:.6})"),
+        ),
+        (
+            cut_bad,
+            format!("ramp cut{tag}: {cut_bad} road edge points lie outside the excavated bench"),
+        ),
+        (
+            conn_bad,
+            format!(
+                "exit connector{tag}: {conn_bad} centreline points run inside the {}",
+                if ctx.topo.is_some() {
+                    "pit opening"
+                } else {
+                    "top crest"
+                }
+            ),
+        ),
+    ];
+    for (count, msg) in checks {
+        if count > 0 {
+            push(report, Severity::Error, msg);
+        }
+    }
+    if !end.unreached_switchbacks.is_empty() {
+        push(
+            report,
+            Severity::Warning,
+            format!(
+                "switchbacks{tag}: azimuths {:?} were never reached before the ramp left the pit",
+                end.unreached_switchbacks
+            ),
+        );
+    }
+    let Some(last) = st.last() else { return };
+    let miss = dist(xy(last), [rule.exit_point[0], rule.exit_point[1]]);
+    let heading = end.exit_heading.or_else(|| end_heading(st).map(azimuth_of));
+    let turn = heading.map_or(0.0, |a| {
+        wrap((a - rule.exit_azimuth_deg).to_radians())
+            .abs()
+            .to_degrees()
+    });
+    if ctx.topo.is_some() && !end.reached_ground {
+        push(
+            report,
+            Severity::Error,
+            format!(
+                "ramp{tag} reaches the top bench without meeting the topography, so no exit road joins it to exit_point"
+            ),
+        );
+        return;
+    }
+    if miss > 1e-6 * rule.width_m.max(1.0) + 1e-6 {
+        push(
+            report,
+            Severity::Error,
+            format!("ramp exit{tag} ends {miss:.6} m from exit_point in plan"),
+        );
+    }
+    if turn > 0.5 {
+        push(
+            report,
+            Severity::Error,
+            format!(
+                "exit azimuth{tag}: the ramp leaves heading {:.3} deg, {turn:.3} deg off exit_azimuth_deg",
+                heading.unwrap_or(0.0)
+            ),
+        );
+    }
+    let (rim, what) = match ctx.topo {
+        None => (ctx.z(nb as u32), "the rim elevation"),
+        Some(_) => (last.p[2], "the ground"),
+    };
+    if (rule.exit_point[2] - rim).abs() > 0.5 * ctx.h {
+        push(
+            report,
+            Severity::Warning,
+            format!(
+                "ramp{tag} exits on {what} at {rim} m, not at exit_point z = {}",
+                rule.exit_point[2]
+            ),
+        );
+    }
+}
+
+/// Plan heading at the last station: the last chord's heading plus half its turn
+/// from the chord before (exact on an arc sampled at equal steps).
+fn end_heading(st: &[RampStation]) -> Option<f64> {
+    let n = st.len();
+    let xy = |s: &RampStation| [s.p[0], s.p[1]];
+    let chord = |i: usize| {
+        let t = sub(xy(&st[i + 1]), xy(&st[i]));
+        t[1].atan2(t[0])
+    };
+    match n {
+        0 | 1 => None,
+        2 => Some(chord(0)),
+        _ => {
+            let (c1, c0) = (chord(n - 2), chord(n - 3));
+            Some(c1 + 0.5 * wrap(c1 - c0))
+        }
+    }
+}
+
+fn wrap(a: f64) -> f64 {
+    let t = std::f64::consts::TAU;
+    (a + std::f64::consts::PI).rem_euclid(t) - std::f64::consts::PI
+}
+
+fn sections(ctx: &Ctx, built: &Built) -> Result<Vec<Region>, MineplanningError> {
+    let n = built.levels.len();
+    built
+        .levels
+        .iter()
+        .enumerate()
+        .map(|(k, lv)| {
+            let mid = wf(offset_region(
+                &lv.toe,
+                &face_dists(ctx.h, &lv.toe_segs, 0.5),
+                true,
+                Join::Mitre,
+                ctx.arc,
+            ))?;
+            let sec = if k + 1 == n && !built.top_strip.is_empty() {
+                let mut parts = mid;
+                parts.extend(built.top_strip.iter().cloned());
+                union_all(&parts)
+            } else {
+                mid
+            };
+            Ok(match ctx.topo {
+                Some(_) => clip_to_ground(&sec, &ctx.ground_mid[k]),
+                None => sec,
+            })
+        })
+        .collect()
+}
+
+fn fractions(ctx: &Ctx, secs: &[Region]) -> (Vec<f64>, Vec<i32>) {
+    let g = ctx.grid;
+    let nblk = g.n_blocks();
+    let mut f = vec![0.0; nblk];
+    let mut bench = vec![-1i32; nblk];
+    let boxes: Vec<Option<[f64; 4]>> = secs.iter().map(|s| bbox(s)).collect();
+    let cell_area = g.size[0] * g.size[1];
+    for node in 0..nblk {
+        let (ix, iy, iz) = g.ijk_of_node(node);
+        if iz < ctx.floor_layer || iz >= ctx.floor_layer + secs.len() as u32 {
+            continue;
+        }
+        let k = (iz - ctx.floor_layer) as usize;
+        bench[node] = k as i32;
+        let Some(bb) = boxes[k] else { continue };
+        let x0 = g.origin[0] + f64::from(ix) * g.size[0];
+        let y0 = g.origin[1] + f64::from(iy) * g.size[1];
+        let (x1, y1) = (x0 + g.size[0], y0 + g.size[1]);
+        if x1 <= bb[0] || x0 >= bb[2] || y1 <= bb[1] || y0 >= bb[3] {
+            continue;
+        }
+        let a = box_overlap_area(&secs[k], x0, y0, x1, y1) / cell_area;
+        // Round-off can push a fully covered cell a few ulps past one.
+        f[node] = a.clamp(0.0, 1.0);
+    }
+    (f, bench)
+}
+
+/// Toe and crest regions cut to the ground standing above their elevation.
+fn clipped_strings(ctx: &Ctx, built: &Built) -> Vec<BenchString> {
+    let mut out = Vec::new();
+    if ctx.topo.is_none() {
+        return out;
+    }
+    for (k, lv) in built.levels.iter().enumerate() {
+        for (kind, region, kz) in [
+            (StringKind::Toe, &lv.toe, k),
+            (StringKind::Crest, &lv.crest, k + 1),
+        ] {
+            let cut = clip_to_ground(region, &ctx.ground[kz]);
+            for (r, ring) in cut.into_iter().enumerate() {
+                out.push(BenchString {
+                    bench: k as u32,
+                    elevation: ctx.z(kz as u32),
+                    kind,
+                    ring: r as u32,
+                    coords: ring,
+                    domain: Vec::new(),
+                    azimuth_deg: Vec::new(),
+                    offset_m: Vec::new(),
+                    pinned: Vec::new(),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn strings(ctx: &Ctx, built: &Built) -> Vec<BenchString> {
+    let mut out = Vec::new();
+    for (k, lv) in built.levels.iter().enumerate() {
+        for (kind, region, segs, pinned, z, dists) in [
+            (
+                StringKind::Toe,
+                &lv.toe,
+                &lv.toe_segs,
+                &lv.toe_pinned,
+                ctx.z(k as u32),
+                face_dists(ctx.h, &lv.toe_segs, 1.0),
+            ),
+            (
+                StringKind::Crest,
+                &lv.crest,
+                &lv.crest_segs,
+                &lv.crest_pinned,
+                ctx.z(k as u32 + 1),
+                berm_dists(&lv.crest_segs),
+            ),
+        ] {
+            for (r, ring) in region.iter().enumerate() {
+                let pin = if r == 0 {
+                    let mut p = pinned.clone();
+                    p.resize(ring.len(), false);
+                    p
+                } else {
+                    vec![false; ring.len()]
+                };
+                out.push(BenchString {
+                    bench: k as u32,
+                    elevation: z,
+                    kind,
+                    ring: r as u32,
+                    coords: ring.clone(),
+                    domain: segs[r].iter().map(|s| s.domain).collect(),
+                    azimuth_deg: segs[r].iter().map(|s| s.az).collect(),
+                    offset_m: dists[r].clone(),
+                    pinned: pin,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Designs the pit around a target shell. Without `anchors` each ramp's floor
+/// anchor is retraced (at most `MAX_RAMP_PASSES` passes) until its in-pit end lands
+/// within 0.5 m of its target: the point of the rim guide with the shortest Dubins
+/// exit connector, or the exit point itself when the ramp daylights on a topography.
+#[allow(clippy::too_many_arguments)]
+pub fn design_pit(
+    grid: &BlockGrid,
+    domain: &[i32],
+    shell: &[bool],
+    slopes: &SlopeSectorTable,
+    params: &PitDesignParams,
+    pins: &[VertexPin],
+    overrides: &[SegmentOverride],
+    anchors: Option<&[f64]>,
+) -> Result<PitDesign, MineplanningError> {
+    let ctx = context(grid, domain, shell, slopes, params)?;
+    for p in pins {
+        if p.indices.len() != p.coords.len() {
+            return Err(invalid(
+                "each pinned vertex index needs one coordinate pair",
+            ));
+        }
+        if p.coords.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(invalid("pinned coordinates must be finite"));
+        }
+    }
+    let rules: Vec<&RampRule> = params.ramps.iter().collect();
+    let m = rules.len();
+    let mut passes = 0;
+    let (built, anchors) = match anchors {
+        _ if m == 0 => (build(&ctx, pins, overrides, &[])?, Vec::new()),
+        Some(a) => {
+            if a.len() != m || a.iter().any(|t| !t.is_finite()) {
+                return Err(invalid(format!(
+                    "need one finite ramp anchor per ramp ({m}); got {}",
+                    a.len()
+                )));
+            }
+            let pairs: Vec<(&RampRule, f64)> =
+                rules.iter().copied().zip(a.iter().copied()).collect();
+            (build(&ctx, pins, overrides, &pairs)?, a.to_vec())
+        }
+        None => {
+            let c = ctx.centre;
+            let mut thetas: Vec<f64> = rules
+                .iter()
+                .map(|r| angle_about(c, [r.exit_point[0], r.exit_point[1]]))
+                .collect();
+            let mut prev: Vec<Option<(f64, f64)>> = vec![None; m];
+            let mut best: Option<(f64, Built, Vec<f64>)> = None;
+            let mut stale = 0;
+            for _ in 0..MAX_RAMP_PASSES {
+                passes += 1;
+                let pairs: Vec<(&RampRule, f64)> =
+                    rules.iter().copied().zip(thetas.iter().copied()).collect();
+                let b = build(&ctx, pins, overrides, &pairs)?;
+                let z_top = ctx.z(b.levels.len() as u32);
+                let mut worst = 0.0f64;
+                let mut score = 0.0f64;
+                let mut moving = false;
+                let mut steps = vec![0.0; m];
+                for i in 0..m {
+                    let e = &b.ramp_ends[i];
+                    let exit = [rules[i].exit_point[0], rules[i].exit_point[1]];
+                    let (target, best_len) = match (ctx.topo, &e.guide) {
+                        (None, Some(g)) => exit_target(g, e.dir, rules[i], z_top),
+                        _ => (exit, 0.0),
+                    };
+                    let miss = dist(e.end, target);
+                    worst = worst.max(miss);
+                    // Ends move in jumps, and just past the target the connector turns
+                    // into a loop, so passes are ranked by how much longer the actual
+                    // connector is than the best one (by the miss on a topography).
+                    score = score.max(match e.exit_length {
+                        Some(len) => (len - best_len).max(0.0),
+                        None => miss,
+                    });
+                    let err = wrap(angle_about(c, target) - angle_about(c, e.end));
+                    let step = match prev[i] {
+                        Some((pt, pe)) if (thetas[i] - pt).abs() > 1e-12 => {
+                            let slope = (err - pe) / (thetas[i] - pt);
+                            if slope < -0.2 { -err / slope } else { err }
+                        }
+                        _ => err,
+                    };
+                    prev[i] = Some((thetas[i], err));
+                    // The end point moves in small jumps with the anchor (stations are
+                    // discrete), so a ramp stops once its next step would move it by under 5 cm.
+                    if miss > 0.5 && step.abs() * dist(e.end, c) >= 0.05 {
+                        steps[i] = step;
+                        moving = true;
+                    }
+                }
+                if best.as_ref().is_none_or(|(w, _, _)| score < *w) {
+                    best = Some((score, b, thetas.clone()));
+                    stale = 0;
+                } else {
+                    stale += 1;
+                }
+                // Ramp ends move in jumps where a guide turns a corner, so stop after
+                // three passes without a closer end; the exit connector bridges the rest.
+                if !moving || stale >= 3 {
+                    break;
+                }
+                for i in 0..m {
+                    thetas[i] += steps[i];
+                }
+            }
+            let (_, b, t) = best.expect("at least one retrace pass");
+            (b, t)
+        }
+    };
+    let validation = validate(&ctx, &built, params);
+    let secs = sections(&ctx, &built)?;
+    let (fractions_design, bench_of_block) = fractions(&ctx, &secs);
+    let fractions_no_ramp = if params.ramps.is_empty() {
+        fractions_design.clone()
+    } else {
+        let base = build(&ctx, &[], &[], &[])?;
+        fractions(&ctx, &sections(&ctx, &base)?).0
+    };
+    let recipe = DesignRecipe {
+        version: 1,
+        n_blocks: grid.n_blocks() as u64,
+        shell: shell
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| **s)
+            .map(|(i, _)| i as u64)
+            .collect(),
+        params: params.clone(),
+        pins: pins.to_vec(),
+        overrides: overrides.to_vec(),
+        ramp_anchor_rad: anchors.first().copied(),
+        ramp_anchors_rad: anchors,
+        steps: built.steps.clone(),
+    };
+    Ok(PitDesign {
+        floor_layer: ctx.floor_layer,
+        bench_height: ctx.h,
+        floor_elevation: ctx.z(0),
+        n_benches: built.levels.len() as u32,
+        strings: strings(&ctx, &built),
+        clipped_strings: clipped_strings(&ctx, &built),
+        ramp: built.ramp.clone(),
+        sections: secs,
+        fractions: fractions_design,
+        fractions_no_ramp,
+        bench_of_block,
+        validation,
+        recipe,
+        ramp_passes: passes,
+    })
+}
+
+/// Rebuilds a design from its recipe with the recorded ramp anchor.
+pub fn replay_pit_design(
+    recipe: &DesignRecipe,
+    grid: &BlockGrid,
+    domain: &[i32],
+    slopes: &SlopeSectorTable,
+) -> Result<PitDesign, MineplanningError> {
+    let n = grid.n_blocks();
+    if recipe.n_blocks != n as u64 {
+        return Err(invalid(format!(
+            "the recipe was recorded on {} blocks; this model has {n}",
+            recipe.n_blocks
+        )));
+    }
+    let mut shell = vec![false; n];
+    for &i in &recipe.shell {
+        let i = i as usize;
+        if i >= n {
+            return Err(invalid(format!(
+                "recipe shell block {i} is outside the model"
+            )));
+        }
+        shell[i] = true;
+    }
+    let anchors: Vec<f64> = if recipe.ramp_anchors_rad.is_empty() {
+        recipe.ramp_anchor_rad.into_iter().collect()
+    } else {
+        recipe.ramp_anchors_rad.clone()
+    };
+    if anchors.len() != recipe.params.ramps.len() {
+        return Err(invalid(format!(
+            "the recipe has {} ramps but {} recorded ramp anchors",
+            recipe.params.ramps.len(),
+            anchors.len()
+        )));
+    }
+    design_pit(
+        grid,
+        domain,
+        &shell,
+        slopes,
+        &recipe.params,
+        &recipe.pins,
+        &recipe.overrides,
+        Some(&anchors),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Surfaces
+// ---------------------------------------------------------------------------
+
+/// Ear-clipping triangulation of a simple counter-clockwise ring (indices into it).
+pub fn triangulate_ring(ring: &[P2]) -> Vec<[u32; 3]> {
+    let mut idx: Vec<usize> = (0..ring.len()).collect();
+    let mut tris = Vec::with_capacity(ring.len().saturating_sub(2));
+    let mut guard = 0usize;
+    while idx.len() > 3 && guard < 4 * ring.len() * ring.len() + 16 {
+        guard += 1;
+        let m = idx.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let (ia, ib, ic) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+            let (a, b, c) = (ring[ia], ring[ib], ring[ic]);
+            if cross(sub(b, a), sub(c, b)) <= 0.0 {
+                continue;
+            }
+            let blocked = idx.iter().any(|&j| {
+                if j == ia || j == ib || j == ic {
+                    return false;
+                }
+                let p = ring[j];
+                cross(sub(b, a), sub(p, a)) >= 0.0
+                    && cross(sub(c, b), sub(p, b)) >= 0.0
+                    && cross(sub(a, c), sub(p, c)) >= 0.0
+            });
+            if blocked {
+                continue;
+            }
+            tris.push([ia as u32, ib as u32, ic as u32]);
+            idx.remove(i);
+            clipped = true;
+            break;
+        }
+        if !clipped {
+            // Degenerate remainder (collinear run): fan it so the mesh stays closed.
+            for i in 1..idx.len() - 1 {
+                tris.push([idx[0] as u32, idx[i] as u32, idx[i + 1] as u32]);
+            }
+            return tris;
+        }
+    }
+    if idx.len() == 3 {
+        tris.push([idx[0] as u32, idx[1] as u32, idx[2] as u32]);
+    }
+    tris
+}
+
+/// Triangles joining ring `a` (vertex ids `ia`) to ring `b` (ids `ib`), both
+/// counter-clockwise, advancing along the shorter diagonal.
+pub fn zip_rings(a: &[[f64; 3]], ia: &[u32], b: &[[f64; 3]], ib: &[u32]) -> Vec<[u32; 3]> {
+    let (n, m) = (a.len(), b.len());
+    let d3 = |p: [f64; 3], q: [f64; 3]| {
+        ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+    };
+    let j0 = (0..m)
+        .min_by(|&x, &y| d3(a[0], b[x]).total_cmp(&d3(a[0], b[y])))
+        .unwrap_or(0);
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut tris = Vec::with_capacity(n + m);
+    while i < n || j < m {
+        let ai = |k: usize| k % n;
+        let bj = |k: usize| (j0 + k) % m;
+        let adv_a = if i == n {
+            false
+        } else if j == m {
+            true
+        } else {
+            d3(a[ai(i + 1)], b[bj(j)]) <= d3(a[ai(i)], b[bj(j + 1)])
+        };
+        if adv_a {
+            tris.push([ia[ai(i)], ia[ai(i + 1)], ib[bj(j)]]);
+            i += 1;
+        } else {
+            tris.push([ia[ai(i)], ib[bj(j + 1)], ib[bj(j)]]);
+            j += 1;
+        }
+    }
+    tris
+}
+
+/// Closed solid of the excavated pit void: floor, bench faces and berms through
+/// the main toe and crest strings, and a flat cap over the rim.
+pub fn pit_surface(
+    design: &PitDesign,
+) -> Result<(Vec<[f64; 3]>, Vec<[u32; 3]>), MineplanningError> {
+    let fail = |message: String| MineplanningError::SolverError {
+        solver: "to_surface",
+        message,
+    };
+    // Every toe and crest of every bench, in climbing order, as (ids, rings, z).
+    let mut coords: Vec<[f64; 3]> = Vec::new();
+    let mut levels: Vec<(Vec<(Vec<u32>, Vec<P2>)>, f64, String)> = Vec::new();
+    for k in 0..design.n_benches {
+        for kind in [StringKind::Toe, StringKind::Crest] {
+            let mut of_kind: Vec<&BenchString> = design
+                .strings
+                .iter()
+                .filter(|s| s.bench == k && s.kind == kind)
+                .collect();
+            if of_kind.is_empty() {
+                return Err(invalid(format!(
+                    "to_surface needs a {} string on bench {k}",
+                    kind.as_str()
+                )));
+            }
+            of_kind.sort_by_key(|s| s.ring);
+            let z = of_kind[0].elevation;
+            let mut rings = Vec::with_capacity(of_kind.len());
+            for s in of_kind {
+                let start = coords.len() as u32;
+                coords.extend(s.coords.iter().map(|p| [p[0], p[1], z]));
+                rings.push(((start..coords.len() as u32).collect(), s.coords.clone()));
+            }
+            levels.push((rings, z, format!("bench {k} {}", kind.as_str())));
+        }
+    }
+    let region =
+        |rings: &[(Vec<u32>, Vec<P2>)]| -> Region { rings.iter().map(|r| r.1.clone()).collect() };
+    let check_area = |tris: &[[u32; 3]], want: f64, what: &str| -> Result<(), MineplanningError> {
+        let got: f64 = tris
+            .iter()
+            .map(|t| {
+                let p = |i: u32| [coords[i as usize][0], coords[i as usize][1]];
+                0.5 * cross(sub(p(t[1]), p(t[0])), sub(p(t[2]), p(t[0])))
+            })
+            .sum();
+        if (got - want).abs() > 1e-7 * want.abs().max(1.0) {
+            return Err(fail(format!(
+                "{what}: the triangulation covers {got:.6} m2 of a {want:.6} m2 region"
+            )));
+        }
+        Ok(())
+    };
+    let mut tris: Vec<[u32; 3]> = Vec::new();
+    let flip = |t: [u32; 3]| [t[0], t[2], t[1]];
+    // Floor faces down.
+    let floor = cdt::triangulate(&levels[0].0).map_err(|e| fail(format!("floor: {e}")))?;
+    check_area(&floor, region_area(&region(&levels[0].0)), "floor")?;
+    tris.extend(floor.into_iter().map(flip));
+    for w in 0..levels.len() - 1 {
+        let (lo, hi) = (&levels[w], &levels[w + 1]);
+        let (ra, rb) = (region(&lo.0), region(&hi.0));
+        let outside = region_area(&boolean(&ra, &rb, BoolOp::Difference, FillRule::NonZero));
+        let (aa, ab) = (region_area(&ra), region_area(&rb));
+        if outside > 1e-9 * aa.max(1.0) || ab - aa <= 1e-9 * ab.max(1.0) {
+            return Err(fail(format!(
+                "the {} strings are not strictly inside the {} strings",
+                lo.2, hi.2
+            )));
+        }
+        let mut band: Vec<(Vec<u32>, Vec<P2>)> = hi.0.clone();
+        for (ids, pts) in &lo.0 {
+            let mut ids = ids.clone();
+            let mut pts = pts.clone();
+            ids.reverse();
+            pts.reverse();
+            band.push((ids, pts));
+        }
+        let t = cdt::triangulate(&band).map_err(|e| fail(format!("{} to {}: {e}", lo.2, hi.2)))?;
+        check_area(&t, ab - aa, &format!("{} to {}", lo.2, hi.2))?;
+        if w + 2 < levels.len() {
+            // Walls and berms face away from the void: down and out.
+            tris.extend(t.into_iter().map(flip));
+            continue;
+        }
+        // Top band: triangles with every vertex on the top crest lie flat in the cap
+        // plane, so they and the cap above them bound no volume. Keep the others and
+        // cap only the rest of the crest region.
+        let top: HashSet<u32> = hi.0.iter().flat_map(|r| r.0.iter().copied()).collect();
+        let (flat, wall): (Vec<[u32; 3]>, Vec<[u32; 3]>) = t
+            .into_iter()
+            .partition(|tr| tr.iter().all(|v| top.contains(v)));
+        tris.extend(wall.into_iter().map(flip));
+        let cap_rings =
+            cap_boundary(&hi.0, &flat, &coords).map_err(|e| fail(format!("cap: {e}")))?;
+        let cap = cdt::triangulate(&cap_rings).map_err(|e| fail(format!("cap: {e}")))?;
+        let flat_area: f64 = flat
+            .iter()
+            .map(|t| {
+                let p = |i: u32| [coords[i as usize][0], coords[i as usize][1]];
+                0.5 * cross(sub(p(t[1]), p(t[0])), sub(p(t[2]), p(t[0])))
+            })
+            .sum();
+        check_area(&cap, ab - flat_area, "cap")?;
+        tris.extend(cap);
+    }
+    Ok((coords, tris))
+}
+
+/// Rings of the crest region minus the flat triangles, chained from ids: crest
+/// edges that no flat triangle uses, and flat-triangle edges that no other flat
+/// triangle shares (reversed, so the region stays on the left).
+fn cap_boundary(
+    rings: &[(Vec<u32>, Vec<P2>)],
+    flat: &[[u32; 3]],
+    coords: &[[f64; 3]],
+) -> Result<Vec<(Vec<u32>, Vec<P2>)>, String> {
+    let mut used: HashSet<(u32, u32)> = HashSet::new();
+    for t in flat {
+        for k in 0..3 {
+            used.insert((t[k], t[(k + 1) % 3]));
+        }
+    }
+    let mut next: HashMap<u32, u32> = HashMap::new();
+    let mut add_edge = |a: u32, b: u32| -> Result<(), String> {
+        if next.insert(a, b).is_some() {
+            return Err(format!("the cap boundary pinches at vertex {a}"));
+        }
+        Ok(())
+    };
+    for (ids, _) in rings {
+        for i in 0..ids.len() {
+            let (a, b) = (ids[i], ids[(i + 1) % ids.len()]);
+            if !used.contains(&(a, b)) {
+                add_edge(a, b)?;
+            }
+        }
+    }
+    let ring_edges: HashSet<(u32, u32)> = rings
+        .iter()
+        .flat_map(|(ids, _)| (0..ids.len()).map(move |i| (ids[i], ids[(i + 1) % ids.len()])))
+        .collect();
+    for t in flat {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            if !ring_edges.contains(&(a, b)) && !used.contains(&(b, a)) {
+                add_edge(b, a)?;
+            }
+        }
+    }
+    let mut starts: Vec<u32> = next.keys().copied().collect();
+    starts.sort_unstable();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut out = Vec::new();
+    for s in starts {
+        if seen.contains(&s) {
+            continue;
+        }
+        let mut ids = Vec::new();
+        let mut v = s;
+        loop {
+            if !seen.insert(v) {
+                return Err(format!("the cap boundary revisits vertex {v}"));
+            }
+            ids.push(v);
+            v = *next
+                .get(&v)
+                .ok_or_else(|| format!("the cap boundary breaks at vertex {v}"))?;
+            if v == s {
+                break;
+            }
+        }
+        let pts = ids
+            .iter()
+            .map(|&i| [coords[i as usize][0], coords[i as usize][1]])
+            .collect();
+        out.push((ids, pts));
+    }
+    Ok(out)
+}
+
+/// The pit void cut by the design's topography: the closed solid below the
+/// ground, and the daylight loops where the walls meet the ground.
+pub fn pit_void(design: &PitDesign) -> Result<Void, MineplanningError> {
+    let Some(topo) = design.recipe.params.topography.as_ref() else {
+        return Err(invalid("the design has no topography to clip against"));
+    };
+    let (coords, tris) = pit_surface(design)?;
+    void_below(topo, &coords, &tris)
+}
+
+/// Plan area of the bench sections (used by tests and reports).
+pub fn section_area(region: &Region) -> f64 {
+    region_area(region)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mineplanning_core::{AzimuthInterp, SlopeSectorRow};
+
+    /// x of the ring crossings with the line `y = at` (or y of those with `x = at`).
+    fn crossings(ring: &[[f64; 2]], horizontal: bool, at: f64) -> Vec<f64> {
+        let (u, v) = if horizontal { (0, 1) } else { (1, 0) };
+        let n = ring.len();
+        (0..n)
+            .filter_map(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % n]);
+                if (a[v] - at) * (b[v] - at) > 0.0 || a[v] == b[v] {
+                    return None;
+                }
+                Some(a[u] + (b[u] - a[u]) * (at - a[v]) / (b[v] - a[v]))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn box_pit_walls_sit_at_the_closed_form_bench_offsets() {
+        let (nx, ny, nz) = (40u32, 40u32, 4u32);
+        let grid = BlockGrid::regular(
+            [0.0; 3],
+            [10.0; 3],
+            [nx, ny, nz],
+            [0.0; 3],
+            None,
+            Some("m".into()),
+        )
+        .unwrap();
+        let (x0, x1, y0, y1) = (150.0, 250.0, 150.0, 230.0);
+        let n = grid.n_blocks();
+        let shell: Vec<bool> = (0..n)
+            .map(|node| {
+                let (i, j, _) = grid.ijk_of_node(node);
+                let (cx, cy) = ((i as f64 + 0.5) * 10.0, (j as f64 + 0.5) * 10.0);
+                cx > x0 && cx < x1 && cy > y0 && cy < y1
+            })
+            .collect();
+        let (face, h, berm) = (70.0f64, 10.0, 6.0);
+        let slopes = SlopeSectorTable::new(
+            vec![SlopeSectorRow {
+                domain: 1,
+                azimuth_deg: 0.0,
+                face_angle_deg: face,
+                bench_height_m: h,
+                berm_width_m: berm,
+                min_berm_width_m: 4.0,
+                inter_ramp_deg: None,
+                ramp_allowance_deg: None,
+            }],
+            AzimuthInterp::Cosine,
+        )
+        .unwrap();
+        let params = PitDesignParams {
+            min_floor_width_m: 30.0,
+            smoothing_radius_m: 0.0,
+            arc_step_deg: 5.0,
+            ramps: Vec::new(),
+            topography: None,
+        };
+        let pit = design_pit(&grid, &vec![1; n], &shell, &slopes, &params, &[], &[], None).unwrap();
+        assert_eq!(pit.n_benches, nz);
+        assert!(
+            pit.validation
+                .findings
+                .iter()
+                .all(|f| f.severity != Severity::Error),
+            "{:?}",
+            pit.validation.findings
+        );
+        let run = h / face.to_radians().tan();
+        let (xm, ym) = (0.5 * (x0 + x1), 0.5 * (y0 + y1));
+        for k in 0..nz {
+            for kind in [StringKind::Toe, StringKind::Crest] {
+                let s = pit
+                    .strings
+                    .iter()
+                    .find(|s| s.bench == k && s.kind == kind)
+                    .unwrap();
+                assert_eq!(
+                    s.elevation,
+                    h * f64::from(k + u32::from(kind == StringKind::Crest))
+                );
+                let out =
+                    f64::from(k) * (run + berm) + if kind == StringKind::Crest { run } else { 0.0 };
+                let xs = crossings(&s.coords, true, ym);
+                let ys = crossings(&s.coords, false, xm);
+                let max = |v: &[f64]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let min = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min);
+                for (got, want) in [
+                    (max(&xs), x1 + out),
+                    (min(&xs), x0 - out),
+                    (max(&ys), y1 + out),
+                    (min(&ys), y0 - out),
+                ] {
+                    assert!(
+                        (got - want).abs() < 1e-6,
+                        "bench {k} {kind:?}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+}

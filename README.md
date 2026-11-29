@@ -286,6 +286,21 @@ runnable example, and the acceptance check below.
   reproduces the bench strings bit-for-bit; and in the reconciliation table,
   $\text{tonnes}(\text{shell}) + \Delta\text{discretization} + \Delta\text{ramp} = \text{tonnes}(\text{design})$
   holds both per bench and for the total pit.
+- **Status**: partial: missing ramp road edges as constraints of the pit
+  surface triangulation (the surface follows the toe strings with each road
+  strip cut in, but the graded road surface is not in the mesh). Done and
+  passing `python/tests/test_m7_parametric_pit_and_reconciliation.py`: the
+  time-ordered wavefront event-queue offset (edge-collapse, split, and vanish
+  events, with per-segment strips added for unequal distances), bench toe and
+  crest projection with domain splits, spiral ramps (several per pit) with flat
+  and graded Dubins switchbacks, turning-radius control at bench-run junctions,
+  and an enforced exit pose (a flat exit road, or an exit road on the
+  topography), the design validator, pins, segment overrides, bit-for-bit recipe
+  replay, topography daylight clipping (in-house and through `wireframes`),
+  constrained Delaunay pit surfaces with multi-ring benches, horizontal and
+  draped dump lifts (berm setbacks on a topography included) with closed
+  `to_surface` solids, reconciliation tables with per-sector achieved overall
+  slope, and bench-phase panels.
 
 ### M8: 2D limit-equilibrium slope checks on designed pits (Open pit)
 

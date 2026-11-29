@@ -1,5 +1,22 @@
 # M7: Parametric Pit and Dump Design and Shell-Versus-Design Reconciliation
 
+> **Implementation status (partial).** The shipped design differs from this note
+> in these points: offsets run the time-ordered wavefront of this note, and with
+> unequal segment distances the result is also joined with each segment's swept
+> strip and round end pieces; booleans snap-round to an extent-rebased integer
+> grid (Hobby snap rounding, exact ray classification); `RampRule` takes
+> `min_turn_radius_m`, `switchback_radius_m`, `switchback_graded`, and
+> `switchback_azimuths_deg`, and each ramp ends on a Dubins exit road to its
+> exit pose (flat at the rim, or on the ground with a topography); segment wall
+> azimuths come from the chord one block either side of each segment; pit
+> surfaces triangulate each band between strings with ear clipping plus Lawson
+> flips, and ramp road edges are not constraints (the one missing item);
+> topography clipping runs through `wireframes` or an in-house triangle clipper;
+> draped dumps take berm setbacks and `to_surface` builds a height-field solid;
+> reconciliation is `DesignedPit.reconcile` returning a `PitReconciliation` of
+> `by_bench`, `summary`, and `sectors`, and `pit_panels` builds bench-phase
+> panels.
+
 ## 1. Purpose and User-Facing Workflow
 
 Milestone 7 delivers full parametric open-pit and waste-dump design in `crates/design` (`mineplanning-design`), following the owner's 2026-11-19 decision:

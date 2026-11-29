@@ -1,0 +1,2092 @@
+//! Plan (2D) geometry kernel: integer-snapped polygon booleans, variable-distance
+//! offsets of closed regions and open strings, and string cleanup.
+//!
+//! Closed rings are vertex lists without a repeated closing vertex. A region is a
+//! set of rings: outer rings counter-clockwise, holes clockwise, so the region lies
+//! on the left of every directed edge.
+
+use std::collections::HashMap;
+
+pub type P2 = [f64; 2];
+pub type Ring = Vec<P2>;
+pub type Region = Vec<Ring>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoolOp {
+    Union,
+    Intersection,
+    Difference,
+    Xor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillRule {
+    NonZero,
+    Positive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Join {
+    #[serde(rename = "mitre")]
+    Mitre,
+    #[serde(rename = "round")]
+    Round,
+    #[serde(rename = "square")]
+    Square,
+}
+
+impl Join {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "mitre" | "miter" => Some(Self::Mitre),
+            "round" => Some(Self::Round),
+            "square" => Some(Self::Square),
+            _ => None,
+        }
+    }
+}
+
+pub fn sub(a: P2, b: P2) -> P2 {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+pub fn add(a: P2, b: P2) -> P2 {
+    [a[0] + b[0], a[1] + b[1]]
+}
+
+pub fn scale(a: P2, s: f64) -> P2 {
+    [a[0] * s, a[1] * s]
+}
+
+pub fn dot(a: P2, b: P2) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+
+pub fn cross(a: P2, b: P2) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+pub fn norm(a: P2) -> f64 {
+    a[0].hypot(a[1])
+}
+
+pub fn dist(a: P2, b: P2) -> f64 {
+    norm(sub(a, b))
+}
+
+/// Shoelace signed area, positive when counter-clockwise.
+pub fn signed_area(ring: &[P2]) -> f64 {
+    let n = ring.len();
+    if n < 3 {
+        return 0.0;
+    }
+    // Rebase on the first vertex so large map coordinates do not cancel.
+    let o = ring[0];
+    let mut s = 0.0;
+    for i in 1..n - 1 {
+        s += cross(sub(ring[i], o), sub(ring[i + 1], o));
+    }
+    0.5 * s
+}
+
+pub fn region_area(region: &[Ring]) -> f64 {
+    region.iter().map(|r| signed_area(r)).sum()
+}
+
+pub fn perimeter(ring: &[P2]) -> f64 {
+    let n = ring.len();
+    (0..n).map(|i| dist(ring[i], ring[(i + 1) % n])).sum()
+}
+
+/// Sum of the winding numbers of `rings` around `p`.
+pub fn winding(p: P2, rings: &[Ring]) -> i32 {
+    let mut w = 0;
+    for ring in rings {
+        let n = ring.len();
+        for i in 0..n {
+            let a = ring[i];
+            let b = ring[(i + 1) % n];
+            if a[1] <= p[1] {
+                if b[1] > p[1] && cross(sub(b, a), sub(p, a)) > 0.0 {
+                    w += 1;
+                }
+            } else if b[1] <= p[1] && cross(sub(b, a), sub(p, a)) < 0.0 {
+                w -= 1;
+            }
+        }
+    }
+    w
+}
+
+pub fn contains(region: &[Ring], p: P2) -> bool {
+    winding(p, region) > 0
+}
+
+pub fn bbox(region: &[Ring]) -> Option<[f64; 4]> {
+    let mut b = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut any = false;
+    for r in region {
+        for p in r {
+            any = true;
+            b[0] = b[0].min(p[0]);
+            b[1] = b[1].min(p[1]);
+            b[2] = b[2].max(p[0]);
+            b[3] = b[3].max(p[1]);
+        }
+    }
+    any.then_some(b)
+}
+
+/// Closest point on segment `ab` to `p`, with its parameter in `[0, 1]`.
+pub fn closest_on_segment(p: P2, a: P2, b: P2) -> (P2, f64) {
+    let ab = sub(b, a);
+    let l2 = dot(ab, ab);
+    if l2 == 0.0 {
+        return (a, 0.0);
+    }
+    let t = (dot(sub(p, a), ab) / l2).clamp(0.0, 1.0);
+    (add(a, scale(ab, t)), t)
+}
+
+/// Distance from `p` to the boundary of `region`.
+pub fn boundary_distance(p: P2, region: &[Ring]) -> f64 {
+    let mut best = f64::INFINITY;
+    for r in region {
+        let n = r.len();
+        for i in 0..n {
+            let (q, _) = closest_on_segment(p, r[i], r[(i + 1) % n]);
+            best = best.min(dist(p, q));
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Booleans
+// ---------------------------------------------------------------------------
+
+type IP = [i64; 2];
+
+fn orient(a: IP, b: IP, c: IP) -> i128 {
+    let abx = i128::from(b[0] - a[0]);
+    let aby = i128::from(b[1] - a[1]);
+    let acx = i128::from(c[0] - a[0]);
+    let acy = i128::from(c[1] - a[1]);
+    abx * acy - aby * acx
+}
+
+fn on_segment(p: IP, a: IP, b: IP) -> bool {
+    p != a
+        && p != b
+        && p[0] >= a[0].min(b[0])
+        && p[0] <= a[0].max(b[0])
+        && p[1] >= a[1].min(b[1])
+        && p[1] <= a[1].max(b[1])
+        && orient(a, b, p) == 0
+}
+
+/// Extent-rebased snapping frame: `q = round((p - centre) * scale)`.
+struct Frame {
+    centre: P2,
+    scale: f64,
+}
+
+impl Frame {
+    fn new(b: [f64; 4]) -> Self {
+        let centre = [0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])];
+        let extent = (b[2] - b[0]).max(b[3] - b[1]).max(1e-9);
+        // A power of two keeps the scaling exact; 4e8 units over the extent keeps
+        // every orientation product far inside i128 and every coordinate exact in f64.
+        let exp = (4e8 / extent).log2().floor().clamp(-60.0, 60.0);
+        Self {
+            centre,
+            scale: exp.exp2(),
+        }
+    }
+
+    fn snap(&self, p: P2) -> IP {
+        [
+            ((p[0] - self.centre[0]) * self.scale).round() as i64,
+            ((p[1] - self.centre[1]) * self.scale).round() as i64,
+        ]
+    }
+
+    fn back(&self, q: IP) -> P2 {
+        [
+            q[0] as f64 / self.scale + self.centre[0],
+            q[1] as f64 / self.scale + self.centre[1],
+        ]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Edge {
+    a: IP,
+    b: IP,
+    group: u8,
+}
+
+fn snap_edges(frame: &Frame, region: &[Ring], group: u8, out: &mut Vec<Edge>) {
+    for ring in region {
+        let pts: Vec<IP> = ring.iter().map(|&p| frame.snap(p)).collect();
+        let n = pts.len();
+        if n < 3 {
+            continue;
+        }
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            if a != b {
+                out.push(Edge { a, b, group });
+            }
+        }
+    }
+}
+
+/// Pairs of edges whose x and y ranges overlap, from a sweep in x.
+fn candidate_pairs(edges: &[Edge], mut visit: impl FnMut(usize, usize)) {
+    let mut order: Vec<usize> = (0..edges.len()).collect();
+    order.sort_by_key(|&i| edges[i].a[0].min(edges[i].b[0]));
+    for (oi, &i) in order.iter().enumerate() {
+        let e = edges[i];
+        let xmax = e.a[0].max(e.b[0]);
+        let (ymin, ymax) = (e.a[1].min(e.b[1]), e.a[1].max(e.b[1]));
+        for &j in &order[oi + 1..] {
+            let f = edges[j];
+            if f.a[0].min(f.b[0]) > xmax {
+                break;
+            }
+            if f.a[1].max(f.b[1]) < ymin || f.a[1].min(f.b[1]) > ymax {
+                continue;
+            }
+            visit(i, j);
+        }
+    }
+}
+
+fn proper_crossing(e: Edge, f: Edge) -> Option<P2> {
+    let d1 = orient(f.a, f.b, e.a);
+    let d2 = orient(f.a, f.b, e.b);
+    let d3 = orient(e.a, e.b, f.a);
+    let d4 = orient(e.a, e.b, f.b);
+    if ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0)) {
+        let t = d1 as f64 / (d1 - d2) as f64;
+        Some([
+            e.a[0] as f64 + t * (e.b[0] - e.a[0]) as f64,
+            e.a[1] as f64 + t * (e.b[1] - e.a[1]) as f64,
+        ])
+    } else {
+        None
+    }
+}
+
+/// Whether segment `a b` meets the closed unit square centred on lattice point `h`.
+fn meets_pixel(a: IP, b: IP, h: IP) -> bool {
+    let (a2, b2) = ([2 * a[0], 2 * a[1]], [2 * b[0], 2 * b[1]]);
+    let (cx, cy) = (2 * h[0], 2 * h[1]);
+    if a2[0].max(b2[0]) < cx - 1 || a2[0].min(b2[0]) > cx + 1 {
+        return false;
+    }
+    if a2[1].max(b2[1]) < cy - 1 || a2[1].min(b2[1]) > cy + 1 {
+        return false;
+    }
+    let s: Vec<i128> = [
+        [cx - 1, cy - 1],
+        [cx + 1, cy - 1],
+        [cx + 1, cy + 1],
+        [cx - 1, cy + 1],
+    ]
+    .iter()
+    .map(|&c| orient(a2, b2, c).signum())
+    .collect();
+    !(s.iter().all(|&v| v > 0) || s.iter().all(|&v| v < 0))
+}
+
+/// Snap rounding (Hobby): every vertex and every rounded crossing is a hot pixel,
+/// and each edge is rerouted through the centres of the hot pixels it passes
+/// through, so the rounded edges meet only at lattice points. Collinear overlaps
+/// and T-junctions left over are then split exactly at existing lattice points.
+fn split_edges(edges: Vec<Edge>) -> Vec<Edge> {
+    let mut hot: Vec<IP> = edges.iter().flat_map(|e| [e.a, e.b]).collect();
+    candidate_pairs(&edges, |i, j| {
+        if let Some(p) = proper_crossing(edges[i], edges[j]) {
+            hot.push([p[0].round() as i64, p[1].round() as i64]);
+        }
+    });
+    hot.sort_unstable();
+    hot.dedup();
+    let (mut lo, mut hi) = ([i64::MAX; 2], [i64::MIN; 2]);
+    for h in &hot {
+        for ax in 0..2 {
+            lo[ax] = lo[ax].min(h[ax]);
+            hi[ax] = hi[ax].max(h[ax]);
+        }
+    }
+    let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1);
+    let cell = (extent / ((hot.len() as f64).sqrt().ceil() as i64).max(1)).max(2);
+    let key = |p: IP| {
+        (
+            (p[0] - lo[0]).div_euclid(cell),
+            (p[1] - lo[1]).div_euclid(cell),
+        )
+    };
+    let mut grid: HashMap<(i64, i64), Vec<IP>> = HashMap::with_capacity(hot.len());
+    for &h in &hot {
+        grid.entry(key(h)).or_default().push(h);
+    }
+    let mut out: Vec<Edge> = Vec::with_capacity(edges.len() * 2);
+    for e in &edges {
+        let (k0, k1) = (
+            key([e.a[0].min(e.b[0]) - 1, e.a[1].min(e.b[1]) - 1]),
+            key([e.a[0].max(e.b[0]) + 1, e.a[1].max(e.b[1]) + 1]),
+        );
+        let d = [i128::from(e.b[0] - e.a[0]), i128::from(e.b[1] - e.a[1])];
+        let mut via: Vec<(i128, IP)> = Vec::new();
+        for gx in k0.0..=k1.0 {
+            for gy in k0.1..=k1.1 {
+                let Some(cands) = grid.get(&(gx, gy)) else {
+                    continue;
+                };
+                for &h in cands {
+                    if meets_pixel(e.a, e.b, h) {
+                        let t = i128::from(h[0] - e.a[0]) * d[0] + i128::from(h[1] - e.a[1]) * d[1];
+                        via.push((t, h));
+                    }
+                }
+            }
+        }
+        via.sort_unstable();
+        let mut prev = e.a;
+        for (_, p) in via.into_iter().chain(std::iter::once((0, e.b))) {
+            if p != prev {
+                out.push(Edge {
+                    a: prev,
+                    b: p,
+                    group: e.group,
+                });
+                prev = p;
+            }
+        }
+    }
+    // Exact splits at lattice points lying inside other edges (no rounding).
+    for _round in 0..64 {
+        let mut splits: Vec<Vec<IP>> = vec![Vec::new(); out.len()];
+        let mut any = false;
+        candidate_pairs(&out, |i, j| {
+            let (e, f) = (out[i], out[j]);
+            for (p, target) in [(e.a, j), (e.b, j), (f.a, i), (f.b, i)] {
+                let t = out[target];
+                if on_segment(p, t.a, t.b) {
+                    splits[target].push(p);
+                    any = true;
+                }
+            }
+        });
+        if !any {
+            break;
+        }
+        let mut next = Vec::with_capacity(out.len() + 16);
+        for (i, e) in out.iter().enumerate() {
+            let s = &mut splits[i];
+            if s.is_empty() {
+                next.push(*e);
+                continue;
+            }
+            let d = [i128::from(e.b[0] - e.a[0]), i128::from(e.b[1] - e.a[1])];
+            s.sort_by_key(|p| i128::from(p[0] - e.a[0]) * d[0] + i128::from(p[1] - e.a[1]) * d[1]);
+            s.dedup();
+            let mut prev = e.a;
+            for &p in s.iter().chain(std::iter::once(&e.b)) {
+                if p != prev {
+                    next.push(Edge {
+                        a: prev,
+                        b: p,
+                        group: e.group,
+                    });
+                    prev = p;
+                }
+            }
+        }
+        out = next;
+    }
+    out
+}
+
+/// Exact winding numbers of both groups on the left of a sub-edge, from integer
+/// axis-aligned rays cast from the sub-edge midpoint (coordinates doubled so the
+/// midpoint is a lattice point). Edges are bucketed by y for horizontal rays and by x
+/// for vertical ones.
+struct WindingIndex<'a> {
+    edges: &'a [Edge],
+    lo: [i64; 2],
+    step: [i64; 2],
+    buckets: [Vec<Vec<u32>>; 2],
+}
+
+impl<'a> WindingIndex<'a> {
+    fn new(edges: &'a [Edge]) -> Self {
+        let nb = ((edges.len() as f64).sqrt().ceil() as usize).clamp(1, 4096);
+        let mut lo = [i64::MAX; 2];
+        let mut hi = [i64::MIN; 2];
+        for e in edges {
+            for ax in 0..2 {
+                lo[ax] = lo[ax].min(e.a[ax].min(e.b[ax]));
+                hi[ax] = hi[ax].max(e.a[ax].max(e.b[ax]));
+            }
+        }
+        let mut step = [1i64; 2];
+        let mut buckets = [vec![Vec::new(); nb], vec![Vec::new(); nb]];
+        for ax in 0..2 {
+            step[ax] = ((hi[ax] - lo[ax]) / nb as i64 + 1).max(1);
+            for (k, e) in edges.iter().enumerate() {
+                let b0 = ((e.a[ax].min(e.b[ax]) - lo[ax]) / step[ax]) as usize;
+                let b1 = ((e.a[ax].max(e.b[ax]) - lo[ax]) / step[ax]) as usize;
+                for b in &mut buckets[ax][b0.min(nb - 1)..=b1.min(nb - 1)] {
+                    b.push(k as u32);
+                }
+            }
+        }
+        Self {
+            edges,
+            lo,
+            step,
+            buckets,
+        }
+    }
+
+    /// Winding numbers just left of the directed sub-edge @@lo -> hi@@, ignoring
+    /// edges that coincide with it (their step is added by the caller).
+    fn left_of(&self, lo: IP, hi: IP) -> [i32; 2] {
+        let d = [hi[0] - lo[0], hi[1] - lo[1]];
+        // Axis direction pointing most into the left half-plane of d.
+        let dirs: [([i64; 2], i64); 4] = [
+            ([1, 0], -d[1]),
+            ([0, 1], d[0]),
+            ([-1, 0], d[1]),
+            ([0, -1], -d[0]),
+        ];
+        let (r, _) = dirs.into_iter().max_by_key(|&(_, c)| c).unwrap();
+        let m = [lo[0] + hi[0], lo[1] + hi[1]];
+        // A horizontal ray needs edges spanning m's y (axis 1), a vertical one m's x.
+        let ax = if r[1] == 0 { 1 } else { 0 };
+        let nb = self.buckets[ax].len() as i64;
+        let bi = (m[ax].div_euclid(2) - self.lo[ax]).div_euclid(self.step[ax]);
+        let mut w = [0i32; 2];
+        if bi < 0 || bi >= nb {
+            return w;
+        }
+        let side = |q: IP| r[0] * (2 * q[1] - m[1]) - r[1] * (2 * q[0] - m[0]);
+        for &ei in &self.buckets[ax][bi as usize] {
+            let e = self.edges[ei as usize];
+            let (sa, sb) = (side(e.a), side(e.b));
+            let a2 = [2 * e.a[0], 2 * e.a[1]];
+            let b2 = [2 * e.b[0], 2 * e.b[1]];
+            if sa <= 0 && sb > 0 {
+                if orient(a2, b2, m) > 0 {
+                    w[e.group as usize] += 1;
+                }
+            } else if sb <= 0 && sa > 0 && orient(a2, b2, m) < 0 {
+                w[e.group as usize] -= 1;
+            }
+        }
+        w
+    }
+}
+
+fn filled(w: i32, fill: FillRule) -> bool {
+    match fill {
+        FillRule::NonZero => w != 0,
+        FillRule::Positive => w > 0,
+    }
+}
+
+fn apply(op: BoolOp, a: bool, b: bool) -> bool {
+    match op {
+        BoolOp::Union => a || b,
+        BoolOp::Intersection => a && b,
+        BoolOp::Difference => a && !b,
+        BoolOp::Xor => a != b,
+    }
+}
+
+/// Polygon boolean of subject `a` and clip `b` under one fill rule.
+///
+/// Coordinates are rebased on the joint bounding-box centre and snapped to a
+/// power-of-two integer grid of about `4e8` units across the extent, so the
+/// resolution depends only on the extent, never on map-coordinate magnitude.
+pub fn boolean(a: &[Ring], b: &[Ring], op: BoolOp, fill: FillRule) -> Region {
+    match classify(a, b, op, fill) {
+        Some((frame, out)) => assemble(&frame, out, 2),
+        None => Vec::new(),
+    }
+}
+
+/// Directed boundary sub-edges of the boolean result (filled side on the left).
+fn classify(a: &[Ring], b: &[Ring], op: BoolOp, fill: FillRule) -> Option<(Frame, Vec<(IP, IP)>)> {
+    let all: Vec<Ring> = a.iter().chain(b.iter()).cloned().collect();
+    let bb = bbox(&all)?;
+    let frame = Frame::new(bb);
+    let mut edges = Vec::new();
+    snap_edges(&frame, a, 0, &mut edges);
+    snap_edges(&frame, b, 1, &mut edges);
+    if edges.is_empty() {
+        return None;
+    }
+    let edges = split_edges(edges);
+    let index = WindingIndex::new(&edges);
+    // Net direction of the coincident copies of each sub-edge, per group
+    // (+1 for lo -> hi): the winding step from its right side to its left.
+    let mut net: HashMap<(IP, IP), [i32; 2]> = HashMap::with_capacity(edges.len());
+    for e in &edges {
+        let (key, s) = if e.a <= e.b {
+            ((e.a, e.b), 1)
+        } else {
+            ((e.b, e.a), -1)
+        };
+        net.entry(key).or_insert([0, 0])[e.group as usize] += s;
+    }
+    let mut keys: Vec<(IP, IP)> = net.keys().copied().collect();
+    keys.sort_unstable();
+    let mut out: Vec<(IP, IP)> = Vec::new();
+    for key in keys {
+        let (lo, hi) = key;
+        let step = net[&key];
+        let wl = index.left_of(lo, hi);
+        let wr = [wl[0] - step[0], wl[1] - step[1]];
+        let left = apply(op, filled(wl[0], fill), filled(wl[1], fill));
+        let right = apply(op, filled(wr[0], fill), filled(wr[1], fill));
+        if left && !right {
+            out.push((lo, hi));
+        } else if right && !left {
+            out.push((hi, lo));
+        }
+    }
+    Some((frame, out))
+}
+
+fn assemble(frame: &Frame, edges: Vec<(IP, IP)>, slack: i128) -> Region {
+    let mut outgoing: HashMap<IP, Vec<usize>> = HashMap::with_capacity(edges.len());
+    for (k, e) in edges.iter().enumerate() {
+        outgoing.entry(e.0).or_default().push(k);
+    }
+    let mut used = vec![false; edges.len()];
+    let mut rings = Vec::new();
+    for start in 0..edges.len() {
+        if used[start] {
+            continue;
+        }
+        let mut ring: Vec<IP> = Vec::new();
+        let mut k = start;
+        loop {
+            used[k] = true;
+            let (a, b) = edges[k];
+            ring.push(a);
+            if b == edges[start].0 {
+                break;
+            }
+            let din = [(b[0] - a[0]) as f64, (b[1] - a[1]) as f64];
+            let mut best: Option<(f64, usize)> = None;
+            if let Some(cands) = outgoing.get(&b) {
+                for &c in cands {
+                    if used[c] {
+                        continue;
+                    }
+                    let e = edges[c];
+                    let dout = [(e.1[0] - e.0[0]) as f64, (e.1[1] - e.0[1]) as f64];
+                    let turn = cross(din, dout).atan2(dot(din, dout));
+                    if best.is_none_or(|(t, _)| turn > t) {
+                        best = Some((turn, c));
+                    }
+                }
+            }
+            match best {
+                Some((_, c)) => k = c,
+                None => break,
+            }
+        }
+        let ring = drop_collinear(ring, slack);
+        if ring.len() >= 3 {
+            rings.push(ring.into_iter().map(|q| frame.back(q)).collect());
+        }
+    }
+    // Deterministic order: largest absolute area first, ties by first vertex.
+    rings.sort_by(|r: &Ring, s: &Ring| {
+        signed_area(s)
+            .abs()
+            .total_cmp(&signed_area(r).abs())
+            .then(r[0][0].total_cmp(&s[0][0]))
+            .then(r[0][1].total_cmp(&s[0][1]))
+    });
+    rings
+}
+
+/// Drops vertices within `slack` snapped units of the chord of their neighbours (and
+/// between them), which removes the near-collinear vertices snap rounding leaves
+/// where offset pieces meet; geometry moves by at most `slack` units.
+fn drop_collinear(mut ring: Vec<IP>, slack: i128) -> Vec<IP> {
+    loop {
+        let n = ring.len();
+        if n < 3 {
+            return ring;
+        }
+        let mut keep: Vec<IP> = Vec::with_capacity(n);
+        let mut changed = false;
+        // A vertex is tested only against neighbours that stay, so one pass never
+        // drops two adjacent vertices (which would let the error accumulate).
+        let mut first_dropped = false;
+        let mut prev_dropped = false;
+        for i in 0..n {
+            let p = *keep.last().unwrap_or(&ring[(i + n - 1) % n]);
+            let c = ring[i];
+            let q = ring[(i + 1) % n];
+            let pq = [i128::from(q[0] - p[0]), i128::from(q[1] - p[1])];
+            let len2 = pq[0] * pq[0] + pq[1] * pq[1];
+            let o = orient(p, c, q);
+            let between = |u: IP, v: IP, w: IP| {
+                i128::from(u[0] - v[0]) * i128::from(w[0] - v[0])
+                    + i128::from(u[1] - v[1]) * i128::from(w[1] - v[1])
+                    > 0
+            };
+            let pinned = prev_dropped || (i == n - 1 && first_dropped);
+            if p == c
+                || (!pinned
+                    && o * o <= slack * slack * len2
+                    && between(c, p, q)
+                    && between(c, q, p))
+            {
+                changed = true;
+                prev_dropped = true;
+                first_dropped |= i == 0;
+                continue;
+            }
+            prev_dropped = false;
+            keep.push(c);
+        }
+        if !changed {
+            return keep;
+        }
+        ring = keep;
+    }
+}
+
+/// Union of many rings under the positive fill rule.
+pub fn union_all(parts: &[Ring]) -> Region {
+    boolean(parts, &[], BoolOp::Union, FillRule::Positive)
+}
+
+/// Self-union under the positive fill rule: splits self-crossing rings and drops
+/// inverted loops.
+pub fn normalize(region: &[Ring]) -> Region {
+    boolean(region, &[], BoolOp::Union, FillRule::Positive)
+}
+
+pub fn ccw(mut ring: Ring) -> Ring {
+    if signed_area(&ring) < 0.0 {
+        ring.reverse();
+    }
+    ring
+}
+
+/// The ring of largest positive area (the main outer ring), if any.
+pub fn main_ring(region: &[Ring]) -> Option<&Ring> {
+    region
+        .iter()
+        .filter(|r| signed_area(r) > 0.0)
+        .max_by(|a, b| signed_area(a).total_cmp(&signed_area(b)))
+}
+
+/// Boundary of the set cells of an @@nx@@ by @@ny@@ raster (x fastest) whose cell
+/// @@(0, 0)@@ has minimum corner @@origin@@; diagonal neighbours stay separate rings.
+pub fn raster_region(mask: &[bool], nx: usize, ny: usize, origin: P2, cell: P2) -> Region {
+    let at = |ix: i64, iy: i64| {
+        ix >= 0
+            && iy >= 0
+            && (ix as usize) < nx
+            && (iy as usize) < ny
+            && mask[iy as usize * nx + ix as usize]
+    };
+    let mut edges: Vec<(IP, IP)> = Vec::new();
+    for iy in 0..ny as i64 {
+        for ix in 0..nx as i64 {
+            if !at(ix, iy) {
+                continue;
+            }
+            if !at(ix, iy - 1) {
+                edges.push(([ix, iy], [ix + 1, iy]));
+            }
+            if !at(ix + 1, iy) {
+                edges.push(([ix + 1, iy], [ix + 1, iy + 1]));
+            }
+            if !at(ix, iy + 1) {
+                edges.push(([ix + 1, iy + 1], [ix, iy + 1]));
+            }
+            if !at(ix - 1, iy) {
+                edges.push(([ix, iy + 1], [ix, iy]));
+            }
+        }
+    }
+    let unit = Frame {
+        centre: [0.0, 0.0],
+        scale: 1.0,
+    };
+    assemble(&unit, edges, 0)
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .map(|p| [origin[0] + p[0] * cell[0], origin[1] + p[1] * cell[1]])
+                .collect()
+        })
+        .collect()
+}
+
+/// Arc-length view of a closed ring.
+#[derive(Clone, Debug)]
+pub struct RingPath {
+    pub pts: Vec<P2>,
+    /// Arc length at each vertex, with the ring length appended.
+    pub cum: Vec<f64>,
+    pub length: f64,
+}
+
+impl RingPath {
+    pub fn new(ring: &[P2]) -> Self {
+        let n = ring.len();
+        let mut cum = Vec::with_capacity(n + 1);
+        let mut s = 0.0;
+        cum.push(0.0);
+        for i in 0..n {
+            s += dist(ring[i], ring[(i + 1) % n]);
+            cum.push(s);
+        }
+        Self {
+            pts: ring.to_vec(),
+            cum,
+            length: s,
+        }
+    }
+
+    /// Point at arc length @@s@@ (taken modulo the ring length).
+    pub fn at(&self, s: f64) -> P2 {
+        let n = self.pts.len();
+        let s = s.rem_euclid(self.length);
+        let i = match self.cum.binary_search_by(|c| c.total_cmp(&s)) {
+            Ok(i) => i.min(n - 1),
+            Err(i) => (i - 1).min(n - 1),
+        };
+        let seg = self.cum[i + 1] - self.cum[i];
+        let t = if seg > 0.0 {
+            (s - self.cum[i]) / seg
+        } else {
+            0.0
+        };
+        let a = self.pts[i];
+        let b = self.pts[(i + 1) % n];
+        add(a, scale(sub(b, a), t))
+    }
+
+    /// Nearest point: @@(arc length, point, distance)@@.
+    pub fn project(&self, p: P2) -> (f64, P2, f64) {
+        let n = self.pts.len();
+        let mut best = (0.0, self.pts[0], f64::INFINITY);
+        for i in 0..n {
+            let (q, t) = closest_on_segment(p, self.pts[i], self.pts[(i + 1) % n]);
+            let d = dist(p, q);
+            if d < best.2 {
+                best = (self.cum[i] + t * (self.cum[i + 1] - self.cum[i]), q, d);
+            }
+        }
+        best
+    }
+
+    /// Farthest crossing of the ray from @@c@@ at angle @@theta@@ with the ring, or the
+    /// nearest point to a far point on the ray when the ray misses.
+    pub fn ray_hit(&self, c: P2, theta: f64) -> (f64, P2) {
+        let dir = [theta.cos(), theta.sin()];
+        let n = self.pts.len();
+        let mut best: Option<(f64, f64, P2)> = None;
+        for i in 0..n {
+            let a = self.pts[i];
+            let b = self.pts[(i + 1) % n];
+            let e = sub(b, a);
+            let den = cross(dir, e);
+            if den.abs() < 1e-300 {
+                continue;
+            }
+            let ac = sub(a, c);
+            let t = cross(ac, e) / den;
+            let u = cross(ac, dir) / den;
+            if t >= 0.0 && (0.0..=1.0).contains(&u) && best.is_none_or(|(bt, _, _)| t > bt) {
+                let s = self.cum[i] + u * (self.cum[i + 1] - self.cum[i]);
+                best = Some((t, s, add(a, scale(e, u))));
+            }
+        }
+        match best {
+            Some((_, s, q)) => (s, q),
+            None => {
+                let far = add(c, scale(dir, 4.0 * self.length.max(1.0)));
+                let (s, q, _) = self.project(far);
+                (s, q)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offsets
+// ---------------------------------------------------------------------------
+
+fn rotate(v: P2, a: f64) -> P2 {
+    let (s, c) = a.sin_cos();
+    [c * v[0] - s * v[1], s * v[0] + c * v[1]]
+}
+
+/// Join fan between offset directions `ua` (distance `da`) and `ub` (distance `db`),
+/// relative to the corner and excluding the two tangent points: circumscribed arc
+/// pieces of at most `step` radians (round) or one bevel at the bisector (square,
+/// and mitres past the limit).
+fn join_points(ua: P2, ub: P2, da: f64, db: f64, join: Join, step: f64) -> Vec<P2> {
+    let phi = cross(ua, ub).atan2(dot(ua, ub));
+    let m = match join {
+        Join::Round => ((phi.abs() / step).ceil() as usize).max(1),
+        Join::Mitre | Join::Square => 2,
+    };
+    let half = 0.5 * phi / m as f64;
+    let c = half.cos();
+    (0..m)
+        .map(|i| {
+            let f = (i as f64 + 0.5) / m as f64;
+            let r = (da + (db - da) * f) / c;
+            scale(rotate(ua, phi * f), r)
+        })
+        .collect()
+}
+
+const NIL: usize = usize::MAX;
+/// Sine of the angle below which two wavefront lines count as parallel.
+const PARALLEL: f64 = 1e-9;
+
+/// Moving line `m . x = c + t d` with unit normal `m` pointing into the swept side.
+#[derive(Clone, Copy, Debug)]
+struct WLine {
+    m: P2,
+    c: f64,
+    d: f64,
+    /// False for the butt lines of open strings, which nothing can hit.
+    real: bool,
+}
+
+impl WLine {
+    fn tangent(&self) -> P2 {
+        [self.m[1], -self.m[0]]
+    }
+
+    fn gap(&self, p: P2, t: f64) -> f64 {
+        dot(self.m, p) - self.c - t * self.d
+    }
+}
+
+/// Wavefront vertex moving as `p0 + v (t - t0)` between lines `lin` and `lout`.
+#[derive(Clone, Copy, Debug)]
+struct WVert {
+    p0: P2,
+    t0: f64,
+    v: P2,
+    lin: usize,
+    lout: usize,
+    prev: usize,
+    next: usize,
+    alive: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WEvent {
+    t: f64,
+    split: bool,
+    a: usize,
+    b: usize,
+}
+
+impl PartialEq for WEvent {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for WEvent {}
+
+impl PartialOrd for WEvent {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl Ord for WEvent {
+    // Reversed so the max-heap pops the earliest event; ties go edge events first,
+    // then by vertex and line index, which keeps the run deterministic.
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        o.t.total_cmp(&self.t)
+            .then(o.split.cmp(&self.split))
+            .then(o.a.cmp(&self.a))
+            .then(o.b.cmp(&self.b))
+    }
+}
+
+fn solve(a: &WLine, b: &WLine) -> Option<P2> {
+    let det = cross(a.m, b.m);
+    if det.abs() <= PARALLEL {
+        return None;
+    }
+    Some([
+        (a.d * b.m[1] - b.d * a.m[1]) / det,
+        (a.m[0] * b.d - b.m[0] * a.d) / det,
+    ])
+}
+
+/// Time-parametrized wavefront: every line moves to its offset at `t = 1` and edge
+/// (collapse), split, and vanish events are processed in ascending `t`. The swept
+/// side is on the left of every directed edge.
+struct Wave {
+    lines: Vec<WLine>,
+    verts: Vec<WVert>,
+    by_line: Vec<Vec<usize>>,
+    heap: std::collections::BinaryHeap<WEvent>,
+    tol: f64,
+    open: bool,
+}
+
+impl Wave {
+    fn new(extent: f64, open: bool) -> Self {
+        Self {
+            lines: Vec::new(),
+            verts: Vec::new(),
+            by_line: Vec::new(),
+            heap: std::collections::BinaryHeap::new(),
+            tol: 1e-10 * (1.0 + extent),
+            open,
+        }
+    }
+
+    /// Join fan from line `la` to line `lb`: offset points relative to the corner.
+    fn fan_points(&self, la: usize, lb: usize, join: Join, step: f64) -> Vec<P2> {
+        let (a, b) = (self.lines[la], self.lines[lb]);
+        let mut q = vec![scale(a.m, a.d)];
+        q.extend(join_points(a.m, b.m, a.d, b.d, join, step));
+        q.push(scale(b.m, b.d));
+        // Circumscribed round pieces start and end on the edge lines.
+        if (dot(a.m, q[1]) - a.d).abs() <= 1e-12 * (1.0 + a.d) {
+            q.remove(0);
+        }
+        if q.len() > 1 && (dot(b.m, q[q.len() - 2]) - b.d).abs() <= 1e-12 * (1.0 + b.d) {
+            q.pop();
+        }
+        q
+    }
+
+    fn at(&self, i: usize, t: f64) -> P2 {
+        let v = &self.verts[i];
+        add(v.p0, scale(v.v, t - v.t0))
+    }
+
+    fn line(&mut self, m: P2, p: P2, t: f64, d: f64, real: bool) -> usize {
+        self.lines.push(WLine {
+            m,
+            c: dot(m, p) - t * d,
+            d,
+            real,
+        });
+        self.by_line.push(Vec::new());
+        self.lines.len() - 1
+    }
+
+    fn edge_line(&mut self, a: P2, b: P2, d: f64) -> usize {
+        let t = sub(b, a);
+        let l = norm(t);
+        self.line([-t[1] / l, t[0] / l], a, 0.0, d, true)
+    }
+
+    fn vert(&mut self, p: P2, t: f64, v: P2, lin: usize, lout: usize) -> usize {
+        self.verts.push(WVert {
+            p0: p,
+            t0: t,
+            v,
+            lin,
+            lout,
+            prev: NIL,
+            next: NIL,
+            alive: true,
+        });
+        let i = self.verts.len() - 1;
+        self.by_line[lout].push(i);
+        i
+    }
+
+    fn link(&mut self, a: usize, b: usize) {
+        if a != NIL {
+            self.verts[a].next = b;
+        }
+        if b != NIL {
+            self.verts[b].prev = a;
+        }
+    }
+
+    fn reflex(&self, i: usize) -> bool {
+        let v = &self.verts[i];
+        cross(self.lines[v.lin].tangent(), self.lines[v.lout].tangent()) < -PARALLEL
+    }
+
+    /// Chain of vertices at `p` (time `t`) whose velocities are the points `q`
+    /// reached at `t + 1`, joined by new lines, from line `la` to line `lb`.
+    fn fan(&mut self, p: P2, t: f64, q: &[P2], la: usize, lb: usize) -> (usize, usize) {
+        let mut q: Vec<P2> = q.to_vec();
+        q.dedup_by(|b, a| dist(*a, *b) <= 1e-15 * (1.0 + norm(*a)));
+        let mut lin = la;
+        let mut first = NIL;
+        let mut last = NIL;
+        for k in 0..q.len() {
+            let lout = if k + 1 == q.len() {
+                lb
+            } else {
+                let dir = sub(q[k + 1], q[k]);
+                let l = norm(dir);
+                let m = [-dir[1] / l, dir[0] / l];
+                self.line(m, p, t, dot(m, q[k]), true)
+            };
+            let i = self.vert(p, t, q[k], lin, lout);
+            if first == NIL {
+                first = i;
+            } else {
+                self.link(last, i);
+            }
+            last = i;
+            lin = lout;
+        }
+        (first, last)
+    }
+
+    /// Corner born at an event between `la` and `lb`; None for anti-parallel lines.
+    fn corner(&mut self, p: P2, t: f64, la: usize, lb: usize) -> Option<(usize, usize)> {
+        let (a, b) = (self.lines[la], self.lines[lb]);
+        if let Some(v) = solve(&a, &b) {
+            let i = self.vert(p, t, v, la, lb);
+            return Some((i, i));
+        }
+        if dot(a.m, b.m) < 0.0 {
+            return None;
+        }
+        if (a.d - b.d).abs() <= 1e-12 * (1.0 + a.d.abs().max(b.d.abs())) {
+            let i = self.vert(p, t, scale(a.m, a.d), la, lb);
+            return Some((i, i));
+        }
+        // Parallel lines at different speeds: a zero-speed step edge joins them.
+        let before = self.lines.len();
+        let r = self.fan(p, t, &[scale(a.m, a.d), scale(b.m, b.d)], la, lb);
+        for l in before..self.lines.len() {
+            self.splits_against(l, t);
+        }
+        Some(r)
+    }
+
+    /// Corner of the input at `t = 0`. Convex corners mitre (the lines of a convex
+    /// corner always meet ahead of both feet; a far mitre on a short edge is resolved
+    /// by its edge event). Reflex corners keep the mitre while it is at most twice the
+    /// larger distance, or a single round piece is the mitre; otherwise they get the
+    /// join fan.
+    fn start_corner(
+        &mut self,
+        p: P2,
+        la: usize,
+        lb: usize,
+        join: Option<(Join, f64)>,
+    ) -> (usize, usize) {
+        let (a, b) = (self.lines[la], self.lines[lb]);
+        let (ta, tb) = (a.tangent(), b.tangent());
+        let qa = scale(a.m, a.d);
+        let qb = scale(b.m, b.d);
+        let turn = cross(ta, tb);
+        let v = match solve(&a, &b) {
+            Some(v) => v,
+            None if dot(a.m, b.m) > 0.0 && (a.d - b.d).abs() <= 1e-12 * (1.0 + a.d.max(b.d)) => qa,
+            // Collinear edges at different distances step at the corner normal.
+            None => return self.fan(p, 0.0, &[qa, qb], la, lb),
+        };
+        if turn < -PARALLEL
+            && let Some((join, step)) = join
+            && (a.d > 0.0 || b.d > 0.0)
+        {
+            let short = norm(v) <= 2.0 * a.d.max(b.d);
+            let pieces = cross(a.m, b.m).atan2(dot(a.m, b.m)).abs() / step;
+            let keep = match join {
+                Join::Mitre => short,
+                Join::Round => pieces <= 1.0 && short,
+                Join::Square => false,
+            };
+            if !keep {
+                let q = self.fan_points(la, lb, join, step);
+                return self.fan(p, 0.0, &q, la, lb);
+            }
+        }
+        let i = self.vert(p, 0.0, v, la, lb);
+        (i, i)
+    }
+
+    fn edge_event(&mut self, u: usize, t: f64) {
+        if u == NIL {
+            return;
+        }
+        let w = self.verts[u].next;
+        if w == NIL {
+            return;
+        }
+        let tau = self.lines[self.verts[u].lout].tangent();
+        let len = dot(tau, sub(self.at(w, t), self.at(u, t)));
+        let rate = dot(tau, sub(self.verts[w].v, self.verts[u].v));
+        if rate < 0.0 {
+            let te = t + len.max(0.0) / -rate;
+            if te <= 1.0 {
+                self.heap.push(WEvent {
+                    t: te,
+                    split: false,
+                    a: u,
+                    b: w,
+                });
+            }
+        }
+    }
+
+    fn split_candidate(&mut self, v: usize, l: usize, t: f64) {
+        let line = self.lines[l];
+        let vx = self.verts[v];
+        if !line.real || l == vx.lin || l == vx.lout {
+            return;
+        }
+        let gap = line.gap(self.at(v, t), t);
+        let rate = dot(line.m, vx.v) - line.d;
+        if gap > self.tol && rate < 0.0 {
+            let ts = t + gap / -rate;
+            if ts <= 1.0 {
+                self.heap.push(WEvent {
+                    t: ts,
+                    split: true,
+                    a: v,
+                    b: l,
+                });
+            }
+        }
+    }
+
+    fn split_events(&mut self, v: usize, t: f64) {
+        if !self.reflex(v) {
+            return;
+        }
+        for l in 0..self.lines.len() {
+            self.split_candidate(v, l, t);
+        }
+    }
+
+    fn splits_against(&mut self, l: usize, t: f64) {
+        for v in 0..self.verts.len() {
+            if self.verts[v].alive && self.reflex(v) {
+                self.split_candidate(v, l, t);
+            }
+        }
+    }
+
+    /// Schedules the events of a new chain from `i` to `j` and its two outer edges.
+    fn schedule(&mut self, i: usize, j: usize, t: f64) {
+        self.edge_event(self.verts[i].prev, t);
+        let mut k = i;
+        loop {
+            self.edge_event(k, t);
+            self.split_events(k, t);
+            if k == j {
+                break;
+            }
+            k = self.verts[k].next;
+        }
+    }
+
+    fn kill(&mut self, i: usize) {
+        if i != NIL {
+            self.verts[i].alive = false;
+        }
+    }
+
+    fn alive(&self, i: usize) -> bool {
+        i != NIL && self.verts[i].alive
+    }
+
+    /// Links `p` to `n` through a corner between `la` and `lb` at `x`; folds
+    /// zero-width spikes (anti-parallel lines) back until a proper corner exists.
+    fn connect(
+        &mut self,
+        mut p: usize,
+        mut n: usize,
+        mut la: usize,
+        mut lb: usize,
+        mut x: P2,
+        t: f64,
+    ) -> usize {
+        loop {
+            if la == lb || (p != NIL && p == n) {
+                self.kill(p);
+                self.kill(n);
+                return NIL;
+            }
+            if let Some((i, j)) = self.corner(x, t, la, lb) {
+                self.link(p, i);
+                self.link(j, n);
+                self.schedule(i, j, t);
+                return i;
+            }
+            if p == NIL || n == NIL {
+                // A fold reaching the end of an open string: the end vertex absorbs it.
+                let keep = if p == NIL { n } else { p };
+                return keep;
+            }
+            let (xp, xn) = (self.at(p, t), self.at(n, t));
+            let (dp, dn) = (dist(xp, x), dist(xn, x));
+            if dp > dn + self.tol {
+                self.kill(n);
+                lb = self.verts[n].lout;
+                x = xn;
+                n = self.verts[n].next;
+            } else if dn > dp + self.tol {
+                self.kill(p);
+                la = self.verts[p].lin;
+                x = xp;
+                p = self.verts[p].prev;
+            } else {
+                self.kill(p);
+                self.kill(n);
+                la = self.verts[p].lin;
+                lb = self.verts[n].lout;
+                x = xp;
+                p = self.verts[p].prev;
+                n = self.verts[n].next;
+            }
+            if (p != NIL && !self.alive(p)) || (n != NIL && !self.alive(n)) {
+                self.kill(p);
+                self.kill(n);
+                return NIL;
+            }
+        }
+    }
+
+    /// Vanish event: drops the ring through `i` when it has fewer than three vertices
+    /// or no area at time `t`; open strings drop the closed loops a split cuts off.
+    fn check_ring(&mut self, i: usize, t: f64) -> Result<(), String> {
+        if !self.alive(i) {
+            return Ok(());
+        }
+        let mut ring = vec![i];
+        let mut k = self.verts[i].next;
+        while k != i {
+            if k == NIL {
+                return Ok(());
+            }
+            if ring.len() > self.verts.len() {
+                return Err("wavefront ring links are corrupted".into());
+            }
+            ring.push(k);
+            k = self.verts[k].next;
+        }
+        let pts: Vec<P2> = ring.iter().map(|&k| self.at(k, t)).collect();
+        let ext = bbox(std::slice::from_ref(&pts))
+            .map(|b| (b[2] - b[0]).max(b[3] - b[1]))
+            .unwrap_or(0.0);
+        if self.open || ring.len() < 3 || signed_area(&pts).abs() <= self.tol * (self.tol + ext) {
+            for k in ring {
+                self.kill(k);
+            }
+        }
+        Ok(())
+    }
+
+    fn collapse(&mut self, u: usize, w: usize, t: f64) -> Result<bool, String> {
+        if !self.alive(u) || !self.alive(w) || self.verts[u].next != w {
+            return Ok(false);
+        }
+        let x = scale(add(self.at(u, t), self.at(w, t)), 0.5);
+        let (p, n) = (self.verts[u].prev, self.verts[w].next);
+        let (la, lb) = (self.verts[u].lin, self.verts[w].lout);
+        self.kill(u);
+        self.kill(w);
+        if p == w {
+            return Ok(true);
+        }
+        let i = self.connect(p, n, la, lb, x, t);
+        self.check_ring(i, t)?;
+        Ok(true)
+    }
+
+    fn split(&mut self, v: usize, l: usize, t: f64) -> Result<bool, String> {
+        if !self.alive(v) {
+            return Ok(false);
+        }
+        let x = self.at(v, t);
+        let tau = self.lines[l].tangent();
+        let mut hit = NIL;
+        for idx in 0..self.by_line[l].len() {
+            let s = self.by_line[l][idx];
+            let w = self.verts[s].next;
+            if !self.verts[s].alive || w == NIL || s == v || w == v {
+                continue;
+            }
+            let (xs, xw) = (self.at(s, t), self.at(w, t));
+            let len = dot(tau, sub(xw, xs));
+            let a = dot(tau, sub(x, xs));
+            if len >= -self.tol && a >= -self.tol && a <= len + self.tol {
+                hit = s;
+                break;
+            }
+        }
+        if hit == NIL {
+            return Ok(false);
+        }
+        let (s, w) = (hit, self.verts[hit].next);
+        let (a, b) = (self.verts[v].prev, self.verts[v].next);
+        let (lin, lout) = (self.verts[v].lin, self.verts[v].lout);
+        self.kill(v);
+        let i = self.connect(a, w, lin, l, x, t);
+        let j = self.connect(s, b, l, lout, x, t);
+        self.check_ring(i, t)?;
+        self.check_ring(j, t)?;
+        Ok(true)
+    }
+
+    fn run(&mut self) -> Result<(), String> {
+        let mut budget = 64 * self.verts.len() + 4096;
+        while let Some(ev) = self.heap.pop() {
+            if ev.t > 1.0 {
+                break;
+            }
+            let done = if ev.split {
+                self.split(ev.a, ev.b, ev.t)?
+            } else {
+                self.collapse(ev.a, ev.b, ev.t)?
+            };
+            if done {
+                budget -= 1;
+                if budget == 0 {
+                    return Err("the wavefront offset did not terminate".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn schedule_all(&mut self) {
+        for u in 0..self.verts.len() {
+            self.edge_event(u, 0.0);
+            self.split_events(u, 0.0);
+        }
+    }
+
+    /// Closed rings (or the open strings) of the wavefront at `t = 1`.
+    fn result(&self) -> Result<Vec<Ring>, String> {
+        let mut seen = vec![false; self.verts.len()];
+        let mut out = Vec::new();
+        for i in 0..self.verts.len() {
+            if seen[i] || !self.verts[i].alive || (self.open && self.verts[i].prev != NIL) {
+                continue;
+            }
+            let mut ring = Vec::new();
+            let mut k = i;
+            loop {
+                if seen[k] || ring.len() > self.verts.len() {
+                    return Err("wavefront ring links are corrupted".into());
+                }
+                seen[k] = true;
+                ring.push(self.at(k, 1.0));
+                k = self.verts[k].next;
+                if k == i || k == NIL {
+                    break;
+                }
+            }
+            if self.open || ring.len() >= 3 {
+                out.push(ring);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Drops repeated vertices and zero-width spikes; `d[i]` belongs to edge `i`.
+fn clean_chain(pts: &[P2], d: &[f64], tol: f64, closed: bool) -> (Vec<P2>, Vec<f64>) {
+    let mut p: Vec<P2> = Vec::with_capacity(pts.len());
+    let mut e: Vec<f64> = Vec::with_capacity(pts.len());
+    for (i, &q) in pts.iter().enumerate() {
+        match p.last() {
+            Some(&last) if dist(last, q) <= tol => {
+                *e.last_mut().unwrap() = d[i];
+            }
+            _ => {
+                p.push(q);
+                e.push(d[i]);
+            }
+        }
+    }
+    if closed && p.len() > 1 && dist(p[0], *p.last().unwrap()) <= tol {
+        p.pop();
+        e.pop();
+    }
+    loop {
+        let n = p.len();
+        if n < 3 {
+            break;
+        }
+        let range = if closed { 0..n } else { 1..n - 1 };
+        let spike = range.into_iter().find(|&i| {
+            let a = sub(p[i], p[(i + n - 1) % n]);
+            let b = sub(p[(i + 1) % n], p[i]);
+            cross(a, b).abs() <= PARALLEL * norm(a) * norm(b) && dot(a, b) < 0.0
+        });
+        let Some(i) = spike else { break };
+        let ip = (i + n - 1) % n;
+        e[ip] = e[ip].max(e[i]);
+        p.remove(i);
+        e.remove(i);
+        let n = p.len();
+        let ip = if i == 0 { n - 1 } else { i - 1 };
+        let inext = i % n;
+        if n > 1 && dist(p[ip], p[inext]) <= tol && (closed || inext != 0) {
+            e[ip] = e[ip].max(e[inext]);
+            p.remove(inext);
+            e.remove(inext);
+        }
+    }
+    (p, e)
+}
+
+fn centre_and_extent(region: &[Ring]) -> Option<(P2, f64)> {
+    bbox(region).map(|b| {
+        (
+            [0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])],
+            (b[2] - b[0]).max(b[3] - b[1]),
+        )
+    })
+}
+
+/// Edge strips (each edge swept along its outward or inward normal by its own
+/// distance) and round corner pieces of at most `step` radians, inside the mitre
+/// wedge, at the vertices where the swept side is convex.
+fn sweep_pieces(region: &[Ring], dists: &[Vec<f64>], outward: bool, step: f64) -> Vec<Ring> {
+    let mut pieces = Vec::new();
+    for (ring, d) in region.iter().zip(dists) {
+        let n = ring.len();
+        if n < 3 {
+            continue;
+        }
+        let mut normals = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = sub(ring[(i + 1) % n], ring[i]);
+            let l = norm(t);
+            let nr = if l > 0.0 {
+                [t[1] / l, -t[0] / l]
+            } else {
+                [0.0, 0.0]
+            };
+            normals.push(if outward { nr } else { [-nr[0], -nr[1]] });
+        }
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            let u = normals[i];
+            if d[i] > 0.0 && u != [0.0, 0.0] {
+                pieces.push(ccw(vec![
+                    a,
+                    b,
+                    add(b, scale(u, d[i])),
+                    add(a, scale(u, d[i])),
+                ]));
+            }
+        }
+        for j in 0..n {
+            let ia = (j + n - 1) % n;
+            let (ua, ub) = (normals[ia], normals[j]);
+            let (da, db) = (d[ia], d[j]);
+            if ua == [0.0, 0.0] || ub == [0.0, 0.0] || (da <= 0.0 && db <= 0.0) {
+                continue;
+            }
+            let turn = cross(sub(ring[j], ring[ia]), sub(ring[(j + 1) % n], ring[j]));
+            // Outward sweeps need joins where the ring turns left, inward ones where
+            // it turns right.
+            if (outward && turn <= 0.0) || (!outward && turn >= 0.0) {
+                continue;
+            }
+            let p = ring[j];
+            let phi = cross(ua, ub).atan2(dot(ua, ub));
+            let m = ((phi.abs() / step).ceil() as usize).max(1);
+            let c = (0.5 * phi / m as f64).cos();
+            // Radius blends from one distance to the other, kept inside both offset
+            // half-planes so the piece never reaches past the mitre.
+            let mut piece = vec![p, add(p, scale(ua, da))];
+            piece.extend((0..m).map(|i| {
+                let f = (i as f64 + 0.5) / m as f64;
+                let u = rotate(ua, phi * f);
+                let mut r = (da + (db - da) * f) / c;
+                for (n, d) in [(ua, da), (ub, db)] {
+                    let k = dot(u, n);
+                    if k > 1e-12 {
+                        r = r.min(d / k);
+                    }
+                }
+                add(p, scale(u, r))
+            }));
+            piece.push(add(p, scale(ub, db)));
+            pieces.push(ccw(piece));
+        }
+    }
+    pieces
+}
+
+/// Time-parametrized wavefront offset of a region (outer rings counter-clockwise,
+/// holes clockwise) outward (`outward = true`) or inward by per-edge distances
+/// `dists[r][i] >= 0` for edge `i` (vertex `i` to `i + 1`) of ring `r`.
+///
+/// Every edge line moves along its normal to its offset at `t = 1`; edge-collapse,
+/// split, and vanish events are processed in ascending `t`. An outward offset runs
+/// the inward wavefront of the complement (reversed rings). Corners where the swept
+/// side is reflex get the join fan: round pieces of at most `arc_step` radians, a square
+/// bevel, or the mitre, truncated to the square bevel touching the radius-`d` arc when
+/// the mitre is longer than twice the larger distance. The result is normalized by
+/// the integer boolean kernel.
+pub fn offset_region(
+    region: &[Ring],
+    dists: &[Vec<f64>],
+    outward: bool,
+    join: Join,
+    arc_step: f64,
+) -> Result<Region, String> {
+    let Some((ctr, ext)) = centre_and_extent(region) else {
+        return Ok(Vec::new());
+    };
+    if dists.iter().flatten().all(|&d| d <= 0.0) {
+        return Ok(normalize(region));
+    }
+    let dmax = dists.iter().flatten().fold(0.0f64, |a, &b| a.max(b));
+    let mut w = Wave::new(ext + dmax, false);
+    for (ring, d) in region.iter().zip(dists) {
+        let n = ring.len();
+        if n < 3 || d.len() != n {
+            continue;
+        }
+        let mut pts: Vec<P2> = ring.iter().map(|p| sub(*p, ctr)).collect();
+        let mut ds = d.clone();
+        if outward {
+            // Reversing the vertices maps edge i to edge n - 2 - i (mod n).
+            pts.reverse();
+            ds = (0..n).map(|i| d[(2 * n - 2 - i) % n]).collect();
+        }
+        let (pts, ds) = clean_chain(&pts, &ds, w.tol, true);
+        let n = pts.len();
+        if n < 3 {
+            continue;
+        }
+        let lines: Vec<usize> = (0..n)
+            .map(|i| w.edge_line(pts[i], pts[(i + 1) % n], ds[i].max(0.0)))
+            .collect();
+        let chains: Vec<(usize, usize)> = (0..n)
+            .map(|i| {
+                w.start_corner(
+                    pts[i],
+                    lines[(i + n - 1) % n],
+                    lines[i],
+                    Some((join, arc_step)),
+                )
+            })
+            .collect();
+        for i in 0..n {
+            w.link(chains[i].1, chains[(i + 1) % n].0);
+        }
+    }
+    w.schedule_all();
+    w.run()?;
+    let rings: Vec<Ring> = w
+        .result()?
+        .into_iter()
+        .map(|mut r| {
+            if outward {
+                r.reverse();
+            }
+            r.into_iter().map(|p| add(p, ctr)).collect()
+        })
+        .collect();
+    if dists.iter().flatten().all(|&x| x == dmax) {
+        return Ok(normalize(&rings));
+    }
+    // A weighted wavefront lets a slower edge overtake part of a faster edge's band
+    // (its corner moves along the mitre of unequal distances). Every point within
+    // its own distance of an edge must stay swept, so per-edge distances also take
+    // each edge's strip and a round corner (the disk of an edge end).
+    let pieces = sweep_pieces(region, dists, outward, arc_step.clamp(1e-3, 0.5));
+    Ok(if outward {
+        boolean(&rings, &pieces, BoolOp::Union, FillRule::Positive)
+    } else {
+        boolean(&rings, &pieces, BoolOp::Difference, FillRule::Positive)
+    })
+}
+
+/// Uniform-distance offset; negative `d` offsets inward.
+pub fn offset_uniform(
+    region: &[Ring],
+    d: f64,
+    join: Join,
+    arc_step: f64,
+) -> Result<Region, String> {
+    if d == 0.0 {
+        return Ok(normalize(region));
+    }
+    let dists: Vec<Vec<f64>> = region.iter().map(|r| vec![d.abs(); r.len()]).collect();
+    offset_region(region, &dists, d > 0.0, join, arc_step)
+}
+
+/// Wavefront offset of an open string by `d` to its left (`d > 0`) or right (`d < 0`),
+/// with mitred corners and butt ends. Segments that collapse on the inside of a bend
+/// are removed by edge events, and loops cut off by split events are dropped, so the
+/// result runs from the start to the end without self-crossings.
+pub fn offset_open(path: &[P2], d: f64) -> Result<Vec<P2>, String> {
+    let zeros = vec![0.0; path.len()];
+    let Some((ctr, ext)) = centre_and_extent(&[path.to_vec()]) else {
+        return Ok(Vec::new());
+    };
+    let tol = 1e-10 * (1.0 + ext + d.abs());
+    let (clean, _) = clean_chain(path, &zeros, tol, false);
+    if clean.len() < 2 || d == 0.0 {
+        return Ok(clean);
+    }
+    if d < 0.0 {
+        let rev: Vec<P2> = clean.iter().rev().copied().collect();
+        let mut out = offset_open(&rev, -d)?;
+        out.reverse();
+        return Ok(out);
+    }
+    let pts: Vec<P2> = clean.iter().map(|p| sub(*p, ctr)).collect();
+    let n = pts.len();
+    let mut w = Wave::new(ext + d, true);
+    let lines: Vec<usize> = (0..n - 1)
+        .map(|i| w.edge_line(pts[i], pts[i + 1], d))
+        .collect();
+    let t0 = w.lines[lines[0]].tangent();
+    let t1 = w.lines[lines[n - 2]].tangent();
+    let start = w.line(t0, pts[0], 0.0, 0.0, false);
+    let end = w.line(scale(t1, -1.0), pts[n - 1], 0.0, 0.0, false);
+    let mut prev = NIL;
+    for i in 0..n {
+        let la = if i == 0 { start } else { lines[i - 1] };
+        let lb = if i + 1 == n { end } else { lines[i] };
+        let (a, b) = w.start_corner(pts[i], la, lb, None);
+        w.link(prev, a);
+        prev = b;
+    }
+    w.schedule_all();
+    w.run()?;
+    let mut out = w.result()?;
+    Ok(out
+        .drain(..)
+        .next()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| add(p, ctr))
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Cleanup
+// ---------------------------------------------------------------------------
+
+/// Merges consecutive vertices closer than `eps` (closed rings wrap around).
+pub fn merge_close(pts: &[P2], eps: f64, closed: bool) -> Vec<P2> {
+    let mut out: Vec<P2> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if out.last().is_none_or(|&q| dist(p, q) >= eps) {
+            out.push(p);
+        }
+    }
+    if closed {
+        while out.len() > 1 && dist(out[0], *out.last().unwrap()) < eps {
+            out.pop();
+        }
+    }
+    out
+}
+
+/// Replaces every segment shorter than `min_len` by its midpoint (open strings keep
+/// their end vertices).
+pub fn merge_short(pts: &[P2], min_len: f64, closed: bool) -> Vec<P2> {
+    let mut v = pts.to_vec();
+    loop {
+        let n = v.len();
+        let lim = if closed { 3 } else { 2 };
+        if n <= lim {
+            return v;
+        }
+        let segs = if closed { n } else { n - 1 };
+        let Some(i) = (0..segs).find(|&i| dist(v[i], v[(i + 1) % n]) < min_len) else {
+            return v;
+        };
+        let j = (i + 1) % n;
+        if !closed && i == 0 {
+            v.remove(1);
+        } else if !closed && j == n - 1 {
+            v.remove(n - 2);
+        } else {
+            v[i] = scale(add(v[i], v[j]), 0.5);
+            v.remove(j);
+        }
+    }
+}
+
+/// Removes vertices whose interior angle is below `min_angle` radians.
+pub fn remove_spikes(pts: &[P2], min_angle: f64, closed: bool) -> Vec<P2> {
+    let mut v = pts.to_vec();
+    loop {
+        let n = v.len();
+        if n < 3 || (closed && n <= 3) {
+            return v;
+        }
+        let range = if closed { 0..n } else { 1..n - 1 };
+        let hit = range.into_iter().find(|&i| {
+            let a = sub(v[(i + n - 1) % n], v[i]);
+            let b = sub(v[(i + 1) % n], v[i]);
+            cross(a, b).abs().atan2(dot(a, b)) < min_angle
+        });
+        match hit {
+            Some(i) => {
+                v.remove(i);
+            }
+            None => return v,
+        }
+    }
+}
+
+/// Douglas-Peucker simplification measuring distance to the finite chord segment.
+pub fn simplify_dp(pts: &[P2], tol: f64, closed: bool) -> Vec<P2> {
+    let n = pts.len();
+    if n < 3 {
+        return pts.to_vec();
+    }
+    if closed {
+        // Split at the vertex farthest from vertex 0 and simplify both chains.
+        let far = (1..n)
+            .max_by(|&i, &j| dist(pts[i], pts[0]).total_cmp(&dist(pts[j], pts[0])))
+            .unwrap();
+        let mut a: Vec<P2> = simplify_dp(&pts[..=far], tol, false);
+        let mut tail: Vec<P2> = pts[far..].to_vec();
+        tail.push(pts[0]);
+        let mut b = simplify_dp(&tail, tol, false);
+        a.pop();
+        b.pop();
+        a.extend(b);
+        return a;
+    }
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut stack = vec![(0usize, n - 1)];
+    while let Some((s, e)) = stack.pop() {
+        let mut best = (0.0, 0usize);
+        for i in s + 1..e {
+            let (q, _) = closest_on_segment(pts[i], pts[s], pts[e]);
+            let dd = dist(pts[i], q);
+            if dd > best.0 {
+                best = (dd, i);
+            }
+        }
+        if best.0 > tol {
+            keep[best.1] = true;
+            stack.push((s, best.1));
+            stack.push((best.1, e));
+        }
+    }
+    pts.iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(p, _)| *p)
+        .collect()
+}
+
+/// Bench index of elevation `z` above origin `z0` for bench height `h`, inclusive
+/// at the lower bench boundary at every elevation magnitude.
+pub fn snap_bench(z: f64, z0: f64, h: f64) -> i64 {
+    (((z - z0) + 1e-9 * h) / h).floor() as i64
+}
+
+/// Area of `region` inside the box `[x0, x1] x [y0, y1]` (Sutherland-Hodgman per
+/// ring; signed ring areas sum, so holes subtract).
+pub fn box_overlap_area(region: &[Ring], x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let mut total = 0.0;
+    for ring in region {
+        let mut poly = ring.clone();
+        for (axis, bound, keep_le) in [(0, x0, false), (0, x1, true), (1, y0, false), (1, y1, true)]
+        {
+            if poly.is_empty() {
+                break;
+            }
+            let inside = |p: &P2| {
+                if keep_le {
+                    p[axis] <= bound
+                } else {
+                    p[axis] >= bound
+                }
+            };
+            let n = poly.len();
+            let mut next = Vec::with_capacity(n + 4);
+            for i in 0..n {
+                let a = poly[i];
+                let b = poly[(i + 1) % n];
+                let (ia, ib) = (inside(&a), inside(&b));
+                if ia {
+                    next.push(a);
+                }
+                if ia != ib {
+                    let t = (bound - a[axis]) / (b[axis] - a[axis]);
+                    let mut p = add(a, scale(sub(b, a), t));
+                    p[axis] = bound;
+                    next.push(p);
+                }
+            }
+            poly = next;
+        }
+        total += signed_area(&poly);
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Ring {
+        vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    }
+
+    #[test]
+    fn union_of_overlapping_squares_has_the_inclusion_exclusion_area() {
+        let a = vec![rect(0.0, 0.0, 2.0, 2.0)];
+        let b = vec![rect(1.0, 1.0, 3.0, 3.0)];
+        let u = boolean(&a, &b, BoolOp::Union, FillRule::NonZero);
+        assert_eq!(u.len(), 1);
+        assert!((region_area(&u) - 7.0).abs() < 1e-9);
+        let i = boolean(&a, &b, BoolOp::Intersection, FillRule::NonZero);
+        assert!((region_area(&i) - 1.0).abs() < 1e-9);
+        let d = boolean(&a, &b, BoolOp::Difference, FillRule::NonZero);
+        assert!((region_area(&d) - 3.0).abs() < 1e-9);
+        let x = boolean(&a, &b, BoolOp::Xor, FillRule::NonZero);
+        assert!((region_area(&x) - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn shared_edges_and_holes_survive_the_union() {
+        let parts = vec![
+            rect(0.0, 0.0, 1.0, 3.0),
+            rect(1.0, 0.0, 2.0, 1.0),
+            rect(1.0, 2.0, 2.0, 3.0),
+            rect(2.0, 0.0, 3.0, 3.0),
+        ];
+        let u = union_all(&parts);
+        assert_eq!(u.len(), 2);
+        assert!((region_area(&u) - 8.0).abs() < 1e-9);
+        assert!(signed_area(&u[1]) < 0.0);
+        assert!(!contains(&u, [1.5, 1.5]));
+        assert!(contains(&u, [0.5, 1.5]));
+    }
+
+    #[test]
+    fn inward_offset_of_a_rectangle_is_the_shrunken_rectangle() {
+        let r = vec![rect(0.0, 0.0, 10.0, 4.0)];
+        let o = offset_uniform(&r, -1.0, Join::Mitre, 0.1).unwrap();
+        assert!((region_area(&o) - 8.0 * 2.0).abs() < 1e-9);
+        assert!(
+            offset_uniform(&r, -2.0, Join::Mitre, 0.1)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn open_offset_mitres_the_inside_corner() {
+        let p = offset_open(&[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0]], 1.0).unwrap();
+        assert_eq!(p.len(), 3);
+        for (a, b) in p.iter().zip([[0.0, 1.0], [1.0, 1.0], [1.0, 2.0]]) {
+            assert!(dist(*a, b) < 1e-12);
+        }
+    }
+
+    #[test]
+    fn inward_offset_by_the_corner_radius_keeps_the_pinched_hole() {
+        // Every corner strip of the rounded rectangle meets at the inner corner, where
+        // snap rounding leaves one-unit staircases that must not erase the ring.
+        let rounded = offset_uniform(
+            &[rect(165.0, 165.0, 235.0, 215.0)],
+            15.0,
+            Join::Round,
+            5f64.to_radians(),
+        )
+        .unwrap();
+        let inner = offset_uniform(&rounded, -15.0, Join::Round, 5f64.to_radians()).unwrap();
+        assert_eq!(inner.len(), 1);
+        assert!((region_area(&inner) - 3500.0).abs() < 1e-3);
+    }
+
+    /// Intersection of the inward-shifted half-planes of the directed edges `(a, b, d)`,
+    /// clipped from a large box: the closed-form offset of a convex piece.
+    fn half_planes(edges: &[(P2, P2, f64)]) -> Ring {
+        let mut poly: Vec<P2> = rect(-1e3, -1e3, 1e3, 1e3);
+        for &(a, b, d) in edges {
+            let t = sub(b, a);
+            let l = norm(t);
+            let m = [-t[1] / l, t[0] / l];
+            let c = dot(m, a) + d;
+            let f = |p: P2| dot(m, p) - c;
+            let mut out = Vec::new();
+            for i in 0..poly.len() {
+                let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
+                let (fp, fq) = (f(p), f(q));
+                if fp >= 0.0 {
+                    out.push(p);
+                }
+                if (fp >= 0.0) != (fq >= 0.0) {
+                    out.push(add(p, scale(sub(q, p), fp / (fp - fq))));
+                }
+            }
+            poly = out;
+        }
+        poly
+    }
+
+    fn xor_area(a: &[Ring], b: &[Ring]) -> f64 {
+        region_area(&boolean(a, b, BoolOp::Xor, FillRule::NonZero))
+    }
+
+    #[test]
+    fn inward_wavefront_splits_a_notched_rectangle_into_its_closed_form_pieces() {
+        // The reflex notch tip moves down until it hits the bottom edge (a split
+        // event); each piece then shrinks as a convex polygon, whose offset is the
+        // intersection of its shifted edge half-planes. Per-edge distances vary.
+        let ring = vec![
+            [0.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 10.0],
+            [18.0, 10.0],
+            [15.0, 5.0],
+            [12.0, 10.0],
+            [0.0, 10.0],
+        ];
+        for d in [[2.5; 7], [2.5, 2.0, 2.2, 2.6, 2.4, 2.3, 2.1]] {
+            let e = |i: usize| (ring[i], ring[(i + 1) % 7], d[i]);
+            let out = offset_region(
+                std::slice::from_ref(&ring),
+                &[d.to_vec()],
+                false,
+                Join::Mitre,
+                0.1,
+            )
+            .unwrap();
+            let right = half_planes(&[e(0), e(1), e(2), e(3)]);
+            let left = half_planes(&[e(0), e(4), e(5), e(6)]);
+            assert_eq!(out.len(), 2, "the split leaves two rings");
+            let oracle = vec![left, right];
+            assert!(
+                xor_area(&out, &oracle) < 1e-6,
+                "xor area {}",
+                xor_area(&out, &oracle)
+            );
+            assert!((region_area(&out) - region_area(&oracle)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn outward_wavefront_merges_two_squares_into_their_union() {
+        // In the complement frame the facing corners split the shrinking gap; the
+        // mitre offset of two disjoint squares is the union of the grown squares.
+        let a = rect(0.0, 0.0, 10.0, 10.0);
+        let b = rect(14.0, 3.0, 24.0, 13.0);
+        let out = offset_uniform(&[a, b], 3.0, Join::Mitre, 0.1).unwrap();
+        assert_eq!(out.len(), 1);
+        assert!((region_area(&out) - (2.0 * 256.0 - 2.0 * 13.0)).abs() < 1e-6);
+        let oracle = union_all(&[rect(-3.0, -3.0, 13.0, 13.0), rect(11.0, 0.0, 27.0, 16.0)]);
+        assert!(xor_area(&out, &oracle) < 1e-6);
+        // A C shape with a 4 m mouth: the lips meet (split events), sealing the
+        // cavity, which survives as the hole [7, 13] x [7, 13] inside [-3, 23]^2.
+        let c = vec![
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [20.0, 8.0],
+            [16.0, 8.0],
+            [16.0, 4.0],
+            [4.0, 4.0],
+            [4.0, 16.0],
+            [16.0, 16.0],
+            [16.0, 12.0],
+            [20.0, 12.0],
+            [20.0, 20.0],
+            [0.0, 20.0],
+        ];
+        let out = offset_uniform(&[c], 3.0, Join::Mitre, 0.1).unwrap();
+        assert_eq!(out.len(), 2);
+        let mut hole = rect(7.0, 7.0, 13.0, 13.0);
+        hole.reverse();
+        assert!(xor_area(&out, &[rect(-3.0, -3.0, 23.0, 23.0), hole]) < 1e-6);
+    }
+
+    #[test]
+    fn convex_offsets_match_the_closed_form_areas() {
+        let tri = vec![[0.0, 0.0], [40.0, 0.0], [10.0, 30.0]];
+        let a0 = signed_area(&tri);
+        let per = perimeter(&tri);
+        let d = 2.0;
+        let mut tan_sum = 0.0;
+        for i in 0..3 {
+            let u = sub(tri[(i + 1) % 3], tri[i]);
+            let v = sub(tri[(i + 2) % 3], tri[(i + 1) % 3]);
+            tan_sum += (0.5 * cross(u, v).atan2(dot(u, v))).tan();
+        }
+        // The 45 degree corner mitres past twice the distance and is bevelled.
+        let mitre = offset_uniform(std::slice::from_ref(&tri), d, Join::Mitre, 0.1).unwrap();
+        let round = offset_uniform(
+            std::slice::from_ref(&tri),
+            d,
+            Join::Round,
+            1f64.to_radians(),
+        )
+        .unwrap();
+        let exact_round = a0 + per * d + std::f64::consts::PI * d * d;
+        assert!(region_area(&mitre) < a0 + per * d + d * d * tan_sum + 1e-9);
+        assert!(region_area(&mitre) > exact_round);
+        assert!((region_area(&round) - exact_round).abs() / exact_round < 1e-4);
+        // Inward: a convex polygon shrinks to the intersection of its half-planes.
+        let inner = offset_uniform(std::slice::from_ref(&tri), -d, Join::Mitre, 0.1).unwrap();
+        let oracle = half_planes(&[
+            (tri[0], tri[1], d),
+            (tri[1], tri[2], d),
+            (tri[2], tri[0], d),
+        ]);
+        assert!(xor_area(&inner, &[oracle]) < 1e-6);
+    }
+
+    #[test]
+    fn open_offset_drops_the_segment_that_collapses_inside_a_bend() {
+        // The 1 m middle segment of the bend collapses at d = (sqrt(5) - 1) / 2 (an
+        // edge event); the outer two lines then meet at their own mitre.
+        let d = 2.0;
+        let p = offset_open(&[[0.0, 0.0], [10.0, 0.0], [10.0, 1.0], [0.0, 6.0]], d).unwrap();
+        let n2 = [-1.0 / 5f64.sqrt(), -2.0 / 5f64.sqrt()];
+        // On y = d and n2 . (x - (10, 1)) = d.
+        let x = 10.0 + (d - n2[1] * (d - 1.0)) / n2[0];
+        let want = [[0.0, d], [x, d], add([0.0, 6.0], scale(n2, d))];
+        assert_eq!(p.len(), 3);
+        for (a, b) in p.iter().zip(want) {
+            assert!(dist(*a, b) < 1e-9, "{a:?} vs {b:?}");
+        }
+        // Right offset mirrors the left offset of the reversed string.
+        let r = offset_open(&[[0.0, 0.0], [5.0, 0.0], [5.0, 5.0]], -1.0).unwrap();
+        for (a, b) in r.iter().zip([[0.0, -1.0], [6.0, -1.0], [6.0, 5.0]]) {
+            assert!(dist(*a, b) < 1e-12);
+        }
+    }
+}

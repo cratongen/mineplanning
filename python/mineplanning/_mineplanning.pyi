@@ -1,9 +1,10 @@
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from typing import Any, Literal, TypeAlias
 
 import numpy as np
 from numpy.typing import NDArray
 
+from mineplanning._pit_design import DesignedPit
 from mineplanning._protocol import DevelopmentFeedback, Mesh, Polylines, Table
 
 __version__: str
@@ -977,3 +978,224 @@ def optimize_stopes_with_development(
 def _design_underground_development(
     framework: StopeFramework, selection: StopeSelectionResult, rules: DevelopmentRules
 ) -> DevelopmentLayout: ...
+
+# Parametric pit and dump design (M7)
+
+Rings: TypeAlias = tuple[NDArray[np.float64], ...]
+
+def offset_polygon(
+    coords: NDArray[np.float64],
+    distance: float | NDArray[np.float64],
+    *,
+    join: Literal["mitre", "round", "square"] = "mitre",
+    arc_step_deg: float = 5.0,
+) -> Rings: ...
+def offset_polyline(coords: NDArray[np.float64], distance: float) -> NDArray[np.float64]: ...
+def polygon_boolean(
+    a: Sequence[NDArray[np.float64]],
+    b: Sequence[NDArray[np.float64]],
+    op: Literal["union", "intersection", "difference", "xor"],
+    *,
+    fill: Literal["nonzero", "positive"] = "nonzero",
+) -> Rings: ...
+def simplify_polyline(
+    coords: NDArray[np.float64], tolerance: float, *, closed: bool = False
+) -> NDArray[np.float64]: ...
+def clean_string(
+    coords: NDArray[np.float64],
+    *,
+    closed: bool = False,
+    merge_m: float | None = None,
+    min_segment_m: float = 1.0,
+    min_angle_deg: float = 15.0,
+    tolerance_m: float = 0.1,
+) -> NDArray[np.float64]: ...
+def snap_bench(z: float, z0: float, bench_height_m: float) -> int: ...
+
+class RampRule:
+    def __init__(
+        self,
+        *,
+        exit_point: tuple[float, float, float],
+        exit_azimuth_deg: float,
+        width_m: float,
+        max_gradient: float = 0.10,
+        clockwise: bool = True,
+        single_lane_width_m: float | None = None,
+        single_lane_benches: int = 0,
+        min_turn_radius_m: float = 25.0,
+        switchback_radius_m: float = 25.0,
+        switchback_graded: bool = False,
+        switchback_azimuths_deg: Sequence[float] = (),
+    ) -> None: ...
+    @property
+    def exit_point(self) -> tuple[float, float, float]: ...
+    @property
+    def exit_azimuth_deg(self) -> float: ...
+    @property
+    def width_m(self) -> float: ...
+    @property
+    def max_gradient(self) -> float: ...
+    @property
+    def clockwise(self) -> bool: ...
+    @property
+    def single_lane_width_m(self) -> float | None: ...
+    @property
+    def single_lane_benches(self) -> int: ...
+    @property
+    def min_turn_radius_m(self) -> float: ...
+    @property
+    def switchback_radius_m(self) -> float: ...
+    @property
+    def switchback_graded(self) -> bool: ...
+    @property
+    def switchback_azimuths_deg(self) -> list[float]: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> RampRule: ...
+
+class BenchString:
+    @property
+    def bench(self) -> int: ...
+    @property
+    def elevation_m(self) -> float: ...
+    @property
+    def kind(self) -> Literal["toe", "crest"]: ...
+    @property
+    def ring(self) -> int: ...
+    @property
+    def coords(self) -> NDArray[np.float64]: ...
+    @property
+    def domain(self) -> NDArray[np.int32]: ...
+    @property
+    def azimuth_deg(self) -> NDArray[np.float64]: ...
+    @property
+    def offset_m(self) -> NDArray[np.float64]: ...
+    @property
+    def pinned(self) -> NDArray[np.bool_]: ...
+
+class DesignRecipe:
+    @property
+    def steps(self) -> list[str]: ...
+    @property
+    def ramp_anchor_rad(self) -> float | None: ...
+    @property
+    def ramp_anchors_rad(self) -> list[float]: ...
+    @property
+    def has_topography(self) -> bool: ...
+    @property
+    def n_pins(self) -> int: ...
+    @property
+    def n_overrides(self) -> int: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> DesignRecipe: ...
+
+class _PitDesignCore:
+    floor_layer: int
+    bench_height: float
+    floor_elevation: float
+    n_benches: int
+    ramp_passes: int
+    strings: list[BenchString]
+    clipped_strings: list[BenchString]
+    recipe: DesignRecipe
+    fractions: NDArray[np.float64]
+    fractions_no_ramp: NDArray[np.float64]
+    bench_of_block: NDArray[np.int32]
+    findings: list[tuple[str, str]]
+    sections: list[Rings]
+    ramp_columns: dict[str, NDArray[Any]]
+    def surface(self) -> tuple[NDArray[np.float64], NDArray[np.uint32]]: ...
+    def void(self) -> tuple[NDArray[np.float64], NDArray[np.uint32], list[NDArray[np.float64]]]: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> _PitDesignCore: ...
+
+class DesignedDump:
+    @property
+    def strings(self) -> list[BenchString]: ...
+    @property
+    def volume_m3(self) -> float: ...
+    @property
+    def lift_count(self) -> int: ...
+    @property
+    def stop_reason(
+        self,
+    ) -> Literal["apex", "setback_closes", "max_lifts", "target_elevation", "target_volume"]: ...
+    @property
+    def draped(self) -> bool: ...
+    @property
+    def toe_elevations(self) -> NDArray[np.float64]: ...
+    @property
+    def lift_columns(self) -> dict[str, NDArray[Any]]: ...
+    def to_surface(self) -> Mesh: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> DesignedDump: ...
+
+def design_pit(
+    model: Any,
+    shell: Any,
+    slopes: SlopeSectorTable,
+    *,
+    domain: Any = "domain",
+    ramps: Sequence[RampRule] = (),
+    min_floor_width_m: float = 20.0,
+    smoothing_radius_m: float = 0.0,
+    arc_step_deg: float = 5.0,
+    topography: Any = None,
+) -> DesignedPit: ...
+def replay_pit_design(
+    recipe: DesignRecipe, model: Any, slopes: SlopeSectorTable, *, domain: Any = "domain"
+) -> DesignedPit: ...
+def design_dump(
+    toe: Any,
+    *,
+    repose_angle_deg: float | Sequence[float],
+    lift_height_m: float,
+    berm_setback_m: float = 0.0,
+    max_lifts: int | None = None,
+    target_elevation_m: float | None = None,
+    target_volume_m3: float | None = None,
+    arc_step_deg: float = 5.0,
+    topography: Any = None,
+) -> DesignedDump: ...
+def pit_panels(
+    designs: Sequence[DesignedPit],
+    model: Any,
+    econ: EconomicModel,
+    *,
+    density: Any = "density",
+    grades: Mapping[str, Any] | None = None,
+    revenue_factor: float | None = None,
+) -> Table: ...
+def _design_pit(
+    grid_args: tuple[Any, ...],
+    domain: NDArray[np.int32],
+    shell: NDArray[np.bool_],
+    slopes: SlopeSectorTable,
+    *,
+    min_floor_width_m: float,
+    smoothing_radius_m: float,
+    arc_step_deg: float,
+    ramps: Sequence[RampRule],
+    pins: Sequence[tuple[int, str, Sequence[int], Sequence[tuple[float, float]]]],
+    overrides: Sequence[tuple[int, int, float | None, float | None]],
+    anchors: Sequence[float] | None = None,
+    topography: tuple[NDArray[np.float64], NDArray[np.int64]] | None = None,
+) -> _PitDesignCore: ...
+def _replay_pit_design(
+    recipe: DesignRecipe, grid_args: tuple[Any, ...], domain: NDArray[np.int32], slopes: SlopeSectorTable
+) -> _PitDesignCore: ...
+def _design_dump(
+    toe: NDArray[np.float64],
+    repose_angle_deg: Sequence[float],
+    lift_height_m: float,
+    berm_setback_m: float,
+    max_lifts: int | None,
+    target_elevation_m: float | None,
+    target_volume_m3: float | None,
+    arc_step_deg: float,
+    topography: tuple[NDArray[np.float64], NDArray[np.int64]] | None = None,
+) -> DesignedDump: ...

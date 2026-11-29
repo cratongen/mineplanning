@@ -1,0 +1,278 @@
+# Parametric pit and dump design
+
+`design_pit` turns a target shell or phase (a boolean block mask) into horizontal
+toe and crest strings, bench by bench from the floor up, with an optional spiral
+haul ramp. `design_dump` projects a waste dump upward from its toe in lifts.
+`DesignedPit.reconcile` compares the design with its shell in tonnes, ore, waste,
+metal, and value.
+
+## Plan geometry kernel
+
+The design runs on a 2D kernel in `crates/design/src/geom2d.rs`, also exposed as
+`offset_polygon`, `offset_polyline`, `polygon_boolean`, `simplify_polyline`,
+`clean_string`, and `snap_bench`.
+
+- **Booleans** rebase the coordinates on the joint bounding-box centre and round
+  them to a power-of-two integer grid of about `4e8` units across the extent, so
+  the resolution depends on the extent and never on map-coordinate magnitude.
+  Hobby snap rounding reroutes every edge through the hot pixels (all vertices
+  and rounded crossings) it passes through, then T-junctions and collinear
+  overlaps split exactly. Each sub-edge is classified with an exact integer ray
+  from its midpoint. The fill rules are `nonzero` and `positive`.
+- **Offsets** take one distance per segment and run a time-parametrized
+  wavefront: every segment line moves along its normal to its offset at
+  `t = 1`, and edge-collapse, split, and vanish events are processed in
+  ascending `t` from a priority queue. An outward offset runs the inward
+  wavefront of the complement. Corners where the swept side is reflex get the
+  join fan (mitre, round, or square). Round joins are circumscribed polygons
+  with at most `arc_step_deg` per piece, so a round offset never falls inside
+  the exact Minkowski sum. A mitre longer than twice the distance becomes a
+  bevel. With unequal distances, a slower segment's corner can overtake part of
+  a faster segment's band, so the result is also joined (outward) or cut
+  (inward) with each segment's own strip and round end pieces; every point
+  within a segment's distance of it stays swept. The tests check a notched
+  rectangle that splits into its closed-form pieces and two squares that merge
+  into their union.
+- **Cleanup** merges near-duplicate vertices, splits self-crossing rings and
+  keeps the largest loop, merges short segments, drops spikes, and runs
+  Douglas-Peucker against the finite chord, so a spike at the end of an open
+  string survives.
+
+## Benches
+
+The bench height comes from the slope table and must equal the block height.
+The design floor is the lowest block layer of the shell. For each bench `k`:
+
+1. The **floor** (bench 0 toe) is the shell's floor layer as a polygon, opened by
+   `max(min_floor_width_m / 2, smoothing_radius_m)` and closed by
+   `smoothing_radius_m`. When the opening leaves nothing, `design_pit` raises
+   `SolverError` naming `min_floor_width_m`.
+2. The **toe** of bench `k > 0` is the union of the bench `k - 1` crest offset
+   outward by its berm (round joins), the smoothed shell layer `k`, and the ramp
+   road cut on the bench below.
+3. Each toe ring is split where the wall-rock domain changes (sampled a quarter
+   block outside the wall) and at block grid lines. Every segment reads its face
+   angle, berm, and minimum berm from the `SlopeSectorTable` at its wall
+   azimuth, taken from the chord one block either side of the segment midpoint.
+   A block staircase then reads as its mean direction, and a 45 degree
+   staircase never alternates between the sectors of its two step directions.
+4. The **crest** is the toe offset outward by `H / tan(face)` per segment with
+   mitre joins.
+
+A missing domain in the slope table, a bench height that differs from the block
+height, or a rotated block model raises `InvalidInput`.
+
+## Pins and segment overrides
+
+`DesignedPit.with_pinned_vertices(bench, kind, indices, coords)` moves vertices of
+the main string of one bench and regenerates every bench above it from the
+recipe. Benches below keep their exact coordinates.
+`with_segment_override(bench, segment, face_angle_deg=..., berm_width_m=...)`
+replaces the slope-table value on one toe segment (face) or crest segment
+(berm). Neither edit is clamped: a face steeper than the table or a berm below
+the minimum shows up as an error in `validation`.
+
+## Haul ramp
+
+Each `RampRule` in `ramps=[...]` adds one spiral ramp from the floor to the top
+crest, built in rule order. On each bench the road runs along a guide string,
+starting from the previous run's end (on bench 0, the floor offset inward by
+half the width). It blends toward the nearest point on the crest offset outward
+by half the width, and 24 binomial smoothing passes smooth the blend. The first
+stations of a run bend onto the previous run's end tangent over a lead length
+of `3 theta R + 2` m (`theta` the heading change, `R = min_turn_radius_m`), so
+consecutive runs meet without a kink. Each run climbs one bench height over a
+plan length set by a secant solve, so that the shortest of the left-edge,
+right-edge, and centreline steps keeps the climb at or below
+`1.01 * H / max_gradient`. The next bench's toe includes the road strip, so the
+ramp cuts into the wall.
+
+### Switchbacks
+
+`switchback_azimuths_deg` lists the plan directions, seen from the floor
+centroid, where the road reverses. When a bench run sweeps past the next listed
+azimuth, the road turns through a Dubins U-turn of radius `switchback_radius_m`
+onto a lane offset `2 R_s` outward from the guide, and the following runs travel
+the other way round the pit. A flat switchback (`switchback_graded=False`, the
+default) holds the bench elevation; a graded one climbs at
+`max_gradient / 1.01` along the turn, and the next run climbs what remains of
+the bench height. A graded turn that would climb a whole bench raises
+`SolverError`. The road strip of the turn is cut into the next toe, and the
+stations of the turn carry `switchback = True` in `DesignedPit.ramp`. An azimuth
+the road never reaches gives a warning.
+
+### Exit
+
+The anchor (the start angle on the floor) of every ramp comes from a joint
+secant search, with up to 12 passes, that places each ramp top at the point of
+the top crest guide with the shortest Dubins connector to `(exit_point,
+exit_azimuth_deg)`. A flat Dubins road of radius `min_turn_radius_m` then
+joins the ramp top to the exit pose at the rim elevation; its stations carry
+`exit = True`. With a topography the ramp stops where its centreline meets the
+ground, and the exit road is a planar Dubins path of the same radius from that
+point to the exit pose, with each station on the ground; the retrace scores each
+pass by the miss of the ramp end from the exit point. `ramp_passes` reports the passes used, and a replay uses the
+recorded anchors (`DesignRecipe.ramp_anchors_rad`) and runs none.
+
+`DesignedPit.ramp` is a table with one row per station: `ramp` (rule index),
+`bench`, `chainage_m`, `x`, `y`, `z`, `width_m`, `radius_m`, the road edges
+`left_x`, `left_y`, `right_x`, `right_y`, the `centreline_gradient` and
+`inside_gradient` over a window of up to five stations either side, and the
+`switchback` and `exit` flags. `ramp_centreline()` returns one part per ramp.
+
+## Validation
+
+`validation` lists `(severity, message)` findings; `is_valid` is true when none
+is an error. Findings start at 10 micrometres, the scale of snap-rounding moves.
+
+| Check | Error when |
+| --- | --- |
+| Floor width | the bench 0 toe has no inward offset by `min_floor_width_m / 2` |
+| Face angle | a crest vertex lies closer to its nearest toe segment than `H / tan(face)` of the slope table (at a shared vertex the steeper segment counts) |
+| Berm width | a toe vertex of bench `k + 1` lies closer to the bench `k` crest than the minimum berm |
+| Ramp width | the road edges lie closer than the station width |
+| Turn radius | a station radius falls below `min_turn_radius_m` (the circumradius over five stations either side, so bench-run junctions count) |
+| Gradients | an edge or centreline gradient over the window exceeds `max_gradient` |
+| Ramp cut | a road edge lies outside the next bench toe (exit road excluded) |
+| Switchback radius | a switchback station turns tighter than `switchback_radius_m` |
+| Exit connector | the exit road runs inside the top crest, or (with a topography) inside the pit opening below the ground |
+| Exit pose | the road misses `exit_point` or leaves more than 0.5 degrees off `exit_azimuth_deg`, or (with a topography) the ramp reaches the top bench without meeting the ground |
+| Ramp overlap | two stations share road in plan more than a quarter bench apart in elevation |
+| Topography coverage | part of the top crest lies outside the topography |
+
+A berm held at the slope-table minimum and an unreached switchback azimuth give
+warnings.
+
+## Recipe and replay
+
+`DesignedPit.recipe` is a `DesignRecipe`: every design input except the block
+model and slope table, with the pins, overrides, the topography, and the
+resolved ramp anchors (`ramp_anchors_rad`, one per ramp; `has_topography` tells
+whether the recipe holds a ground surface).
+`replay_pit_design(recipe, model, slopes)` rebuilds the same design, and the tests
+check that every string coordinate, ramp column, and block fraction matches
+bit for bit. `DesignedPit` also round-trips through `to_json` / `from_json` and
+pickle. A pit loaded from JSON has no shell mask, so edits and `reconcile` need a
+replay first.
+
+## Block fractions and reconciliation
+
+The plan section of bench `k` at mid-height is the toe offset by half the face
+run (mitre joins), joined with the top road strip on the last bench. The design
+fraction `f_b` of a block on bench `k` is the exact area of that section inside
+the block's plan cell divided by the cell area. `block_fractions_no_ramp` comes
+from the same design built without the ramp, and `bench_of_block` gives each
+block's bench (`-1` outside the design).
+
+`reconcile(model, econ)` evaluates the economics once and weights each block
+three ways: 1 or 0 for the shell, `f_b` for the design, and the no-ramp
+fraction. It reports
+
+- `delta_discretization = no_ramp - shell`, the rock that benches and berms add
+  or leave behind against the block shell,
+- `delta_ramp = design - no_ramp`, the rock the ramp cut adds,
+
+so `shell + delta_discretization + delta_ramp = design` holds on every bench and
+for the total. `reconcile` returns a `PitReconciliation` named tuple:
+`by_bench` has a row per block layer that holds shell or design rock (`bench`
+counts from the design floor and goes negative below it), `summary` has one row
+per quantity, and `sectors` is `sector_osa(sector_azimuths_deg)`.
+
+`sector_osa(azimuths_deg)` casts a ray from the centroid of the bench 0 toe
+along each azimuth and reports where it crosses the bench 0 toe and the top
+crest, with `osa_deg = atan(height / (crest - toe))`. On a straight wall of
+`n` benches of height `H`, face angle `a`, and berm `b` this is
+`atan(n H / (n H cot a + (n - 1) b))`, which the tests check. A ray across the
+ramp reports the flatter angle the ramp makes.
+
+`pit_panels(designs, model, econ)` turns a sequence of designed phases into
+bench-phase panels for scheduling. Phase `p` mines each block's fraction
+`max(f_0, ..., f_p) - max(f_0, ..., f_(p-1))`, so the phases never mine a block
+twice, and the panel table has one row per phase and block layer with
+`phase`, `layer`, `elevation`, and the five reconciliation quantities. Summed
+over panels, each quantity equals the cumulative design.
+
+## Surfaces
+
+`to_surface()` returns a closed triangulated `mesh`: the floor, each bench
+face and berm, and a flat cap on the top crest, with outward faces. Each band
+between consecutive strings is a constrained Delaunay triangulation: an
+ear-clipping triangulation of the annulus between the lower and upper rings,
+followed by Lawson edge flips on every edge that is not a string segment. A
+bench with several rings (two pits that share benches, or an island) gets
+one band per ring pair, with each lower ring assigned to the upper ring that
+contains it. Every bench is a polyhedron with all vertices on its toe and crest
+planes, so the mesh volume equals the prismoidal sum
+`H / 6 (A_0 + 4 A_mid + A_1)` of the mesh's own sections just inside each bench
+and at mid-height, and the tests check that to `1e-9`, together with closedness
+by directed-edge pairing and `wireframes.Mesh.is_closed`. `to_polylines()` and
+`ramp_centreline()` return `polylines`.
+
+## Topography
+
+Pass `topography=` a protocol `mesh` (a height field in metres) to
+`design_pit`. The design then runs benches upward until the top crest stands
+above the ground everywhere, and raises `SolverError` if the model top comes
+first. Bench sections clip to the ground at mid-bench, so block fractions and
+reconciliation count rock below the ground only. `clipped_strings` returns the
+toe and crest strings cut at the ground, and `daylight` returns the closed
+loops where the walls meet it. `to_surface()` clips the closed pit solid at the
+ground: `engine="wireframes"` uses `wireframes.Mesh.clip_by_surface`,
+`engine="in-house"` mineplanning's own triangle clipper, and `"auto"` picks
+wireframes when it imports. The tests check the clipped void on a flat and an
+inclined plane against the exact integral of `min(ground, cap) - bottom` over
+the lower faces of the unclipped solid, to `1e-9` in-house and `1e-6` through
+wireframes. With a topography, a ramp that daylights stops there and an exit
+road on the ground joins it to the exit pose, which the validator checks as
+without a topography.
+
+## Dumps
+
+`design_dump(toe, repose_angle_deg=..., lift_height_m=...)` takes a horizontal
+toe ring (all `z` equal) and builds lifts upward. Each lift top is the lift base
+offset inward by `h / tan(repose)`. The next base is that top
+offset inward by `berm_setback_m`. Pass one repose angle, or one per toe segment.
+Each lift volume is the prismoidal `h / 6 (A_base + 4 A_mid + A_top)`, and the
+last lift stops at the apex (found by bisection when the top would close),
+at `max_lifts`, at `target_elevation_m`, or at `target_volume_m3` (by
+bisection on the lift height). `stop_reason` names the case. A square toe of side
+`s` at 45 degrees with no setback gives the pyramid of height `s / 2` and volume
+`s^3 / 6`, which the tests check to `1e-9`.
+
+With `topography=`, the toe drapes on the ground (a vertex at every crossing of
+a topography edge), and the dump surface is the lower envelope of repose cones
+standing on the draped toe. The section at elevation `z` is the toe polygon
+minus the ground at or above `z` minus the hull of the cone sections, and lift
+volumes come from adaptive Simpson integration of the section area. A
+non-horizontal toe without a topography raises `InvalidInput`. On a square toe of side `a` draped on the plane
+`z = s x` the envelope above the ground is
+`min(x (T - s), (a - x)(T + s), y K, (a - y) K)` with `T = tan(repose)` and
+`K = sqrt(T^2 - s^2)`, and the tests check the dump volume against its exact
+integral to `1e-6`. `draped` and `toe_elevations` describe the draped toe.
+
+With `berm_setback_m > 0` on a topography, every lift above the first also
+keeps off the zone below its base `z_b` (the toe polygon minus the lift-below
+top and minus the ground at or above `z_b`): its section at `z` loses that
+zone grown by `berm_setback_m + (z - z_b) / tan(repose)`. On flat ground this
+gives the horizontal lifts with berms, which the tests check to `1e-6`.
+Projection stops with `setback_closes` when nothing is left just above a
+lift base.
+
+`to_surface()` of a draped dump is a closed height-field solid between the
+ground and the dump top: slabs at every toe vertex `y` and on a plan grid of
+1/256 of the toe diagonal, with the top at the lower cone envelope (its exact
+minimum over each toe segment), capped at the last lift top and lowered by the
+berm setbacks. Where the top meets the ground the two share a vertex. The tests
+check closedness and that the mesh volume matches `volume_m3` to `5e-4`.
+
+## Not implemented
+
+- Ramp road edges as constraints of the pit surface triangulation. The surface
+  bands follow the toe strings, which include each road strip cut into the next
+  bench, but the graded road surface and its edges are not in the mesh.
+
+## Example
+
+```python
+--8<-- "examples/07-pit-design/pit_design.py"
+```

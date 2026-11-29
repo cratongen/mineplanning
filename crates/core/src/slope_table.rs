@@ -226,6 +226,22 @@ impl SlopeSectorTable {
         }
     }
 
+    /// Minimum berm width of the sector that contains the azimuth (stepped).
+    pub fn min_berm_width(
+        &self,
+        domain: i32,
+        wall_azimuth_deg: f64,
+    ) -> Result<f64, MineplanningError> {
+        if !wall_azimuth_deg.is_finite() {
+            return Err(MineplanningError::InvalidInput(
+                "wall azimuth is not finite".into(),
+            ));
+        }
+        let rows = self.domain_rows(domain)?;
+        let (k, _, _) = bracket(rows, wall_azimuth_deg);
+        Ok(rows[k].min_berm_width_m)
+    }
+
     fn domain_rows(&self, domain: i32) -> Result<&[StoredRow], MineplanningError> {
         let start = self
             .rows

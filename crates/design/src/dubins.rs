@@ -324,7 +324,7 @@ impl PlanarWord {
         }
     }
 
-    fn segments(&self, g_straight: f64, g_arc: f64) -> Vec<Segment> {
+    pub fn segments(&self, g_straight: f64, g_arc: f64) -> Vec<Segment> {
         let params = [self.t, self.p, self.q];
         self.word
             .turns()
