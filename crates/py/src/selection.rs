@@ -27,6 +27,11 @@ fn pairs<'py>(py: Python<'py>, p: &[(u32, u32)]) -> PyResult<Bound<'py, PyArray2
     Ok(array)
 }
 
+/// Pillar widths between stopes.
+///
+/// `rib_pillar_m` applies on one level, `sill_pillar_m` between levels, and `substope_pillar_m`
+/// between substopes of one column. `mode` is `"pillar"` or `"fill"`; in `"fill"` mode touching
+/// stopes stay compatible.
 #[pyclass(
     module = "mineplanning",
     name = "PillarRules",
@@ -125,6 +130,10 @@ impl PyPillarRules {
     }
 }
 
+/// Branch-and-bound settings.
+///
+/// They hold the relative and absolute gaps, the time limit, an optional node limit, the worker
+/// threads (0 uses every core) and a seed. The result does not depend on the thread count.
 #[pyclass(
     module = "mineplanning",
     name = "MipSettings",
@@ -239,6 +248,8 @@ impl PyMipSettings {
     }
 }
 
+/// What one MIP solve reports: status, incumbent, bound, gaps, nodes explored, LP iterations
+/// and solve time.
 #[pyclass(
     module = "mineplanning",
     name = "MipReport",
@@ -320,6 +331,8 @@ impl PyMipReport {
     }
 }
 
+/// An LP solution: status, objective, primal values `x`, row activities, row duals, reduced
+/// costs and the iteration count.
 #[pyclass(
     module = "mineplanning",
     name = "LpResult",
@@ -394,6 +407,10 @@ impl PyLpResult {
     }
 }
 
+/// Pillar conflicts between viable stope candidates.
+///
+/// It holds one edge per conflicting pair, the touching pairs in `"fill"` mode, a clique cover
+/// of the edges, and the number of connected components.
 #[pyclass(
     module = "mineplanning",
     name = "ConflictGraph",
@@ -472,6 +489,11 @@ impl PyConflictGraph {
     }
 }
 
+/// The stopes `select_stopes` or `select_stopes_cvar` chose.
+///
+/// It holds the selected candidates and the opened levels, the MIP reports, the candidates each
+/// selection displaced, reserve tables by stope, level and domain, and the pairs a scheduler
+/// needs (`shared_faces`, `vertical_arcs`). `to_solids` returns the stope solids.
 #[pyclass(
     module = "mineplanning",
     name = "StopeSelectionResult",

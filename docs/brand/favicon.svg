@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="mineplanning">
+  <title>mineplanning</title>
+  <!-- The mark in white on a black square, the wall and the shell thickened to read at 16 px. -->
+  <rect width="48" height="48" fill="#000"/>
+  <path d="M14.5 27H18.5L20.5 35H27.5L29.5 27H33.5Z" fill="#fff"/>
+  <path d="M2 12H6.5L8.5 19H12.5L14.5 27H18.5L20.5 35H27.5L29.5 27H33.5L35.5 19H39.5L41.5 12H46" fill="none" stroke="#fff" stroke-width="3.5" stroke-linejoin="round"/>
+</svg>

@@ -1,5 +1,7 @@
 # Block value and slope precedence
 
+Every open-pit step starts from two inputs: the value of each block and the order in which the slopes let you mine the blocks. `EconomicModel` and `evaluate_economics` give the first, `SlopeSectorTable` and `build_slope_precedence` the second.
+
 ## Value
 
 An `EconomicModel` lists the destinations a block can go to. A waste
@@ -41,6 +43,90 @@ table stays in world azimuths. A grid with dip or rake raises `InvalidInput`.
 
 ## Example
 
+A slope table with two knots on one domain, steeper on the north wall than on the south wall:
+
 ```python
---8<-- "examples/01-value-and-precedence/value_and_precedence.py"
+import mineplanning as mp
+import numpy as np
+
+slopes = mp.SlopeSectorTable(
+    [
+        mp.SlopeSectorRow(
+            1, 0.0, face_angle_deg=65.0, bench_height_m=10.0, berm_width_m=6.0, min_berm_width_m=4.0
+        ),
+        mp.SlopeSectorRow(
+            1, 180.0, face_angle_deg=60.0, bench_height_m=10.0, berm_width_m=8.0, min_berm_width_m=4.0
+        ),
+    ],
+    interp="cosine",
+)
+for azimuth in (0.0, 90.0, 180.0):
+    print(f"inter-ramp angle at {azimuth:5.1f} deg: {slopes.inter_ramp_angle(1, azimuth):.2f}")
 ```
+
+```text
+inter-ramp angle at   0.0 deg: 43.16
+inter-ramp angle at  90.0 deg: 39.57
+inter-ramp angle at 180.0 deg: 35.98
+```
+
+A mill destination, its cut-off grades, and the value of a seeded 12 x 12 x 6 model:
+
+```python
+econ = mp.EconomicModel(
+    [
+        mp.Destination("waste", kind="waste", mining_cost_per_t=2.5),
+        mp.Destination(
+            "mill",
+            grade_attr="cu",
+            price=8500.0,
+            selling_cost=500.0,
+            recovery=0.88,
+            grade_scale=0.01,
+            mining_cost_per_t=2.5,
+            processing_cost_per_t=14.0,
+        ),
+    ]
+)
+print(
+    f"marginal cut-off {econ.marginal_cutoff('mill'):.3f} % Cu, break-even {econ.breakeven_cutoff('mill'):.3f} % Cu"
+)
+
+nx, ny, nz = 12, 12, 6
+n = nx * ny * nz
+rng = np.random.default_rng(7)
+model = {
+    "origin": (0.0, 0.0, 0.0),
+    "size": (10.0, 10.0, 10.0),
+    "count": (nx, ny, nz),
+    "columns": {
+        "density": np.full(n, 2.7),
+        "cu": rng.lognormal(-1.2, 0.5, n),
+        "domain": np.ones(n, np.int32),
+    },
+}
+val = mp.evaluate_economics(model, econ)
+ore = val.ore_tonnes > 0
+print(f"{ore.sum()} of {n} blocks go to the mill, value {val.value[ore].sum():,.0f}")
+```
+
+```text
+marginal cut-off 0.199 % Cu, break-even 0.234 % Cu
+672 of 864 blocks go to the mill, value 16,874,261
+```
+
+The precedence graph, and the closure of the ore: every block you must mine to reach it.
+
+```python
+graph = mp.build_slope_precedence(model, slopes, max_bench_span=4)
+pit = graph.closure_of(ore)
+print(graph)
+print(f"closure of the ore: {pit.sum()} blocks, closed: {graph.is_closed(pit)}")
+```
+
+```text
+PrecedenceGraph(864 nodes, 9450 arcs)
+closure of the ore: 831 blocks, closed: True
+```
+
+The full script, with its checks and printed output, is on the [Value and precedence](../examples/01-value-and-precedence.md) example page.

@@ -1,5 +1,7 @@
 # Pushbacks and pit reserves
 
+`select_pushbacks` cuts nested shells, or a schedule's expected extraction times, into phases you can mine: each phase is closed under the slope precedence, holds a balanced share of the tonnes, and is wide enough for the equipment on every bench. `evaluate_pit_reserves` tabulates the result by phase, bench and panel.
+
 ## Ordering field and phase cuts
 
 `select_pushbacks` turns nested shells, or an expected extraction time from a
@@ -99,6 +101,69 @@ plus the width loss equal the envelope rock tonnes.
 
 ## Example
 
+Three phases from 15 shells, with 20 m minimum widths:
+
 ```python
---8<-- "examples/05-pushbacks-and-pit-reserves/pushbacks_and_pit_reserves.py"
+import mineplanning as mp
+import numpy as np
+
+nx, ny, nz = 20, 20, 8
+i = np.arange(nx * ny * nz)
+ix, iy, iz = i % nx, (i // nx) % ny, i // (nx * ny)
+cu = 1.4 * np.exp(-(((ix - 9.5) / 5) ** 2 + ((iy - 9.5) / 5) ** 2)) * np.exp(-0.08 * (nz - 1 - iz))
+model = {
+    "origin": (0.0, 0.0, 0.0),
+    "size": (10.0, 10.0, 10.0),
+    "count": (nx, ny, nz),
+    "columns": {"density": np.full(i.size, 2.7), "cu": cu, "domain": np.ones(i.size, np.int32)},
+}
+slopes = mp.SlopeSectorTable([mp.SlopeSectorRow(1, 0.0, 65.0, 10.0, 5.3, 4.0)])
+graph = mp.build_slope_precedence(model, slopes, max_bench_span=3)
+econ = mp.EconomicModel(
+    [
+        mp.Destination("waste", kind="waste", mining_cost_per_t=2.5),
+        mp.Destination(
+            "mill",
+            grade_attr="cu",
+            price=8500.0,
+            selling_cost=500.0,
+            recovery=0.88,
+            grade_scale=0.01,
+            mining_cost_per_t=2.5,
+            processing_cost_per_t=14.0,
+        ),
+    ]
+)
+shells = mp.solve_nested_shells(model, graph, econ, revenue_factors=np.linspace(0.3, 1.0, 15))
+rules = mp.PushbackRules(
+    num_phases=3, min_mining_width_m=20.0, min_pushback_width_m=20.0, tonnage_bounds_ratio=(0.5, 2.0)
+)
+pushbacks = mp.select_pushbacks(model, graph, econ, rules, shells=shells)
+print(pushbacks)
+print("rock tonnes by phase:", np.round(pushbacks.by_phase["rock_tonnes"]).tolist())
 ```
+
+```text
+PushbackResult(num_phases=3, clustering="dp", width_loss_tonnes=907200.0, dropped_empty_phases=0)
+rock tonnes by phase: [1436400.0, 108000.0, 1652400.0]
+```
+
+The middle phase is small: deferral moved most of its blocks to the last phase. The reserve tables balance against the block model, and the phases plus the width loss make up the envelope:
+
+```python
+mined = pushbacks.phase_of_block >= 0
+envelope = shells.shell_of_block >= 0
+val = mp.evaluate_economics(model, econ)
+by_phase, by_bench, by_panel = mp.evaluate_pit_reserves(model, econ, pushbacks.phase_of_block)
+print(f"{len(by_bench)} bench rows, {len(by_panel)} panel rows")
+print(np.isclose(by_phase["rock_tonnes"].sum(), val.tonnes[mined].sum()))
+print(np.isclose(by_phase["rock_tonnes"].sum() + pushbacks.width_loss_tonnes, val.tonnes[envelope].sum()))
+```
+
+```text
+7 bench rows, 19 panel rows
+True
+True
+```
+
+The full script, with its checks and printed output, is on the [Pushbacks and pit reserves](../examples/05-pushbacks-and-pit-reserves.md) example page.

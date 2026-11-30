@@ -1,5 +1,7 @@
 # Underground development and graded Dubins paths
 
+Selected stopes need a way in. `dubins_path_2d` and `dubins_path_3d` find the shortest drive between two poses under a turning radius and a gradient limit, `design_underground_development` uses them to lay out a decline, level accesses and ore drives, and `optimize_stopes_with_development` feeds the cost of that development back into stope selection.
+
 ## Planar Dubins paths
 
 `dubins_path_2d(start, end, min_radius_m=25)` takes two plan poses `(x, y, azimuth_deg)`
@@ -115,9 +117,35 @@ its layout (`None` when nothing pays), and one `FeedbackPass` per pass.
 
 ## Example
 
+The shortest flat path between two poses 50 m apart, with a 25 m turning radius:
+
 ```python
---8<-- "examples/06-underground-development/underground_development.py"
+import mineplanning as mp
+
+flat = mp.dubins_path_2d((0.0, 0.0, 90.0), (40.0, 30.0, 270.0), min_radius_m=25.0)
+print(flat)
 ```
+
+```text
+DubinsPath3D(word="RSL", altitude_case="low", planar_length_m=124.905, loop_count=0)
+```
+
+The same poses with the end 60 m lower and a gradient limit of 1 in 7. The climb, not the plan geometry, sets the length, so the path adds a loop:
+
+```python
+path = mp.dubins_path_3d(
+    (0.0, 0.0, 0.0, 90.0), (40.0, 30.0, -60.0, 270.0), min_radius_m=25.0, max_gradient=1 / 7
+)
+print(f"{path.word} {path.altitude_case}: plan {path.planar_length_m:.2f} m, {path.loop_count} loops")
+print(f"60 m of drop at 1 in 7 needs {60 * 7} m of plan length")
+```
+
+```text
+RSL high: plan 420.00 m, 1 loops
+60 m of drop at 1 in 7 needs 420 m of plan length
+```
+
+The full script, with its checks and printed output, is on the [Underground development](../examples/06-underground-development.md) example page. It lays out the decline, accesses and drives for selected stopes and runs the cost feedback.
 
 ## References
 

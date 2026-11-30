@@ -1,5 +1,7 @@
 # Ultimate pit and nested shells
 
+The ultimate pit is the most valuable set of blocks that the slopes allow you to mine. Nested shells repeat that pit across a run of revenue factors, from the small high-margin pit to the large one.
+
 ## Maximum closure and strict minimal pits
 
 An ultimate pit is a subset of blocks that contains every predecessor of its
@@ -49,6 +51,64 @@ if it remains unmined.
 
 ## Example
 
+A 16 x 16 x 6 model with one copper body, valued at a revenue factor of 1:
+
 ```python
---8<-- "examples/03-pseudoflow-pit-and-shells/pseudoflow_pit_and_shells.py"
+import mineplanning as mp
+import numpy as np
+
+nx, ny, nz = 16, 16, 6
+i = np.arange(nx * ny * nz)
+ix, iy, iz = i % nx, (i // nx) % ny, i // (nx * ny)
+cu = 1.5 * np.exp(-(((ix - 7.5) / 3.5) ** 2 + ((iy - 7.5) / 3.5) ** 2))
+model = {
+    "origin": (0.0, 0.0, 0.0),
+    "size": (10.0, 10.0, 10.0),
+    "count": (nx, ny, nz),
+    "columns": {"density": np.full(i.size, 2.7), "cu": cu, "domain": np.ones(i.size, np.int32)},
+}
+slopes = mp.SlopeSectorTable([mp.SlopeSectorRow(1, 0.0, 65.0, 10.0, 5.3, 4.0)])
+graph = mp.build_slope_precedence(model, slopes, max_bench_span=4)
+econ = mp.EconomicModel(
+    [
+        mp.Destination("waste", kind="waste", mining_cost_per_t=2.5),
+        mp.Destination(
+            "mill",
+            grade_attr="cu",
+            price=8500.0,
+            selling_cost=500.0,
+            recovery=0.88,
+            grade_scale=0.01,
+            mining_cost_per_t=2.5,
+            processing_cost_per_t=14.0,
+        ),
+    ]
+)
+pit = mp.solve_ultimate_pit(model, graph, econ, revenue_factor=1.0)
+print(f"ultimate pit: {pit.mask.sum()} blocks, value {pit.total_value:,.0f}")
 ```
+
+```text
+ultimate pit: 956 blocks, value 32,654,314
+```
+
+Four warm-started shells. The last one is the ultimate pit, and each shell sits inside the next:
+
+```python
+shells = mp.solve_nested_shells(model, graph, econ, revenue_factors=[0.4, 0.6, 0.8, 1.0], warm_start=True)
+table = shells.to_table()
+print(table.column_names)
+print("blocks per shell:", table["blocks"].astype(int).tolist())
+nested = all(np.all(a.mask <= b.mask) for a, b in zip(shells.shells, shells.shells[1:]))
+print(
+    f"nested: {nested}, last shell equals the ultimate pit: {np.array_equal(shells.shells[-1].mask, pit.mask)}"
+)
+```
+
+```text
+('shell', 'revenue_factor', 'blocks', 'total_tonnes', 'ore_tonnes', 'waste_tonnes', 'strip_ratio', 'total_value')
+blocks per shell: [364, 556, 796, 956]
+nested: True, last shell equals the ultimate pit: True
+```
+
+The full script, with its checks and printed output, is on the [Pseudoflow pit and shells](../examples/03-pseudoflow-pit-and-shells.md) example page.

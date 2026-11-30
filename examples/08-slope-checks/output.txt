@@ -1,0 +1,11 @@
+ACADS 1(a): Bishop 0.985, Spencer 0.984, Morgenstern-Price 0.984 (lambda -0.530)
+sector 0: 1 sections, FoS MP 1.50, Spencer 1.51, PoF <= 0.0008, passes True
+sector 1: 1 sections, FoS MP 1.50, Spencer 1.51, PoF <= 0.0008, passes True
+sector 2: 1 sections, FoS MP 1.50, Spencer 1.51, PoF <= 0.0008, passes True
+sector 3: 1 sections, FoS MP 1.50, Spencer 1.51, PoF <= 0.0008, passes True
+0 warnings
+worst section 0: 50 slices, 27366 kN/m sliding mass
+sector 1: tallest wall 38.46 m, daylight at (269.2, 132.7, 38.46)
+sector 0: tallest wall 39.11 m, daylight at (282.2, 192.0, 39.11)
+sector 3: tallest wall 38.30 m, daylight at (266.1, 250.2, 38.30)
+sector 2: tallest wall 31.58 m, daylight at (131.7, 135.5, 31.58)

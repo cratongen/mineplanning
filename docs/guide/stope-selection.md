@@ -1,5 +1,7 @@
 # Pillar conflicts, stope selection, and reserves
 
+Candidate stopes overlap and crowd each other. `build_pillar_conflicts` links every pair that would break a rib or sill pillar, `select_stopes` picks the most valuable set with no linked pair, and the reserves come from the exact volume of each selected stope in each block.
+
 ## Conflict graph
 
 `build_pillar_conflicts(framework, rules, pool, pillars)` compares every pair of viable
@@ -155,6 +157,114 @@ count. `seed` breaks ties between equally scored branching candidates. Only
 
 ## Example
 
+The vein of the [stope candidates](stope-candidates.md#example) page, with a grade that varies along strike:
+
 ```python
---8<-- "examples/04-stope-selection/stope_selection.py"
+import mineplanning as mp
+import numpy as np
+
+dip = 76.0
+origin, size, count = np.array([-20.0, 0.0, -5.0]), np.array([1.0, 2.0, 5.0]), np.array([52, 10, 8])
+iz, iy, ix = np.meshgrid(*(np.arange(c) for c in count[::-1]), indexing="ij")
+cx = origin[0] + (ix.ravel() + 0.5) * size[0]
+cz = origin[2] + (iz.ravel() + 0.5) * size[2]
+w = cx + cz / np.tan(np.radians(dip))  # distance across the vein
+model = {
+    "origin": origin,
+    "size": size,
+    "count": count,
+    "columns": {
+        "density": np.full(cx.size, 2.85),
+        "au": np.where(np.abs(w - 12.0) <= 2.5, 4.0 + 3.0 * np.sin(iy.ravel() / 3.5) ** 2, 0.4),
+    },
+}
+fw = mp.StopeFramework.planar(
+    model,
+    origin=(0.0, 0.0, 0.0),
+    strike_deg=0.0,
+    dip_deg=dip,
+    section_spacing_m=2.0,
+    level_interval_m=15.0,
+    cell_m=1.0,
+    u_count=10,
+    v_count=2,
+    w_count=30,
+)
+rules = mp.StopeRules(
+    length_m=(6.0, 12.0),
+    true_width_m=(3.0, 10.0),
+    skins_m=(0.5, 0.5, 0.3, 0.3),
+    cutoff_grade=2.5,
+    grade_attr="au",
+)
+econ = mp.EconomicModel(
+    [
+        mp.Destination("waste", kind="waste"),
+        mp.Destination(
+            "mill",
+            grade_attr="au",
+            price=65.0,
+            recovery=0.92,
+            mining_cost_per_t=45.0,
+            processing_cost_per_t=25.0,
+        ),
+    ]
+)
+pool = mp.generate_stope_candidates(fw, rules, econ, model)
 ```
+
+```text
+
+```
+
+Pillars of 4 m between stopes on one level and 5 m between levels, solved to a zero gap:
+
+```python
+pillars = mp.PillarRules(mode="pillar", rib_pillar_m=4.0, sill_pillar_m=5.0)
+graph = mp.build_pillar_conflicts(fw, rules, pool, pillars)
+sel = mp.select_stopes(fw, rules, pool, graph, econ, model, mip=mp.MipSettings(rel_gap=0.0))
+print(graph)
+print(f"{len(sel.selected_ids)} stopes, {sel.report.status}, value {sel.by_stope['value'].sum():,.0f}")
+```
+
+```text
+ConflictGraph(52 candidates, 1286 edges, 9 cliques, 1 components)
+2 stopes, optimal, value 855,156
+```
+
+The exact block fractions of the selected stopes never sum past one block, and the stope table balances against them:
+
+```python
+phi = np.zeros(cx.size)
+for c in sel.selected:
+    nodes, _, diluted = mp.stope_block_fractions(fw, rules, c)
+    phi[nodes] += diluted
+tonnes = (phi * size.prod() * 2.85).sum()
+print(
+    f"largest block fraction {phi.max():.3f}, tonnes balance: {np.isclose(sel.by_stope['diluted_tonnes'].sum(), tonnes)}"
+)
+```
+
+```text
+largest block fraction 1.000, tonnes balance: True
+```
+
+The solvers on their own: five stopes in a ring, each in conflict with its two neighbours.
+
+```python
+# Five stopes in a ring, each conflicting with its two neighbours: the LP bound is 2.5, the MIP finds 2.
+k = 5
+ring = np.zeros((k, k))
+for j in range(k):
+    ring[j, [j, (j + 1) % k]] = 1.0
+args = (np.ones(k), ring, np.full(k, -np.inf), np.ones(k), np.zeros(k), np.ones(k))
+lp = mp.solve_lp(*args, sense="maximize")
+report, x = mp.solve_mip(*args, np.ones(k, dtype=bool), sense="maximize")
+print(f"LP {lp.objective:.2f}, MIP {report.incumbent:.2f} ({report.status})")
+```
+
+```text
+LP 2.50, MIP 2.00 (optimal)
+```
+
+The full script, with its checks and printed output, is on the [Stope selection](../examples/04-stope-selection.md) example page.

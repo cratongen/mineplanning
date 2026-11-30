@@ -4,6 +4,11 @@ use pyo3::types::PyTuple;
 
 use crate::to_py;
 
+/// One knot of a slope-sector table: a geotechnical domain and a wall azimuth with their bench
+/// geometry.
+///
+/// The inter-ramp angle follows from the face angle, bench height and berm width. A given
+/// `inter_ramp_deg` that differs from it by more than 0.05 degrees raises `InvalidInput`.
 #[pyclass(
     module = "mineplanning",
     name = "SlopeSectorRow",
@@ -127,6 +132,11 @@ impl PySlopeSectorRow {
     }
 }
 
+/// Slope-sector knots by domain and wall azimuth, interpolated between knots.
+///
+/// `interp` is `"cosine"`, `"linear"` or `"stepped"`. The cosine curve has zero slope at every
+/// knot, so the angle has no kink at a sector boundary or across north. `inter_ramp_angle` and
+/// `face_parameters` read the table at any azimuth.
 #[pyclass(
     module = "mineplanning",
     name = "SlopeSectorTable",

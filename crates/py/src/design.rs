@@ -41,6 +41,10 @@ struct PathJson {
     sample_step_m: f64,
 }
 
+/// A shortest path between two poses under a turning radius and, in 3D, a gradient limit.
+///
+/// `segments` lists each turn or straight as `(turn, length, radius, gradient)`. `loop_count`
+/// counts the loops a steep climb adds, and `points` samples the centreline.
 #[pyclass(
     module = "mineplanning",
     name = "DubinsPath3D",
@@ -348,6 +352,10 @@ fn dubins_path_2d(
     )
 }
 
+/// Rules for an underground development layout.
+///
+/// They hold the portal pose, the heading profiles and costs per metre of the decline, accesses
+/// and ore drives, the turning radius, the stope standoff and the footwall drive offset.
 #[pyclass(
     module = "mineplanning",
     name = "DevelopmentRules",
@@ -515,6 +523,10 @@ impl PyDevelopmentRules {
     }
 }
 
+/// A decline, level accesses and ore drives for a set of stopes.
+///
+/// It holds the segment and level tables, the precedence arcs among headings and stopes, the
+/// tunnel mesh (`to_tunnel_mesh`) and the centrelines (`to_polylines`).
 #[pyclass(
     module = "mineplanning",
     name = "DevelopmentLayout",

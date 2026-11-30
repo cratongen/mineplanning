@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="mineplanning">
+  <title>mineplanning</title>
+  <!-- A benched pit in section: the ground line, four benches down each wall, and the first nested shell filled at the floor. -->
+  <path d="M15 27H19L21 34H27L29 27H33Z" fill="#fff"/>
+  <path d="M3 13H7L9 20H13L15 27H19L21 34H27L29 27H33L35 20H39L41 13H45" fill="none" stroke="#fff" stroke-width="2.5" stroke-linejoin="round"/>
+</svg>

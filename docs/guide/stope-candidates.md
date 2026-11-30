@@ -1,5 +1,7 @@
 # Underground frameworks and stope candidates
 
+A stope framework lays a `(u, v, w)` lattice over a vein: along strike, by level, and across the vein. `generate_stope_candidates` searches that lattice for stope shapes that meet the width, length and cut-off rules, values each one with its dilution skins at block-model grades, and records why it rejects the others.
+
 ## Coordinate frameworks and true thickness
 
 `StopeFramework` sets up a 3D `(u, v, w)` lattice across the underground domain.
@@ -74,6 +76,67 @@ better feasible path.
 
 ## Example
 
+A gold vein 5 m wide dips 76 degrees through a low-grade halo. The framework covers 10 sections and 2 levels:
+
 ```python
---8<-- "examples/02-stope-candidates/stope_candidates.py"
+import mineplanning as mp
+import numpy as np
+
+dip = 76.0
+origin, size, count = np.array([-20.0, 0.0, -5.0]), np.array([1.0, 2.0, 5.0]), np.array([52, 10, 8])
+iz, iy, ix = np.meshgrid(*(np.arange(c) for c in count[::-1]), indexing="ij")
+cx = origin[0] + (ix.ravel() + 0.5) * size[0]
+cz = origin[2] + (iz.ravel() + 0.5) * size[2]
+w = cx + cz / np.tan(np.radians(dip))  # distance across the vein
+model = {
+    "origin": origin,
+    "size": size,
+    "count": count,
+    "columns": {"density": np.full(cx.size, 2.85), "au": np.where(np.abs(w - 12.0) <= 2.5, 6.5, 0.4)},
+}
+fw = mp.StopeFramework.planar(
+    model,
+    origin=(0.0, 0.0, 0.0),
+    strike_deg=0.0,
+    dip_deg=dip,
+    section_spacing_m=2.0,
+    level_interval_m=15.0,
+    cell_m=1.0,
+    u_count=10,
+    v_count=2,
+    w_count=30,
+)
+rules = mp.StopeRules(
+    length_m=(6.0, 12.0),
+    true_width_m=(3.0, 10.0),
+    skins_m=(0.5, 0.5, 0.3, 0.3),
+    cutoff_grade=2.5,
+    grade_attr="au",
+)
+econ = mp.EconomicModel(
+    [
+        mp.Destination("waste", kind="waste"),
+        mp.Destination(
+            "mill",
+            grade_attr="au",
+            price=65.0,
+            recovery=0.92,
+            mining_cost_per_t=45.0,
+            processing_cost_per_t=25.0,
+        ),
+    ]
+)
+pool = mp.generate_stope_candidates(fw, rules, econ, model)
+best = max(pool.viable_candidates, key=lambda c: c.value)
+print(pool)
+print(f"best: level {best.level}, {best.diluted_tonnes:,.1f} t at {best.diluted_grade:.2f} g/t")
+print(f"balance: {np.isclose(best.designed_tonnes + best.skin_tonnes, best.diluted_tonnes)}")
 ```
+
+```text
+StopeCandidatePool(52 candidates, 52 viable)
+best: level 1, 3,729.8 t at 4.74 g/t
+balance: True
+```
+
+The full script, with its checks and printed output, is on the [Stope candidates](../examples/02-stope-candidates.md) example page.

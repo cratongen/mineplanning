@@ -1,0 +1,11 @@
+RSL high: plan 420.00 m, 1 loops of 46.97 m, shortest flat path 124.90 m
+pass 0: 6 stopes, net -438,350, opening costs {}
+pass 1: 6 stopes, net 381,538, opening costs {0: 2430615, 2: 3374255}
+decline at [-82.9, 20.0], min stope clearance 22.56 m
+level [1, 3]
+decline_m [229.3, 258.4]
+access_m [157.1, 172.9]
+ore_drive_m [52.0, 52.0]
+opening_cost [2354444.0, 2630537.9]
+10 headings, 921.7 m, tunnel volume 25,121 m3
+balance holds: 19892.4 t in 6 stopes

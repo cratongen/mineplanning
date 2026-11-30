@@ -99,6 +99,11 @@ pub(crate) fn core_table_to_py<'py>(
         .call((columns,), Some(&kwargs))
 }
 
+/// A `(u, v, w)` lattice over an underground domain.
+///
+/// `u` runs along strike in steps of `section_spacing_m`, `v` indexes levels of height
+/// `level_interval_m`, and `w` crosses the vein from footwall to hangingwall in cells of `cell_m`.
+/// Build one with `StopeFramework.planar` or `StopeFramework.model_derived`.
 #[pyclass(
     module = "mineplanning",
     name = "StopeFramework",
@@ -313,6 +318,11 @@ impl PyStopeFramework {
     }
 }
 
+/// Shape and value rules for stope candidates.
+///
+/// They hold the strike length and true width ranges in metres, the dilution skins
+/// `(footwall, hangingwall, roof, floor)` in metres, the cut-off grade on `grade_attr`, the wall
+/// step limit between sections, and the objective of the section programme.
 #[pyclass(
     module = "mineplanning",
     name = "StopeRules",
@@ -443,6 +453,10 @@ impl PyStopeRules {
     }
 }
 
+/// One stope shape on a level and a strike window.
+///
+/// It carries its designed, skin and diluted tonnes and metal, its diluted grade and value, the
+/// true width on each section, and every rule it fails in `reject_reasons`.
 #[pyclass(
     module = "mineplanning",
     name = "StopeCandidate",
@@ -575,6 +589,9 @@ impl PyStopeCandidate {
     }
 }
 
+/// The stope candidates `generate_stope_candidates` found, viable and rejected.
+///
+/// `to_table` lists them and `rejection_summary` counts the rejection reasons.
 #[pyclass(
     module = "mineplanning",
     name = "StopeCandidatePool",

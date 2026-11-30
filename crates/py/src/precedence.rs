@@ -6,6 +6,11 @@ use pyo3::prelude::*;
 use crate::slope_table::PySlopeSectorTable;
 use crate::{GridArgs, frozen, grid, invalid, to_py};
 
+/// Precedence arcs over `n_nodes` blocks.
+///
+/// Arc `(i, j)` means block `i` needs block `j` mined first. A cycle raises `PrecedenceCycle`.
+/// `closure_of(mask)` adds every predecessor of the masked blocks, and `is_closed(mask)` checks
+/// that a set holds them all.
 #[pyclass(module = "mineplanning", name = "PrecedenceGraph", frozen)]
 pub struct PyPrecedenceGraph {
     pub(crate) inner: PrecedenceGraph,

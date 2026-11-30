@@ -296,6 +296,98 @@ check closedness and that the mesh volume matches `volume_m3` to `5e-4`.
 
 ## Example
 
+The plan geometry kernel on a 100 m square: a round offset and the band between the two rings.
+
 ```python
---8<-- "examples/07-pit-design/pit_design.py"
+import mineplanning as mp
+import numpy as np
+
+square = np.array([[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]])
+(grown,) = mp.offset_polygon(square, 10.0, join="round")
+band = mp.polygon_boolean([grown], [square], "difference")
+print(f"{len(grown)} vertices after a 10 m round offset, {len(band)} rings in the band")
 ```
+
+```text
+72 vertices after a 10 m round offset, 2 rings in the band
+```
+
+A conical shell that widens 18 m per bench, designed with a 20 m spiral ramp at 10 % gradient:
+
+```python
+nx, ny, nz = 40, 40, 6
+i = np.arange(nx * ny * nz)
+ix, iy, iz = i % nx, (i // nx) % ny, i // (nx * ny)
+r = np.hypot((ix + 0.5) * 10.0 - 200.0, (iy + 0.5) * 10.0 - 200.0)
+shell = r < 50.0 + 18.0 * iz  # a cone that widens 18 m per bench
+model = {
+    "origin": (0.0, 0.0, 0.0),
+    "size": (10.0, 10.0, 10.0),
+    "count": (nx, ny, nz),
+    "columns": {
+        "domain": np.ones(i.size, np.int32),
+        "density": np.full(i.size, 2.7),
+        "au": np.where(r < 60.0, 2.0, 0.2),
+    },
+}
+slopes = mp.SlopeSectorTable([mp.SlopeSectorRow(1, 0.0, 70.0, 10.0, 6.0, 4.0)])
+ramp = mp.RampRule(
+    exit_point=(200.0, 380.0, 60.0),
+    exit_azimuth_deg=0.0,
+    width_m=20.0,
+    max_gradient=0.10,
+    min_turn_radius_m=15.0,
+)
+pit = mp.design_pit(model, shell, slopes, ramps=[ramp], min_floor_width_m=30.0, smoothing_radius_m=20.0)
+print(pit)
+print(f"valid: {pit.is_valid}, ramp plan length {pit.ramp['chainage_m'][-1]:.0f} m")
+```
+
+```text
+DesignedPit(6 benches, floor 0.0 m, 644 ramp stations, 0 validation errors)
+valid: True, ramp plan length 791 m
+```
+
+The reconciliation splits the change in tonnes into a discretization term and a ramp term, and the pit surface is a closed solid:
+
+```python
+econ = mp.EconomicModel(
+    [
+        mp.Destination("waste", kind="waste", mining_cost_per_t=2.0),
+        mp.Destination(
+            "mill",
+            grade_attr="au",
+            price=50.0,
+            recovery=0.9,
+            mining_cost_per_t=2.0,
+            processing_cost_per_t=10.0,
+        ),
+    ]
+)
+s = pit.reconcile(model, econ).summary
+k = list(s["quantity"]).index("tonnes")
+print(
+    f"tonnes: shell {s['shell'][k]:,.0f}, discretization {s['delta_discretization'][k]:+,.0f}, ramp {s['delta_ramp'][k]:+,.0f}, design {s['design'][k]:,.0f}"
+)
+surface = pit.to_surface()
+print(surface, f"{surface.volume:,.0f} m3")
+```
+
+```text
+tonnes: shell 5,065,200, discretization -7,167, ramp +71,752, design 5,129,785
+Mesh(4150 vertices, 8296 triangles) 1,900,275 m3
+```
+
+A waste dump on a 300 x 200 m footprint, in 10 m lifts at a 37 degree repose angle:
+
+```python
+toe = np.array([[600.0, 0.0, 40.0], [900.0, 0.0, 40.0], [900.0, 200.0, 40.0], [600.0, 200.0, 40.0]])
+dump = mp.design_dump(toe, repose_angle_deg=37.0, lift_height_m=10.0, berm_setback_m=8.0)
+print(dump)
+```
+
+```text
+DesignedDump(5 lifts, volume_m3=1208760.0, stop="setback_closes")
+```
+
+The full script, with its checks and printed output, is on the [Pit design](../examples/07-pit-design.md) example page.

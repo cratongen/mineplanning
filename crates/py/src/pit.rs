@@ -33,6 +33,10 @@ pub(crate) fn table_to_py<'py>(py: Python<'py>, table: Table) -> PyResult<Bound<
         .call((columns,), Some(&kwargs))
 }
 
+/// What one pseudoflow solve reports.
+///
+/// `variant_used` names the active-root rule that finished (under `"race"`, the faster one),
+/// with the solve time, the number of tree mergers, and whether the solve started warm.
 #[pyclass(
     module = "mineplanning",
     name = "SolveRecord",
@@ -89,6 +93,10 @@ impl PySolveRecord {
     }
 }
 
+/// One maximum-closure pit at one revenue factor.
+///
+/// It holds the block `mask`, the total, ore and waste tonnes, the strip ratio, the value, the
+/// destination of each block, and the solver record.
 #[pyclass(
     module = "mineplanning",
     name = "PitResult",
@@ -174,6 +182,10 @@ impl PyPitResult {
     }
 }
 
+/// Nested pits over a run of revenue factors.
+///
+/// `shells[k]` is the `PitResult` at `revenue_factors[k]`. `shell_of_block` gives each block the
+/// index of the smallest shell that mines it, or -1.
 #[pyclass(
     module = "mineplanning",
     name = "NestedShellsResult",

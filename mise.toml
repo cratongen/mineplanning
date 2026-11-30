@@ -10,6 +10,8 @@ WIREFRAMES_DIR = "{{config_root}}/../wireframes"
 [tools]
 python = ["3.13", "3.11", "3.15"]
 uv = "0.12"
+actionlint = "1.7.12"
+shellcheck = "0.11.0"
 
 [tasks.build]
 run = "cargo build --workspace"
@@ -36,21 +38,33 @@ depends = ["py:sync"]
 run = [
   "cargo fmt --all --check",
   "cargo clippy --workspace --all-targets -- -D warnings",
-  "uv run --no-sync ruff check python examples",
-  "uv run --no-sync ruff format --check python examples",
+  "uv run --no-sync ruff check python examples docs/hooks.py docs/griffe_runtime_docs.py",
+  "uv run --no-sync ruff format --check python examples docs/hooks.py docs/griffe_runtime_docs.py",
 ]
 
+[tasks.lint-ci]
+description = "actionlint (with shellcheck) over .github/workflows"
+run = "actionlint"
+
 [tasks.verify]
-depends = ["lint", "test"]
+depends = ["lint", "lint-ci", "test"]
 
 [tasks.examples]
+description = "Run every examples/NN-*/*.py script and record its printed output in output.txt beside it"
 depends = ["py:build"]
 run = "uv run --no-sync python examples/run.py"
 
 [tasks.docs]
+description = "mkdocs serve: a local preview of the site"
 depends = ["py:build"]
+env = { NO_MKDOCS_2_WARNING = "1" }
 run = "uv run --no-sync mkdocs serve"
 
 [tasks.docs-build]
+description = "mkdocs build --strict into site/, then check the theme and the API and example pages against the built site"
 depends = ["py:build"]
-run = "uv run --no-sync mkdocs build --strict"
+env = { MP_REQUIRE_SITE = "1", NO_MKDOCS_2_WARNING = "1" }
+run = [
+  "uv run --no-sync mkdocs build --strict",
+  "uv run --no-sync pytest -q -p no:cacheprovider python/tests/test_docs_theme.py python/tests/test_docs_pages.py",
+]

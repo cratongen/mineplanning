@@ -139,6 +139,64 @@ Run time: not measured.
 
 ## Example
 
+The ACADS 1(a) referee slope (Donald and Giam, 1989): 2H:1V, 10 m high, c' = 3 kPa, phi' = 19.6 degrees, gamma = 20 kN/m3, dry. The referee factor of safety is 1.00, and the published band for these methods is 0.984 to 0.986.
+
 ```python
---8<-- "examples/08-slope-checks/slope_checks.py"
+import mineplanning as mp
+import numpy as np
+
+profile = np.array([[0.0, 25.0], [20.0, 25.0], [40.0, 35.0], [70.0, 35.0]])
+soil = mp.DomainStrength.mohr_coulomb(1, unit_weight_kn_m3=20.0, cohesion_kpa=3.0, friction_deg=19.6)
+r = mp.check_section_2d(profile, [soil], bottom_y=20.0, params=mp.SlopeCheckParams(non_circular=False))
+print(
+    f"Bishop {r.fos_bishop:.3f}, Spencer {r.fos_spencer:.3f}, Morgenstern-Price {r.fos_morgenstern_price:.3f}"
+)
 ```
+
+```text
+Bishop 0.985, Spencer 0.984, Morgenstern-Price 0.984
+```
+
+A box-shaped shell, 100 x 80 m in plan and 60 m deep, designed and checked sector by sector against a minimum overall factor of safety of 1.3. The limits are examples, not recommendations.
+
+```python
+nx, ny, nz = 40, 40, 6
+i = np.arange(nx * ny * nz)
+ix, iy, iz = i % nx, (i // nx) % ny, i // (nx * ny)
+cx, cy = (ix + 0.5) * 10.0, (iy + 0.5) * 10.0
+shell = (cx > 150.0) & (cx < 250.0) & (cy > 150.0) & (cy < 230.0)
+model = {
+    "origin": (0.0, 0.0, 0.0),
+    "size": (10.0, 10.0, 10.0),
+    "count": (nx, ny, nz),
+    "columns": {"domain": np.ones(i.size, np.int32), "density": np.full(i.size, 2.7)},
+}
+slopes = mp.SlopeSectorTable(
+    [mp.SlopeSectorRow(1, az, 70.0, 10.0, 6.0, 4.0) for az in (45.0, 135.0, 225.0, 315.0)]
+)
+pit = mp.design_pit(model, shell, slopes, min_floor_width_m=30.0)
+rock = mp.DomainStrength.mohr_coulomb(
+    1, unit_weight_kn_m3=26.0, cohesion_kpa=120.0, friction_deg=36.0, ru=0.1
+)
+check = mp.check_pit_slopes(
+    pit,
+    model,
+    slopes,
+    [rock],
+    acceptance=[mp.SlopeAcceptance(scale="overall", fos_min=1.3, pof_max=0.05, source="example limits")],
+)
+t = check.by_sector
+for k in range(len(t["sector"])):
+    print(
+        f"sector {t['sector'][k]}: FoS Morgenstern-Price {t['fos_morgenstern_price'][k]:.2f}, passes {bool(t['passes'][k])}"
+    )
+```
+
+```text
+sector 0: FoS Morgenstern-Price 1.41, passes True
+sector 1: FoS Morgenstern-Price 1.41, passes True
+sector 2: FoS Morgenstern-Price 1.41, passes True
+sector 3: FoS Morgenstern-Price 1.41, passes True
+```
+
+The full script, with its checks and printed output, is on the [Slope checks](../examples/08-slope-checks.md) example page.

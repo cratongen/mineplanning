@@ -1,0 +1,208 @@
+/* mineplanning docs theme on Material for MkDocs: monotone, flush left, heavy rules.
+   Tokens come from docs/brand/tokens.css. Color stays out of the interface: links are underlined,
+   emphasis is weight, and syntax highlighting is a grey ramp. */
+
+:root {
+  --md-text-font: "Geist";
+  --md-code-font: "Geist Mono";
+}
+
+[data-md-color-scheme="default"] {
+  --mp-bg: var(--mp-white);
+  --mp-surface: var(--mp-grey-100);
+  --mp-fg: var(--mp-black);
+  --mp-muted: var(--mp-grey-600);
+  --mp-hair: var(--mp-grey-200);
+  --mp-rule-color: var(--mp-black);
+  --mp-logo: url("../brand/mark-black.svg");
+}
+
+[data-md-color-scheme="slate"] {
+  --mp-bg: var(--mp-black);
+  --mp-surface: var(--mp-grey-900);
+  --mp-fg: var(--mp-grey-100);
+  --mp-muted: var(--mp-grey-400);
+  --mp-hair: var(--mp-grey-800);
+  --mp-rule-color: var(--mp-grey-100);
+  --mp-logo: url("../brand/mark-white.svg");
+}
+
+[data-md-color-scheme] {
+  --md-default-bg-color: var(--mp-bg);
+  --md-default-fg-color: var(--mp-fg);
+  --md-default-fg-color--light: var(--mp-muted);
+  --md-default-fg-color--lighter: var(--mp-muted);
+  --md-default-fg-color--lightest: var(--mp-hair);
+  --md-default-bg-color--light: color-mix(in srgb, var(--mp-bg) 70%, transparent);
+  --md-default-bg-color--lighter: color-mix(in srgb, var(--mp-bg) 30%, transparent);
+  --md-default-bg-color--lightest: color-mix(in srgb, var(--mp-bg) 12%, transparent);
+  --md-primary-fg-color: var(--mp-bg);
+  --md-primary-fg-color--light: var(--mp-surface);
+  --md-primary-fg-color--dark: var(--mp-bg);
+  --md-primary-bg-color: var(--mp-fg);
+  --md-primary-bg-color--light: var(--mp-muted);
+  --md-accent-fg-color: var(--mp-fg);
+  --md-accent-fg-color--transparent: var(--mp-hair);
+  --md-accent-bg-color: var(--mp-bg);
+  --md-typeset-color: var(--mp-fg);
+  --md-typeset-a-color: var(--mp-fg);
+  --md-typeset-table-color: var(--mp-hair);
+  --md-typeset-table-color--light: var(--mp-surface);
+  --md-typeset-kbd-color: var(--mp-surface);
+  --md-typeset-kbd-accent-color: var(--mp-bg);
+  --md-typeset-kbd-border-color: var(--mp-muted);
+  --md-typeset-mark-color: var(--mp-hair);
+  --md-typeset-del-color: var(--mp-hair);
+  --md-typeset-ins-color: var(--mp-hair);
+  --md-code-bg-color: var(--mp-surface);
+  --md-code-bg-color--light: color-mix(in srgb, var(--mp-surface) 90%, transparent);
+  --md-code-bg-color--lighter: color-mix(in srgb, var(--mp-surface) 54%, transparent);
+  --md-code-fg-color: var(--mp-fg);
+  --md-code-hl-color: var(--mp-hair);
+  --md-code-hl-color--light: var(--mp-hair);
+  --md-code-hl-keyword-color: var(--mp-fg);
+  --md-code-hl-function-color: var(--mp-fg);
+  --md-code-hl-name-color: var(--mp-fg);
+  --md-code-hl-variable-color: var(--mp-fg);
+  --md-code-hl-constant-color: var(--mp-fg);
+  --md-code-hl-number-color: var(--mp-fg);
+  --md-code-hl-string-color: var(--mp-muted);
+  --md-code-hl-special-color: var(--mp-muted);
+  --md-code-hl-operator-color: var(--mp-muted);
+  --md-code-hl-punctuation-color: var(--mp-muted);
+  --md-code-hl-comment-color: var(--mp-muted);
+  --md-code-hl-generic-color: var(--mp-muted);
+  --md-footer-bg-color: var(--mp-bg);
+  --md-footer-bg-color--dark: var(--mp-bg);
+  --md-footer-fg-color: var(--mp-fg);
+  --md-footer-fg-color--light: var(--mp-muted);
+  --md-footer-fg-color--lighter: var(--mp-muted);
+  --md-admonition-bg-color: var(--mp-surface);
+  --md-admonition-fg-color: var(--mp-fg);
+  --md-warning-fg-color: var(--mp-fg);
+  --md-warning-bg-color: var(--mp-surface);
+  --md-shadow-z1: none;
+  --md-shadow-z2: none;
+  --md-shadow-z3: none;
+  --doc-symbol-parameter-fg-color: var(--mp-fg);
+  --doc-symbol-type_parameter-fg-color: var(--mp-fg);
+  --doc-symbol-attribute-fg-color: var(--mp-fg);
+  --doc-symbol-function-fg-color: var(--mp-fg);
+  --doc-symbol-method-fg-color: var(--mp-fg);
+  --doc-symbol-class-fg-color: var(--mp-fg);
+  --doc-symbol-type_alias-fg-color: var(--mp-fg);
+  --doc-symbol-module-fg-color: var(--mp-fg);
+  --doc-symbol-parameter-bg-color: var(--mp-surface);
+  --doc-symbol-type_parameter-bg-color: var(--mp-surface);
+  --doc-symbol-attribute-bg-color: var(--mp-surface);
+  --doc-symbol-function-bg-color: var(--mp-surface);
+  --doc-symbol-method-bg-color: var(--mp-surface);
+  --doc-symbol-class-bg-color: var(--mp-surface);
+  --doc-symbol-type_alias-bg-color: var(--mp-surface);
+  --doc-symbol-module-bg-color: var(--mp-surface);
+}
+
+body { background: var(--mp-bg); }
+::selection { background: var(--mp-fg); color: var(--mp-bg); }
+:focus-visible { outline: 2px solid var(--mp-fg); outline-offset: 2px; }
+
+/* Header and tabs: page-colored, closed by a heavy rule like the mark's header block. */
+.md-header, .md-tabs { background-color: var(--mp-bg); color: var(--mp-fg); box-shadow: none; }
+.md-tabs { border-bottom: var(--mp-rule) solid var(--mp-rule-color); }
+.md-header__button.md-logo img { content: var(--mp-logo); height: 1.6rem; }
+.md-header__topic:first-child { font-weight: 800; letter-spacing: -.03em; }
+.md-tabs__link { font-weight: 600; font-size: .7rem; opacity: .7; }
+.md-tabs__item--active .md-tabs__link { opacity: 1; text-decoration: underline var(--mp-rule); text-underline-offset: .5em; }
+.md-search__form, .md-search__input { background-color: var(--mp-surface); border-radius: 0; }
+.md-search__input::placeholder { color: var(--mp-muted); }
+
+.md-grid { max-width: 66rem; }
+.md-nav__item--section > .md-nav__link { font-weight: 800; font-size: .7rem; }
+.md-nav__link--active { font-weight: 700; }
+.md-nav__link:is(:hover, :focus) { color: var(--mp-fg); text-decoration: underline; }
+
+/* Type: Geist for prose, Geist Mono for code and figures. Headings stay upright. */
+.md-typeset { font-size: .8rem; line-height: 1.6; counter-reset: mp-h2; }
+.md-typeset h1 {
+  font-weight: 800;
+  font-size: 2.6em;
+  line-height: 1;
+  letter-spacing: -.04em;
+  color: var(--mp-fg);
+  padding-bottom: .35em;
+  border-bottom: var(--mp-rule-heavy) solid var(--mp-rule-color);
+}
+.md-typeset h2 {
+  counter-increment: mp-h2;
+  font-weight: 800;
+  font-size: 1.5em;
+  line-height: 1.1;
+  letter-spacing: -.025em;
+  margin-top: 2.2em;
+  padding-top: .5em;
+  border-top: var(--mp-rule) solid var(--mp-rule-color);
+}
+.md-typeset h2::before {
+  content: counter(mp-h2, decimal-leading-zero);
+  display: block;
+  margin-bottom: .35em;
+  font-family: var(--mp-font-mono);
+  font-size: .5em;
+  font-weight: 500;
+  letter-spacing: .08em;
+  color: var(--mp-muted);
+}
+.md-typeset h3 { font-weight: 700; font-size: 1.1em; letter-spacing: -.01em; }
+.md-typeset h4 { font-weight: 700; }
+
+.md-typeset a { text-decoration: underline; text-decoration-color: var(--mp-grey-500); text-underline-offset: .2em; }
+.md-typeset a:hover { text-decoration-color: currentColor; }
+.md-typeset a.headerlink { text-decoration: none; }
+
+/* Code: flat blocks with a left rule, no radius. */
+.md-typeset code, .md-typeset pre > code { border-radius: 0; }
+.md-typeset .highlight { border-left: var(--mp-rule) solid var(--mp-rule-color); }
+.md-typeset .highlight .k, .md-typeset .highlight .kn, .md-typeset .highlight .kd, .md-typeset .highlight .nf { font-weight: 700; }
+
+/* Tables: figures in mono, heavy rule under the head. */
+.md-typeset table:not([class]) { border: 0; border-radius: 0; font-size: .72rem; box-shadow: none; }
+.md-typeset table:not([class]) th {
+  background: none;
+  border-bottom: var(--mp-rule) solid var(--mp-rule-color);
+  font-weight: 800;
+}
+.md-typeset table:not([class]) td { border-top: var(--mp-rule-hair) solid var(--mp-hair); font-variant-numeric: tabular-nums; }
+
+/* Admonitions: filled, square, a heavy top rule, monotone icon. The scheme attribute lifts these
+   rules above Material's typed ones (.md-typeset .admonition.note and the like), which carry hues. */
+[data-md-color-scheme] .md-typeset :is(.admonition, details),
+[data-md-color-scheme] .md-typeset :is(.admonition, details):focus-within {
+  background: var(--mp-surface);
+  border: 0;
+  border-top: 4px solid var(--mp-rule-color);
+  border-radius: 0;
+  box-shadow: none;
+  font-size: .74rem;
+}
+[data-md-color-scheme] .md-typeset :is(.admonition, details) > :is(.admonition-title, summary) { background: none; font-weight: 800; }
+[data-md-color-scheme] .md-typeset :is(.admonition, details) > :is(.admonition-title, summary)::before { background-color: var(--mp-fg); }
+[data-md-color-scheme] .md-typeset :is(.admonition, details) > :is(.admonition-title, summary)::after { color: var(--mp-fg); }
+[data-md-color-scheme] .md-typeset details > summary::after { background-color: var(--mp-fg); }
+
+/* Buttons: outlined, square; primary is solid ink. */
+.md-typeset .md-button { border-radius: 0; border: 2px solid var(--mp-fg); color: var(--mp-fg); font-weight: 700; text-decoration: none; }
+.md-typeset .md-button--primary { background: var(--mp-fg); color: var(--mp-bg); }
+.md-typeset .md-button:is(:hover, :focus) { background: var(--mp-fg); border-color: var(--mp-fg); color: var(--mp-bg); }
+.md-typeset .md-button--primary:is(:hover, :focus) { background: var(--mp-grey-600); border-color: var(--mp-grey-600); }
+
+/* Home page hero. The wordmark is the title there, so the generated h1 goes. */
+.md-typeset h1:has(+ .mp-hero) { display: none; }
+.md-typeset .mp-hero { margin: 1rem 0 2.5rem; }
+.md-typeset .mp-hero img { width: min(26rem, 100%); height: auto; }
+.md-typeset .mp-hero p.mp-pitch { font-size: 1.15rem; line-height: 1.4; letter-spacing: -.01em; max-width: 34rem; margin: 1.2rem 0; }
+
+/* Lowercase chrome for the theme's own short labels; prose keeps its case. */
+.md-search__input::placeholder, .md-nav__title, .md-top, .md-footer__direction, .md-source__repository { text-transform: lowercase; }
+
+.md-footer { border-top: var(--mp-rule-hair) solid var(--mp-hair); }
+.md-footer-meta { background: var(--mp-bg); }

@@ -9,6 +9,12 @@ use pyo3::types::{PyDict, PyTuple};
 
 use crate::{GridArgs, frozen, grid, invalid, to_py};
 
+/// A place a block can go: a process destination that earns revenue from one grade, or waste.
+///
+/// A process destination values a block at `tonnes * grade * grade_scale * recovery * (price -
+/// selling_cost)` times the revenue factor, less the mining and processing cost per tonne. Waste
+/// charges the mining cost. `depth_cost_per_t_m` adds a mining cost for each metre the block
+/// centroid sits below `reference_z`.
 #[pyclass(
     module = "mineplanning",
     name = "Destination",
@@ -178,6 +184,11 @@ impl PyDestination {
     }
 }
 
+/// The destinations a block can go to, valued at one revenue factor.
+///
+/// Each block takes the destination with the highest value. On a tie the destination listed
+/// first keeps the block. `marginal_cutoff` and `breakeven_cutoff` give the cut-off grades of a
+/// process destination (Lane, 1988).
 #[pyclass(
     module = "mineplanning",
     name = "EconomicModel",

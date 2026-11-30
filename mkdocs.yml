@@ -1,31 +1,128 @@
 site_name: mineplanning
-site_description: Open-pit and underground mine planning, block value, and slope precedence.
-docs_dir: docs
-exclude_docs: |
-  design/
+site_description: Open-pit and underground mine planning. A Rust core with Python bindings.
+site_url: https://cratongen.github.io/mineplanning/
+repo_url: https://github.com/cratongen/mineplanning
+repo_name: cratongen/mineplanning
+edit_uri: ""
+copyright: Copyright 2026 the mineplanning authors. MIT.
+
 theme:
   name: material
+  logo: brand/mark-black.svg
+  favicon: brand/favicon.svg
+  # Fonts come from docs/brand/tokens.css (Geist and Geist Mono, served from docs/brand/fonts).
+  font: false
+  icon:
+    repo: fontawesome/brands/github
   features:
+    - navigation.tabs
     - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.suggest
     - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle: {icon: material/weather-sunny, name: Light mode}
+
+extra_css:
+  - brand/tokens.css
+  - stylesheets/mineplanning.css
+
 markdown_extensions:
   - admonition
   - attr_list
+  - md_in_html
+  - tables
   - pymdownx.highlight
   - pymdownx.superfences
-  - pymdownx.snippets:
-      base_path: ["."]
-      check_paths: true
-  - toc:
-      permalink: true
+  - pymdownx.details
+  - toc: {permalink: true}
+
+hooks:
+  - docs/hooks.py
+# The design notes under docs/design are the milestone records; they stay in the repository and
+# out of the site.
+exclude_docs: |
+  design/
+  hooks.py
+  griffe_runtime_docs.py
+  __pycache__/
+
+validation:
+  nav:
+    omitted_files: warn
+    not_found: warn
+  links:
+    not_found: warn
+    anchors: warn
+    absolute_links: info
+    unrecognized_links: warn
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          # Signatures come from python/mineplanning and its .pyi stub; docstrings of the compiled
+          # classes come from the built extension (docs/griffe_runtime_docs.py).
+          paths: [python]
+          options:
+            extensions:
+              - docs/griffe_runtime_docs.py:RuntimeDocstrings
+            docstring_style: numpy
+            show_root_heading: true
+            show_root_full_path: false
+            show_source: false
+            show_signature_annotations: true
+            separate_signature: true
+            members_order: source
+            heading_level: 2
+            filters: ["!^_"]
+            show_if_no_docstring: true
+            inherited_members: false
+            show_symbol_type_heading: true
+            docstring_options:
+              warn_unknown_params: false
+              warn_missing_types: false
+
 nav:
   - Home: index.md
+  - Install: install.md
   - Guide:
       - Block value and slope precedence: guide/value-and-precedence.md
-      - Underground frameworks and stope candidates: guide/stope-candidates.md
       - Ultimate pit and nested shells: guide/ultimate-pit-and-shells.md
-      - Pillar conflicts, stope selection, and reserves: guide/stope-selection.md
       - Pushbacks and pit reserves: guide/pushbacks-and-pit-reserves.md
+      - Underground frameworks and stope candidates: guide/stope-candidates.md
+      - Pillar conflicts, stope selection, and reserves: guide/stope-selection.md
       - Underground development and graded Dubins paths: guide/underground-development.md
       - Parametric pit and dump design: guide/pit-design.md
       - Limit-equilibrium slope checks: guide/slope-checks.md
+      - Acceptance checks: guide/acceptance-checks.md
+  - Examples:
+      - Value and precedence: examples/01-value-and-precedence.md
+      - Stope candidates: examples/02-stope-candidates.md
+      - Pseudoflow pit and shells: examples/03-pseudoflow-pit-and-shells.md
+      - Stope selection: examples/04-stope-selection.md
+      - Pushbacks and pit reserves: examples/05-pushbacks-and-pit-reserves.md
+      - Underground development: examples/06-underground-development.md
+      - Pit design: examples/07-pit-design.md
+      - Slope checks: examples/08-slope-checks.md
+  - Protocol: protocol.md
+  - API reference:
+      - Value and precedence: api/value-and-precedence.md
+      - Pits, shells and pushbacks: api/pits.md
+      - Stopes: api/stopes.md
+      - Underground development: api/development.md
+      - Pit and dump design: api/design.md
+      - Slope checks: api/slope.md
+      - Solvers: api/solvers.md
+      - Protocol objects and errors: api/protocol-and-errors.md

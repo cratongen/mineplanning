@@ -1,0 +1,4 @@
+ultimate pit (RF=1.00): 5575 blocks, ore=13,488,750 t, waste=1,842,500 t, SR=0.14, value=$147,711,115
+shell  0 (RF=0.40): 2557 blocks, tonnes= 7,031,750 t, value=$  5,397,010, mergers=6041
+shell  6 (RF=0.85): 5519 blocks, tonnes=15,177,250 t, value=$106,163,503, mergers=23
+shell 12 (RF=1.30): 5652 blocks, tonnes=15,543,000 t, value=$236,261,565, mergers=6

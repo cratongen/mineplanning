@@ -385,6 +385,12 @@ multi-round timings reporting medians with system load noted, comparing
 | Parametric pit design with spiral ramp (M7) | 30-bench shell, 2 switchbacks | not measured | not measured |
 | 2D limit-equilibrium search + Monte Carlo PoF (M8) | 8 wall sectors, 4,000 trial surfaces/sector | not measured | not measured |
 
+## Documentation
+
+The site lives at https://cratongen.github.io/mineplanning/ once the repository goes public. Until
+then, build it from a clone: `mise run docs` serves a local preview, and `mise run docs-build`
+runs the strict build and the site checks.
+
 ## License
 
 MIT

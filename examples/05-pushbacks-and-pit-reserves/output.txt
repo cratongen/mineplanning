@@ -1,0 +1,8 @@
+PushbackResult(num_phases=4, clustering="dp", width_loss_tonnes=2562577.0, dropped_empty_phases=0)
+raw thresholds (revenue factor): [0.55 0.7  0.85 1.  ]
+phase 0: rock=   1,223,694 t, ore=  1,223,694 t, SR= 0.00, cu=0.338 %, value=$   11,405,118
+phase 1: rock=     470,821 t, ore=    459,986 t, SR= 0.02, cu=0.201 %, value=$    1,079,906
+phase 2: rock=     561,524 t, ore=    507,450 t, SR= 0.11, cu=0.189 %, value=$      797,142
+phase 3: rock=     552,636 t, ore=    482,662 t, SR= 0.14, cu=0.206 %, value=$    1,138,377
+width loss: 2,562,577 t, $5,875,245
+41 bench-phase-destination panels

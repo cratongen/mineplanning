@@ -15,6 +15,11 @@ use crate::selection::PyMipSettings;
 use crate::stope::core_table_to_py;
 use crate::{GridArgs, frozen, grid, invalid, to_py};
 
+/// How `select_pushbacks` cuts phases.
+///
+/// They hold the phase count, the minimum mining and pushback widths in metres, the tonnage window
+/// as ratios of the mean phase tonnes, whether each increment component becomes its own phase,
+/// and the width method, `"morphology"` or `"mip"` with its `MipSettings`.
 #[pyclass(
     module = "mineplanning",
     name = "PushbackRules",
@@ -144,6 +149,11 @@ impl PyPushbackRules {
     }
 }
 
+/// Phases from `select_pushbacks`.
+///
+/// `phase_of_block` gives each block its phase, or -1 outside the phases. The result also holds
+/// the raw thresholds, the reserve tables by phase, bench and panel, the width loss, and the
+/// tonnes of each increment component.
 #[pyclass(
     module = "mineplanning",
     name = "PushbackResult",
