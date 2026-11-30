@@ -241,9 +241,13 @@ class DesignedPit:
         follows the road gradient. Where a road strip crosses the toe and crest strings
         the road wins, and a vertical cut wall closes the solid where the road runs
         below the rim. The rest of the plan is a constrained Delaunay triangulation of
-        the faces between strings and road edges. A station whose inside edge point
-        folds back against the centreline (a turn tighter than half the road width) is
-        left out of that edge only. Its volume is the excavated void below the cap.
+        the faces between strings and road edges. Where the inside edge of a tight
+        turn (tighter than half the road width at station scale) steps back and
+        crosses itself, the loop is cut out at the crossing, and the cross-sections of
+        the stations in the loop end on the crossing vertex, so every segment of both
+        trimmed edges is a constrained edge. Its volume is the excavated void below
+        the cap. Clipped to a topography, sheets of the void that touch along an edge
+        or at a vertex get separate vertices there, so the void is a closed 2-manifold.
 
         Parameters
         ----------

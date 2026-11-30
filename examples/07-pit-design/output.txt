@@ -9,7 +9,7 @@ sector   0.0 deg: overall slope 32.65 deg
 sector  90.0 deg: overall slope 32.65 deg
 sector 180.0 deg: overall slope 32.65 deg
 sector 270.0 deg: overall slope 32.65 deg
-pit surface: Mesh(4150 vertices, 8296 triangles), 1,900,275 m3
+pit surface: Mesh(4148 vertices, 8292 triangles), 1,900,275 m3
 road edge stations in the mesh: 607
 under topography: 5 benches, 627,263 m3 below the ground
 DesignedDump(5 lifts, volume_m3=1208760.0, stop="setback_closes")

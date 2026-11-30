@@ -15,12 +15,15 @@ Every check compares against an independent oracle:
 * pit surface volume against the prismoidal rule on the mesh's own sections just
   inside each bench and at mid-height (exact for a polyhedron whose vertices lie on
   the bench planes), and its closedness by directed-edge pairing;
-* the ramp road in the pit surface: every kept road edge segment and station
-  cross-section is a chain of mesh edges on the straight grade between stations,
-  the mesh is a closed 2-manifold with V - E + F = 2, and its downward faces cover
-  the cap exactly once at seeded sample points;
+* the ramp road in the pit surface: both road edges after local loop removal
+  (recomputed here and checked simple) and every station cross-section are chains
+  of mesh edges on the straight grade between their ends, the mesh is a closed
+  2-manifold with V - E + F = 2, and its downward faces cover the cap exactly once
+  at seeded sample points;
 * the void below a flat or inclined topography against the exact integral of
-  `min(rim, ground) - pit bottom` over the plan triangles of the unclipped surface;
+  `min(rim, ground) - pit bottom` over the plan triangles of the unclipped surface,
+  and as a strict closed 2-manifold, also on flat ground at the road's last
+  station elevation;
 * the achieved overall slope angle of a box pit against
   `atan(n H / (n H cot(face) + (n - 1) berm))`;
 * switchback stations against the switchback radius and the gradient limit, and
@@ -787,7 +790,7 @@ def test_topography_clips_the_pit_at_the_daylight_line(slope):
     expected = void_oracle(full, ground, top.elevation_m)
     void = pit.to_surface(engine="in-house")
     assert void.volume == pytest.approx(expected, rel=1e-9)
-    assert closed_by_edge_pairing(void)
+    assert is_two_manifold_sphere(void)
     assert void.volume < full.volume
     again = mp.replay_pit_design(mp.DesignRecipe.from_json(pit.recipe.to_json()), model, SLOPES)
     assert again.recipe.has_topography
@@ -861,33 +864,95 @@ def is_two_manifold_sphere(mesh):
     return len(used) - 3 * len(tri) // 2 + len(tri) == 2
 
 
+def crossing(a, b, c, d):
+    """Parameter along a-b where it crosses c-d (both parameters in [0, 1]), or None."""
+    r, s = b - a, d - c
+    den = r[0] * s[1] - r[1] * s[0]
+    if abs(den) <= 1e-12 * math.hypot(*r) * math.hypot(*s):
+        return None
+    w = c - a
+    t = (w[0] * s[1] - w[1] * s[0]) / den
+    u = (w[0] * r[1] - w[1] * r[0]) / den
+    return t if 0.0 <= t <= 1.0 and 0.0 <= u <= 1.0 else None
+
+
+def trim_edge(e, c, z, chainage, reach):
+    """Local loop removal of one road edge polyline (stations `e`, centreline `c`).
+
+    From the last edge vertex, the farthest later segment (within `reach` of chainage)
+    that the next segment crosses closes a loop: the crossing becomes a vertex and the
+    stations of the loop sit on it. A step back against the centreline that crosses
+    nothing closes a loop at the last vertex. The first and last stations are kept.
+    Returns the trimmed points, their elevations (a crossing linear in length between
+    the kept stations beside it), each station's position on the trimmed edge, and the
+    number of crossings.
+    """
+    n = len(e) - 1
+    pts, kept, at, k, n_cross = [e[0]], [True], [0] * (n + 1), 0, 0
+    while k < n:
+        cur, nxt = pts[-1], e[k + 1]
+        cut = None
+        for j in range(k + 2, n):
+            if chainage[j] - chainage[k + 1] > reach:
+                break
+            t = crossing(cur, nxt, e[j], e[j + 1])
+            if t is not None and t * math.hypot(*(nxt - cur)) > 1e-9:
+                cut = (j, t)
+        if cut is not None:
+            j, t = cut
+            pts.append(cur + t * (nxt - cur))
+            kept.append(False)
+            at[k + 1 : j + 1] = [len(pts) - 1] * (j - k)
+            k, n_cross = j, n_cross + 1
+        elif k + 1 < n and np.dot(nxt - cur, c[k + 1] - c[k]) <= 0:
+            at[k + 1] = len(pts) - 1
+            k += 1
+        else:
+            pts.append(nxt)
+            kept.append(True)
+            at[k + 1] = len(pts) - 1
+            k += 1
+    pts = np.array(pts)
+    station = {p: j for j, p in reversed(list(enumerate(at)))}
+    zs = np.array([z[station[i]] if kept[i] else np.nan for i in range(len(pts))])
+    for i in np.flatnonzero(~np.array(kept)):
+        a = max(q for q in range(i) if kept[q])
+        b = min(q for q in range(i, len(pts)) if kept[q])
+        run = np.r_[0.0, np.cumsum(np.hypot(*np.diff(pts[a : b + 1], axis=0).T))]
+        zs[i] = zs[a] + run[i - a] / run[-1] * (zs[b] - zs[a])
+    return pts, zs, at, n_cross
+
+
 def road_edges(pit):
-    """Per ramp, the in-pit stations (duplicates at run junctions merged) and, per road
-    edge, the stations it keeps: a station whose edge point steps back against the
-    centreline from the last kept one is a cusp of that edge and is left out."""
+    """Per ramp, both road edges of the in-pit stations (duplicates at run junctions
+    merged) after local loop removal, as (points, elevations, station positions,
+    crossings)."""
     r = pit.ramp
-    cols = {c: np.asarray(r[c]) for c in ("x", "y", "z", "left_x", "left_y", "right_x", "right_y")}
+    names = ("x", "y", "z", "left_x", "left_y", "right_x", "right_y", "chainage_m", "width_m")
+    cols = {c: np.asarray(r[c]) for c in names}
     ramp_id, ex = np.asarray(r["ramp"]), np.asarray(r["exit"])
     out = []
     for rid in np.unique(ramp_id):
         idx = np.flatnonzero((ramp_id == rid) & ~ex)
-        rows = np.column_stack([cols[c][idx] for c in cols])
-        rows = rows[np.r_[True, np.any(np.diff(rows, axis=0) != 0, axis=1)]]
-        c, z = rows[:, :2], rows[:, 2]
-        sides = []
-        for e in (rows[:, 3:5], rows[:, 5:7]):
-            keep = [0]
-            for j in range(1, len(e) - 1):
-                k = keep[-1]
-                if np.dot(e[j] - e[k], c[j] - c[k]) > 0:
-                    keep.append(j)
-            keep.append(len(e) - 1)
-            sides.append((e, keep))
-        out.append((z, sides))
+        rows = np.column_stack([cols[c][idx] for c in names])
+        rows = rows[np.r_[True, np.any(np.diff(rows[:, :7], axis=0) != 0, axis=1)]]
+        c, z, ch = rows[:, :2], rows[:, 2], rows[:, 7]
+        reach = math.pi * rows[:, 8].max()
+        out.append([trim_edge(e, c, z, ch, reach) for e in (rows[:, 3:5], rows[:, 5:7])])
     return out
 
 
+def assert_simple(pts):
+    """No two non-adjacent segments of the open polyline meet."""
+    for i, j in itertools.combinations(range(len(pts) - 1), 2):
+        if j > i + 1:
+            assert crossing(pts[i], pts[i + 1], pts[j], pts[j + 1]) is None, (i, j)
+
+
 def assert_road_in_surface(pit, mesh):
+    """Every trimmed road edge segment and every station rung is a chain of mesh edges
+    on the straight grade between its end vertices. Returns the number of trimmed
+    stations and of loop crossings."""
     v = np.asarray(mesh.coords)
     tri = np.asarray(mesh.triangles, dtype=np.int64)
     edges = {tuple(sorted(p)) for t in tri for p in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0]))}
@@ -895,7 +960,7 @@ def assert_road_in_surface(pit, mesh):
 
     def chain(a, b, za, zb):
         """Mesh vertices on plan segment a-b, in order, joined by mesh edges, with z on
-        the straight grade between the two stations."""
+        the straight grade between its ends."""
         d = b - a
         t = (v[:, :2] - a) @ d / (d @ d)
         off = np.hypot(*(v[:, :2] - a - np.outer(t, d)).T)
@@ -910,17 +975,22 @@ def assert_road_in_surface(pit, mesh):
         np.testing.assert_allclose(v[on[[0, -1]], :2], [a, b], atol=1e-9)
         assert all(tuple(sorted((int(p), int(q)))) in edges for p, q in itertools.pairwise(on))
 
-    n_segments = 0
-    for z, sides in road_edges(pit):
-        for e, keep in sides:
-            assert len(keep) >= 0.95 * len(e)
-            for j, k in itertools.pairwise(keep):
-                chain(e[j], e[k], z[j], z[k])
+    n_segments = n_trimmed = n_cross = 0
+    for sides in road_edges(pit):
+        for pts, zs, at, nc in sides:
+            assert_simple(pts)
+            # 100% of the trimmed edge segments are mesh edge chains.
+            for i in range(len(pts) - 1):
+                chain(pts[i], pts[i + 1], zs[i], zs[i + 1])
                 n_segments += 1
-        (le, lk), (re, rk) = sides
-        for j in sorted(set(lk) & set(rk)):
-            chain(le[j], re[j], z[j], z[j])
+            # Stations not on a vertex of their own sit on a crossing or a step back.
+            n_trimmed += len(at) - (len(pts) - nc)
+            n_cross += nc
+        (lp, lz, la, _), (rp, rz, ra, _) = sides
+        for j in range(len(la)):
+            chain(lp[la[j]], rp[ra[j]], lz[la[j]], rz[ra[j]])
     assert n_segments > 100
+    return n_trimmed, n_cross
 
 
 def assert_single_cover_in_plan(mesh, seed=7):
@@ -976,7 +1046,8 @@ def test_spiral_ramp_road_is_built_into_a_closed_pit_surface(cone):
     _, _, pit = cone
     mesh = pit.to_surface()
     assert is_two_manifold_sphere(mesh)
-    assert_road_in_surface(pit, mesh)
+    n_trimmed, _ = assert_road_in_surface(pit, mesh)
+    assert n_trimmed <= 0.02 * len(pit.ramp)
     assert_single_cover_in_plan(mesh)
     np.testing.assert_array_equal(mesh.coords, pit.to_surface().coords)
 
@@ -987,7 +1058,32 @@ def test_switchback_road_is_built_into_a_closed_pit_surface(graded, radius):
     assert pit.is_valid, pit.validation
     mesh = pit.to_surface()
     assert is_two_manifold_sphere(mesh)
-    assert_road_in_surface(pit, mesh)
+    n_trimmed, _ = assert_road_in_surface(pit, mesh)
+    assert n_trimmed <= 0.02 * len(pit.ramp)
+    assert_single_cover_in_plan(mesh)
+
+
+def test_tight_turn_inside_edge_loops_are_trimmed_into_the_surface():
+    # A 28 m road on 15 m switchbacks: the inside edge sits 1 m from the turn centre,
+    # so the station-scale turn folds it back on itself.
+    model, shell = model_with(cone_shell)
+    rule = mp.RampRule(
+        exit_point=(190.0, 380.0, 60.0),
+        exit_azimuth_deg=0.0,
+        width_m=28.0,
+        max_gradient=0.10,
+        min_turn_radius_m=15.0,
+        switchback_radius_m=15.0,
+        switchback_azimuths_deg=[270.0],
+    )
+    pit = mp.design_pit(
+        model, shell, CONE_SLOPES, ramps=[rule], min_floor_width_m=30.0, smoothing_radius_m=20.0
+    )
+    assert pit.is_valid, pit.validation
+    mesh = pit.to_surface()
+    assert is_two_manifold_sphere(mesh)
+    n_trimmed, n_cross = assert_road_in_surface(pit, mesh)
+    assert n_cross >= 1 and n_trimmed > n_cross
     assert_single_cover_in_plan(mesh)
 
 
@@ -1021,19 +1117,10 @@ def test_ramp_road_surface_is_clipped_at_the_daylight_line(slope):
     top = pit.string(pit.n_benches - 1, "crest").elevation_m
     void = pit.to_surface(engine="in-house")
     assert void.volume == pytest.approx(void_oracle(full, ground, top), rel=1e-9)
-    tri = np.asarray(void.triangles, dtype=np.int64)
-    directed = np.concatenate([tri[:, [0, 1]], tri[:, [1, 2]], tri[:, [2, 0]]])
-    pairs, count = np.unique(directed, axis=0, return_counts=True)
-    back = dict(zip(map(tuple, pairs[:, ::-1]), count))
-    assert all(back.get(tuple(p)) == c for p, c in zip(pairs, count))
-    # The only edges shared by more than two faces are where the pit surface touches
-    # the ground from both sides (the road reaches flat ground on its last station).
-    vc = np.asarray(void.coords)
-    for p in pairs[count > 1]:
-        assert slope == 0.0
-        np.testing.assert_allclose(vc[p, 2], [ground(vc[i]) for i in p], atol=1e-9)
-    if slope > 0.0:
-        assert is_two_manifold_sphere(void)
+    # Flat ground at the elevation of the road's last station touches the pit surface
+    # from both sides along part of that cross-section: the sheets are split there, so
+    # the void is still a strict closed 2-manifold.
+    assert is_two_manifold_sphere(void)
 
 
 def test_topography_must_cover_the_pit():

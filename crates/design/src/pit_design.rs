@@ -1947,7 +1947,7 @@ fn validate_ramp(
     let g = rule.max_gradient;
     let (mut w_bad, mut r_bad, mut gi_bad, mut gc_bad, mut cut_bad) = (0, 0, 0, 0, 0);
     let (mut sw_bad, mut sw_min, mut sw_n) = (0, f64::INFINITY, 0usize);
-    let mut conn_bad = 0;
+    let (mut conn_bad, mut fold_bad) = (0, 0);
     let (mut r_min, mut gi_max, mut gc_max) = (f64::INFINITY, 0.0f64, 0.0f64);
     let nb = built.levels.len();
     let tag = if id == 0 {
@@ -1961,6 +1961,10 @@ fn validate_ramp(
         }
         if s.radius < rule.min_turn_radius_m * (1.0 - 1e-6) {
             r_bad += 1;
+        }
+        // A negative inside radius: the inside road edge runs backward.
+        if s.radius < 0.5 * s.width {
+            fold_bad += 1;
         }
         r_min = r_min.min(s.radius);
         if s.switchback {
@@ -2032,6 +2036,12 @@ fn validate_ramp(
             format!(
                 "turn radius{tag}: {r_bad} stations turn tighter than {} m (tightest {r_min:.3} m)",
                 rule.min_turn_radius_m
+            ),
+        ),
+        (
+            fold_bad,
+            format!(
+                "inside radius{tag}: {fold_bad} stations turn tighter than half the road width (tightest {r_min:.3} m), so the inside road edge folds back"
             ),
         ),
         (

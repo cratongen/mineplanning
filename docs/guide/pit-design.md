@@ -208,9 +208,16 @@ the string pieces inside the road strip are dropped. Where the road runs below
 the rim on the top bench, a vertical cut wall joins it to the cap. On a tight
 turn the inside edge point of a station can step back against the centreline
 by a few centimetres (the station-scale turn is tighter than half the road
-width). That station is left out of the inside edge only; its cross-section
-and the outside edge keep it. Two ramps that overlap in plan, or a ramp that
-overlaps itself, raise `SolverError`.
+width), and the inside edge then crosses its own earlier segment. The surface
+cuts that loop out at the crossing, the local loop removal of an offset
+polyline: the crossing becomes an edge vertex, with its elevation linear in
+length between the kept stations beside it, and the cross-sections of the
+stations in the loop end on it. A step back that crosses nothing closes its
+loop at the last edge vertex. No station is dropped: every segment of both
+trimmed edges and every cross-section is a constrained edge. The validator
+reports any station whose centreline radius is below half the road width (a
+negative inside radius) as an error. Two ramps that overlap in plan, or a
+ramp that overlaps itself, raise `SolverError`.
 
 The rest of the plan splits into faces bounded by string pieces and road
 edges. Each face is a constrained Delaunay triangulation: an ear-clipping
@@ -224,8 +231,8 @@ Without a ramp every bench is a polyhedron with all vertices on its toe and
 crest planes, so the mesh volume equals the prismoidal sum
 `H / 6 (A_0 + 4 A_mid + A_1)` of the mesh's own sections just inside each
 bench and at mid-height, and the tests check that to `1e-9`. With a ramp the
-tests check that every kept road edge segment is a chain of mesh edges whose
-vertices sit on the straight grade between its two stations, that each
+tests check that every segment of both trimmed road edges is a chain of mesh
+edges whose vertices sit on the straight grade between its two ends, that each
 station cross-section is a chain of mesh edges, that the mesh is a closed
 2-manifold of genus zero (directed-edge pairing, one face cycle around each
 vertex, and `V - E + F = 2`), and that the downward faces cover the cap
@@ -251,9 +258,13 @@ road on the ground joins it to the exit pose, which the validator checks as
 without a topography. The in-house clipper cuts the vertical road walls in their
 own plane, against each ground triangle they stand under. On flat ground at the
 elevation of the road's last station, the pit surface touches the ground along
-that station's cross-section from both sides, and the void has edges shared by
-four faces there (paired in both directions). The tests allow those edges only
-on the ground, and check the void as a 2-manifold on the inclined plane.
+part of that station's cross-section from both sides, so two sheets of the void
+meet there. The clipper sorts the faces around each such edge by angle, pairs
+the two faces that close each solid wedge, and gives every extra fan of faces
+at a vertex its own copy of the vertex. No coordinate moves. The tests check
+the void as a strict closed 2-manifold (every edge in exactly two faces, one
+fan around each vertex, and `V - E + F = 2`) on flat ground, on an inclined
+plane, and on flat ground at the road's last station elevation.
 
 ## Dumps
 
@@ -375,7 +386,7 @@ print(surface, f"{surface.volume:,.0f} m3")
 
 ```text
 tonnes: shell 5,065,200, discretization -7,167, ramp +71,752, design 5,129,785
-Mesh(4150 vertices, 8296 triangles) 1,900,275 m3
+Mesh(4148 vertices, 8292 triangles) 1,900,275 m3
 ```
 
 A waste dump on a 300 x 200 m footprint, in 10 m lifts at a 37 degree repose angle:

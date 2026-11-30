@@ -8,7 +8,11 @@
 //! edge, the cut points become vertices of that edge (at the road elevation), and
 //! the string pieces inside a strip or lying on a road edge are dropped. The road
 //! itself is a ladder of station cross-sections (left edge, right edge, and the
-//! station elevation), triangulated one station interval at a time. The rest of the
+//! station elevation), triangulated one station interval at a time. Where the inside
+//! edge of a tight turn crosses itself, its loop is cut out at the crossing (the
+//! local loop removal of an offset polyline) and the rungs of the stations in the
+//! loop end on the crossing vertex, so every segment of both trimmed edges is a
+//! constrained edge. The rest of the
 //! plan splits into faces bounded by string pieces and road edges, and each face is
 //! a constrained Delaunay triangulation of its boundary rings.
 
@@ -197,21 +201,108 @@ fn road_stations(
     Ok(groups)
 }
 
-/// Stations kept on one road edge: a station whose edge point steps back against
-/// the centreline from the last kept one (a cusp where the station-scale turning
-/// radius drops below half the road width) is left out of that edge. The first and
-/// last stations are always kept.
-fn unfolded(edge: &[P2], centre: &[P2]) -> Vec<usize> {
+/// One road edge of a ramp after offset-curve cleanup.
+struct Edge {
+    pts: Vec<P2>,
+    z: Vec<f64>,
+    /// Position in `pts` of each station's edge vertex (a trimmed station sits on
+    /// the crossing that cut its loop).
+    at: Vec<usize>,
+}
+
+/// Point where segment `a`-`b` crosses segment `c`-`d`, as the parameter along
+/// `a`-`b`, when both parameters lie in [0, 1] and the segments are not parallel.
+fn crossing(a: P2, b: P2, c: P2, d: P2) -> Option<f64> {
+    let (r, s) = (sub(b, a), sub(d, c));
+    let den = cross(r, s);
+    if den.abs() <= 1e-12 * norm(r) * norm(s) {
+        return None;
+    }
+    let w = sub(c, a);
+    let (t, u) = (cross(w, s) / den, cross(w, r) / den);
+    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t)
+}
+
+/// Road edge through the station points `edge` with its local loops cut out (the
+/// local loop removal of an offset polyline). On a tight turn (a station-scale
+/// turning radius below half the road width) the inside edge steps back against the
+/// centreline `centre`. Where it then crosses its own earlier segment, the loop
+/// between the two crossing segments is removed and the crossing becomes an edge
+/// vertex, which the stations of the loop share. Crossings are searched over the
+/// segments within `reach` of chainage, and the farthest one wins, so nested loops
+/// go together. A step back that crosses nothing is a loop closed at the last edge
+/// vertex: the station shares that vertex. The first and last stations are always
+/// kept. A crossing vertex takes its elevation
+/// from the kept stations on either side, linear in length along the trimmed edge.
+fn trimmed(edge: &[P2], centre: &[P2], z: &[f64], chainage: &[f64], reach: f64, tol: f64) -> Edge {
     let n = edge.len() - 1;
-    let mut keep = vec![0usize];
-    for j in 1..n {
-        let k = *keep.last().expect("the first station is kept");
-        if dot(sub(edge[j], edge[k]), sub(centre[j], centre[k])) > 0.0 {
-            keep.push(j);
+    let mut pts = vec![edge[0]];
+    let mut station: Vec<Option<usize>> = vec![Some(0)];
+    let mut at = vec![0usize; n + 1];
+    let mut k = 0;
+    while k < n {
+        let cur = *pts.last().expect("the first station is kept");
+        let next = edge[k + 1];
+        let len = dist(cur, next);
+        let mut cut: Option<(usize, f64)> = None;
+        for j in k + 2..n {
+            if chainage[j] - chainage[k + 1] > reach {
+                break;
+            }
+            if let Some(t) = crossing(cur, next, edge[j], edge[j + 1])
+                && t * len > tol
+            {
+                cut = Some((j, t));
+            }
+        }
+        match cut {
+            Some((j, t)) => {
+                pts.push(add(cur, scale(sub(next, cur), t)));
+                station.push(None);
+                for s in &mut at[k + 1..=j] {
+                    *s = pts.len() - 1;
+                }
+                k = j;
+            }
+            None if k + 1 < n && dot(sub(next, cur), sub(centre[k + 1], centre[k])) <= 0.0 => {
+                at[k + 1] = pts.len() - 1;
+                k += 1;
+            }
+            None => {
+                pts.push(next);
+                station.push(Some(k + 1));
+                at[k + 1] = pts.len() - 1;
+                k += 1;
+            }
         }
     }
-    keep.push(n);
-    keep
+    // Crossing vertices: elevation linear in length between the kept stations.
+    let mut zs: Vec<f64> = station
+        .iter()
+        .map(|s| s.map_or(f64::NAN, |j| z[j]))
+        .collect();
+    let mut i = 0;
+    while i < pts.len() {
+        if station[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let a = i - 1;
+        let b = (i..pts.len())
+            .find(|&q| station[q].is_some())
+            .expect("the last station is kept");
+        let mut run = vec![0.0];
+        for q in a..b {
+            run.push(run[q - a] + dist(pts[q], pts[q + 1]));
+        }
+        let total = run[b - a];
+        for q in a + 1..b {
+            let f = if total > 0.0 { run[q - a] / total } else { 0.5 };
+            zs[q] = zs[a] + f * (zs[b] - zs[a]);
+        }
+        i = b;
+    }
+    Edge { pts, z: zs, at }
 }
 
 fn seg_distance(a: P2, b: P2, c: P2, d: P2) -> f64 {
@@ -501,27 +592,30 @@ pub fn pit_surface(
     };
     let groups = road_stations(&design.ramp, tol)?;
     let mut total_len = 0.0;
-    let mut sides: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    // Per ramp: the trimmed right and left edges (right runs counter-clockwise).
+    let mut sides: Vec<(Edge, Edge)> = Vec::new();
     for g in &groups {
         let mut right: Vec<P2> = g.iter().map(|s| s.right).collect();
         let mut left: Vec<P2> = g.iter().map(|s| s.left).collect();
         let z: Vec<f64> = g.iter().map(|s| s.p[2]).collect();
+        let chainage: Vec<f64> = g.iter().map(|s| s.chainage).collect();
         let c: Vec<P2> = g.iter().map(|s| [s.p[0], s.p[1]]).collect();
         let ring =
             |r: &[P2], l: &[P2]| -> Ring { r.iter().chain(l.iter().rev()).copied().collect() };
         if signed_area(&ring(&right, &left)) < 0.0 {
             std::mem::swap(&mut right, &mut left);
         }
-        let n = g.len() - 1;
-        let (kr, kl) = (unfolded(&right, &c), unfolded(&left, &c));
+        let reach = std::f64::consts::PI * g.iter().map(|s| s.width).fold(0.0, f64::max);
+        let er = trimmed(&right, &c, &z, &chainage, reach, tol);
+        let el = trimmed(&left, &c, &z, &chainage, reach, tol);
         let base = coords.len() as u32;
-        for &j in &kr {
-            coords.push([right[j][0], right[j][1], z[j]]);
+        for (p, &h) in er.pts.iter().zip(&er.z) {
+            coords.push([p[0], p[1], h]);
         }
-        for &j in kl.iter().rev() {
-            coords.push([left[j][0], left[j][1], z[j]]);
+        for (p, &h) in el.pts.iter().zip(&el.z).rev() {
+            coords.push([p[0], p[1], h]);
         }
-        let m = kr.len() + kl.len();
+        let m = er.pts.len() + el.pts.len();
         let first = roads.a.len();
         for i in 0..m {
             let (u, v) = (base + i as u32, base + ((i + 1) % m) as u32);
@@ -536,12 +630,7 @@ pub fn pit_surface(
             total_len += dist([pu[0], pu[1]], [pv[0], pv[1]]);
         }
         roads.loops.push((first, m));
-        let r: Ring = kr
-            .iter()
-            .map(|&j| right[j])
-            .chain(kl.iter().rev().map(|&j| left[j]))
-            .collect();
-        debug_assert_eq!(kr.last(), Some(&n));
+        let r: Ring = er.pts.iter().chain(el.pts.iter().rev()).copied().collect();
         let mut b = [
             f64::INFINITY,
             f64::INFINITY,
@@ -558,7 +647,7 @@ pub fn pit_surface(
         }
         roads.rings.push(r);
         roads.boxes.push(b);
-        sides.push((kr, kl));
+        sides.push((er, el));
     }
     if !roads.a.is_empty() {
         roads.grid = Grid::new(
@@ -773,16 +862,15 @@ pub fn pit_surface(
     // The road: one ring per station interval, through the vertices strings added.
     let mut ladder_area = 0.0;
     for (li, chains) in ladders.iter().enumerate() {
-        let (kr, kl) = &sides[li];
-        let (nr, nl) = (kr.len(), kl.len());
-        let n = kr[nr - 1];
-        // Station intervals between cross-sections kept on both edges.
-        let full: Vec<usize> = kr.iter().copied().filter(|j| kl.contains(j)).collect();
-        let at_r = |j: usize| kr.iter().position(|&x| x == j).expect("kept on the right");
-        // Left stations run backward along the loop.
-        let at_l = |j: usize| nl - 1 - kl.iter().position(|&x| x == j).expect("kept on the left");
-        for w in full.windows(2) {
-            let (f0, f1) = (w[0], w[1]);
+        let (er, el) = &sides[li];
+        let (nr, nl) = (er.pts.len(), el.pts.len());
+        let n = er.at.len() - 1;
+        // Loop positions of each station's right and left edge vertex (the left edge
+        // runs backward along the loop).
+        let at_r = |j: usize| er.at[j];
+        let at_l = |j: usize| nl - 1 - el.at[j];
+        for f0 in 0..n {
+            let f1 = f0 + 1;
             let mut ids: Vec<u32> = Vec::new();
             for ch in &chains[at_r(f0)..at_r(f1)] {
                 ids.extend_from_slice(ch);
@@ -797,6 +885,10 @@ pub fn pit_surface(
             ids.push(chains[nr + at_l(f0)][0]);
             if f0 == 0 {
                 ids.extend_from_slice(&chains[nr + nl - 1][1..]);
+            }
+            // Both edges trimmed to their crossings: the interval is a single rung.
+            if ids.len() < 3 {
+                continue;
             }
             let pts: Ring = ids.iter().map(|&i| plan(&coords, i)).collect();
             let tris = cdt::triangulate(&[(ids, pts)]).map_err(|e| {
@@ -932,4 +1024,252 @@ pub fn pit_surface(
         }
     }
     Ok((out, tris))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pit_design::{PitDesignParams, RampRule, design_pit, pit_void};
+    use crate::topo::Topography;
+    use mineplanning_core::{AzimuthInterp, BlockGrid, SlopeSectorRow, SlopeSectorTable};
+
+    /// The seeded cone shell of the Python M7 acceptance tests, with one spiral ramp.
+    fn cone_pit(exit: [f64; 3], topography: Option<Topography>) -> PitDesign {
+        let (nx, ny, nz) = (40u32, 40u32, 6u32);
+        let grid = BlockGrid::regular(
+            [0.0; 3],
+            [10.0; 3],
+            [nx, ny, nz],
+            [0.0; 3],
+            None,
+            Some("m".into()),
+        )
+        .unwrap();
+        let n = grid.n_blocks();
+        let shell: Vec<bool> = (0..n)
+            .map(|node| {
+                let (i, j, k) = grid.ijk_of_node(node);
+                let (cx, cy) = ((i as f64 + 0.5) * 10.0, (j as f64 + 0.5) * 10.0);
+                (cx - 200.0).hypot(cy - 200.0) < 50.0 + 18.0 * k as f64
+            })
+            .collect();
+        let slopes = SlopeSectorTable::new(
+            vec![SlopeSectorRow {
+                domain: 1,
+                azimuth_deg: 0.0,
+                face_angle_deg: 70.0,
+                bench_height_m: 10.0,
+                berm_width_m: 6.0,
+                min_berm_width_m: 4.0,
+                inter_ramp_deg: None,
+                ramp_allowance_deg: None,
+            }],
+            AzimuthInterp::Cosine,
+        )
+        .unwrap();
+        let ramp = RampRule {
+            exit_point: exit,
+            exit_azimuth_deg: 0.0,
+            width_m: 20.0,
+            max_gradient: 0.10,
+            clockwise: false,
+            single_lane_width_m: None,
+            single_lane_benches: 0,
+            min_turn_radius_m: 15.0,
+            switchback_radius_m: 25.0,
+            switchback_graded: false,
+            switchback_azimuths_deg: Vec::new(),
+        };
+        let params = PitDesignParams {
+            min_floor_width_m: 30.0,
+            smoothing_radius_m: 20.0,
+            arc_step_deg: 5.0,
+            ramps: vec![ramp],
+            topography,
+        };
+        design_pit(&grid, &vec![1; n], &shell, &slopes, &params, &[], &[], None).unwrap()
+    }
+
+    /// Every directed edge once with its reverse, one fan cycle around every vertex,
+    /// every vertex used, and V - E + F = 2.
+    fn assert_sphere(coords: &[[f64; 3]], tris: &[[u32; 3]]) {
+        let mut next: HashMap<(u32, u32), u32> = HashMap::new();
+        for t in tris {
+            for k in 0..3 {
+                let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+                assert!(next.insert((a, b), c).is_none(), "edge {a}-{b} repeats");
+            }
+        }
+        for &(a, b) in next.keys() {
+            assert!(next.contains_key(&(b, a)), "edge {a}-{b} is open");
+        }
+        // Fan around a: from b the face (a, b, c) leads to the face holding (a, c).
+        let mut around: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &(a, b) in next.keys() {
+            around.entry(a).or_default().push(b);
+        }
+        assert_eq!(around.len(), coords.len(), "unused vertices");
+        for (&a, nb) in &around {
+            let start = nb[0];
+            let (mut b, mut steps) = (next[&(a, start)], 1);
+            while b != start {
+                b = next[&(a, b)];
+                steps += 1;
+                assert!(steps <= nb.len(), "vertex {a} has more than one fan");
+            }
+            assert_eq!(steps, nb.len(), "vertex {a} has more than one fan");
+        }
+        let (v, f) = (coords.len() as i64, tris.len() as i64);
+        assert_eq!(v - 3 * f / 2 + f, 2);
+    }
+
+    /// Mesh vertices on the plan segment a-b in order, on the straight grade from `za`
+    /// to `zb`, each consecutive pair a mesh edge.
+    fn assert_chain(
+        coords: &[[f64; 3]],
+        edges: &HashSet<(u32, u32)>,
+        (a, za): (P2, f64),
+        (b, zb): (P2, f64),
+        tol: f64,
+    ) {
+        let d = sub(b, a);
+        let mut on: Vec<(f64, u32)> = Vec::new();
+        for (i, p) in coords.iter().enumerate() {
+            let q = [p[0], p[1]];
+            let t = dot(sub(q, a), d) / dot(d, d);
+            if !(-1e-9..=1.0 + 1e-9).contains(&t) || dist(q, add(a, scale(d, t))) > tol {
+                continue;
+            }
+            // A road edge on the rim also carries the cut wall's twins at the cap.
+            if (p[2] - (za + t.clamp(0.0, 1.0) * (zb - za))).abs() <= 1e-9 {
+                on.push((t, i as u32));
+            }
+        }
+        on.sort_by(|x, y| x.0.total_cmp(&y.0));
+        assert!(on.len() >= 2, "segment {a:?} to {b:?} is not in the mesh");
+        assert!(dist(plan(coords, on[0].1), a) <= 1e-9);
+        assert!(dist(plan(coords, on[on.len() - 1].1), b) <= 1e-9);
+        for w in on.windows(2) {
+            let (u, v) = (w[0].1, w[1].1);
+            assert!(
+                edges.contains(&(u.min(v), u.max(v))),
+                "segment {a:?} to {b:?} misses mesh edge {u}-{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn spiral_road_edges_and_rungs_are_mesh_edges_of_a_closed_sphere() {
+        let pit = cone_pit([200.0, 380.0, 60.0], None);
+        let (coords, tris) = pit_surface(&pit).unwrap();
+        assert_sphere(&coords, &tris);
+        let mut edges: HashSet<(u32, u32)> = HashSet::new();
+        for t in &tris {
+            for k in 0..3 {
+                let (u, v) = (t[k], t[(k + 1) % 3]);
+                edges.insert((u.min(v), u.max(v)));
+            }
+        }
+        let (lo, hi) = coords.iter().fold(
+            ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
+            |(lo, hi), p| {
+                (
+                    [lo[0].min(p[0]), lo[1].min(p[1])],
+                    [hi[0].max(p[0]), hi[1].max(p[1])],
+                )
+            },
+        );
+        let tol = 1e-6 * (hi[0] - lo[0]).max(hi[1] - lo[1]);
+        let groups = road_stations(&pit.ramp, 1e-9).unwrap();
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        let z: Vec<f64> = g.iter().map(|s| s.p[2]).collect();
+        let ch: Vec<f64> = g.iter().map(|s| s.chainage).collect();
+        let c: Vec<P2> = g.iter().map(|s| [s.p[0], s.p[1]]).collect();
+        let reach = std::f64::consts::PI * 20.0;
+        let (mut segments, mut crossings) = (0, 0);
+        let mut sides = Vec::new();
+        for pts in [
+            g.iter().map(|s| s.left).collect::<Vec<P2>>(),
+            g.iter().map(|s| s.right).collect(),
+        ] {
+            let e = trimmed(&pts, &c, &z, &ch, reach, tol);
+            assert_eq!(e.at.len(), g.len());
+            crossings +=
+                e.z.iter()
+                    .zip(&e.pts)
+                    .filter(|(_, p)| !pts.contains(p))
+                    .count();
+            for i in 0..e.pts.len() - 1 {
+                assert_chain(
+                    &coords,
+                    &edges,
+                    (e.pts[i], e.z[i]),
+                    (e.pts[i + 1], e.z[i + 1]),
+                    tol,
+                );
+                segments += 1;
+            }
+            sides.push(e);
+        }
+        assert!(segments > 1000 && crossings >= 1, "{segments} {crossings}");
+        let (l, r) = (&sides[0], &sides[1]);
+        for j in 0..g.len() {
+            let (a, b) = (l.at[j], r.at[j]);
+            if l.pts[a] == g[j].left && r.pts[b] == g[j].right {
+                assert_eq!((l.z[a], r.z[b]), (z[j], z[j]));
+            }
+            assert_chain(&coords, &edges, (l.pts[a], l.z[a]), (r.pts[b], r.z[b]), tol);
+        }
+    }
+
+    #[test]
+    fn a_loop_of_the_edge_is_cut_at_its_crossing() {
+        // Station 2 steps back across the segment from station 0 to 1, and station 4
+        // steps back without crossing anything.
+        let edge = [
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [1.0, -1.0],
+            [1.0, 1.0],
+            [0.5, 0.9],
+            [3.0, 2.0],
+            [4.0, 2.0],
+        ];
+        let centre: Vec<P2> = (0..7).map(|i| [i as f64, i as f64]).collect();
+        let z: Vec<f64> = (0..7).map(|i| i as f64).collect();
+        let e = trimmed(&edge, &centre, &z, &z, 100.0, 1e-9);
+        let x = [1.0, 0.0];
+        assert_eq!(e.pts[1], x);
+        // Stations 1 and 2 sit on the crossing, station 4 on station 3's vertex.
+        assert_eq!(e.at, vec![0, 1, 1, 2, 2, 3, 4]);
+        assert_eq!(e.pts.len(), 5);
+        // The crossing takes z linear in length between stations 0 and 3.
+        let (l0, l1) = (dist(edge[0], x), dist(x, edge[3]));
+        assert!((e.z[1] - 3.0 * l0 / (l0 + l1)).abs() < 1e-12);
+        assert_eq!(e.z[2], 3.0);
+    }
+
+    #[test]
+    fn flat_ground_at_the_last_station_gives_a_strict_closed_void() {
+        // Ground at the elevation where the road reaches the surface.
+        let v = vec![
+            [-100.0, -100.0, 35.0],
+            [500.0, -100.0, 35.0],
+            [-100.0, 500.0, 35.0],
+            [500.0, 500.0, 35.0],
+        ];
+        let topo = Topography::new(v, vec![[0, 1, 3], [0, 3, 2]]).unwrap();
+        let pit = cone_pit([200.0, 390.0, 35.0], Some(topo));
+        let void = pit_void(&pit).unwrap();
+        assert_sphere(&void.coords, &void.triangles);
+        // The split sheets share positions but not vertices.
+        let mut seen: HashSet<[u64; 3]> = HashSet::new();
+        let repeats = void
+            .coords
+            .iter()
+            .filter(|p| !seen.insert(p.map(f64::to_bits)))
+            .count();
+        assert!(repeats >= 1);
+    }
 }

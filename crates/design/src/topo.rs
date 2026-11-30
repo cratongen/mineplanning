@@ -304,6 +304,9 @@ pub struct Void {
 /// them. Each pit triangle is intersected in plan with each topography triangle, on
 /// which both surfaces are planes, and then with the half-plane where the pit lies
 /// below the ground; shared points are welded within a micrometre-scale tolerance.
+/// Where two sheets of the void touch (flat ground at the elevation of a pit
+/// surface ridge), `split_pinches` gives each sheet its own vertices, so the void is
+/// a closed 2-manifold.
 pub fn void_below(
     topo: &Topography,
     coords: &[[f64; 3]],
@@ -452,8 +455,10 @@ pub fn void_below(
     }
     let n_pit = lower.len();
     lower.extend(upper);
+    let mut coords = weld.coords;
+    split_pinches(&mut coords, &mut lower);
     Ok(Void {
-        coords: weld.coords,
+        coords,
         triangles: lower,
         n_pit,
         daylight,
@@ -572,6 +577,118 @@ fn wall_below(
     }
 }
 
+/// Separates the sheets of a closed, outward-oriented triangle mesh that touch
+/// along an edge or at a vertex, so every edge has exactly two faces and every
+/// vertex one fan. Around an edge shared by more than two faces the faces are
+/// sorted by angle about the edge, and each face whose solid side lies ahead is
+/// paired with the next face, which closes the solid wedge between them. Each
+/// vertex is then duplicated (same coordinates) once per extra fan of faces joined
+/// through the paired edges; the first fan keeps the vertex. Nothing moves.
+pub(crate) fn split_pinches(coords: &mut Vec<[f64; 3]>, tris: &mut [[u32; 3]]) {
+    let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (f, t) in tris.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            by_edge
+                .entry((a.min(b), a.max(b)))
+                .or_default()
+                .push(3 * f + k);
+        }
+    }
+    let mut keys: Vec<(u32, u32)> = by_edge.keys().copied().collect();
+    keys.sort_unstable();
+    // Partner half-edge of every half-edge (usize::MAX: none).
+    let mut partner = vec![usize::MAX; 3 * tris.len()];
+    let sub3 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross3 = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    for key in keys {
+        let hs = &by_edge[&key];
+        let forward = |h: usize| tris[h / 3][h % 3] == key.0;
+        if hs.len() == 2 {
+            if forward(hs[0]) != forward(hs[1]) {
+                partner[hs[0]] = hs[1];
+                partner[hs[1]] = hs[0];
+            }
+            continue;
+        }
+        let (u, v) = (coords[key.0 as usize], coords[key.1 as usize]);
+        let e = sub3(v, u);
+        // A frame normal to the edge.
+        let pick = if e[0].abs() <= e[1].abs() && e[0].abs() <= e[2].abs() {
+            [1.0, 0.0, 0.0]
+        } else if e[1].abs() <= e[2].abs() {
+            [0.0, 1.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let a = cross3(e, pick);
+        let b = cross3(e, a);
+        let mut around: Vec<(f64, usize)> = hs
+            .iter()
+            .map(|&h| {
+                let w = coords[tris[h / 3][(h % 3 + 2) % 3] as usize];
+                let d = sub3(w, u);
+                (dot3(d, b).atan2(dot3(d, a)), h)
+            })
+            .collect();
+        around.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+        // With the edge running u to v, a face holding v to u has the solid on its
+        // larger-angle side and one holding u to v on its smaller-angle side.
+        let m = around.len();
+        for i in 0..m {
+            let (h, g) = (around[i].1, around[(i + 1) % m].1);
+            if !forward(h) && forward(g) && partner[h] == usize::MAX && partner[g] == usize::MAX {
+                partner[h] = g;
+                partner[g] = h;
+            }
+        }
+    }
+    // Corners (3 f + c at vertex tris[f][c]) joined through the paired edges.
+    let mut parent: Vec<usize> = (0..3 * tris.len()).collect();
+    fn root(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for h in 0..3 * tris.len() {
+        let g = partner[h];
+        if g == usize::MAX {
+            continue;
+        }
+        let (f, k, fg, kg) = (h / 3, h % 3, g / 3, g % 3);
+        // Half-edge h runs a -> b; its partner runs b -> a.
+        for (c, cg) in [(k, (kg + 1) % 3), ((k + 1) % 3, kg)] {
+            let (x, y) = (root(&mut parent, 3 * f + c), root(&mut parent, 3 * fg + cg));
+            if x != y {
+                parent[x.max(y)] = x.min(y);
+            }
+        }
+    }
+    let mut owner: HashMap<u32, usize> = HashMap::new();
+    let mut copy: HashMap<usize, u32> = HashMap::new();
+    for corner in 0..3 * tris.len() {
+        let r = root(&mut parent, corner);
+        let v = tris[corner / 3][corner % 3];
+        let first = *owner.entry(v).or_insert(r);
+        if first != r {
+            let id = *copy.entry(r).or_insert_with(|| {
+                coords.push(coords[v as usize]);
+                (coords.len() - 1) as u32
+            });
+            tris[corner / 3][corner % 3] = id;
+        }
+    }
+}
+
 /// Intersection of a region with the ground-at-or-above region (plan booleans).
 pub fn clip_to_ground(region: &Region, ground: &Region) -> Region {
     if region.is_empty() || ground.is_empty() {
@@ -608,6 +725,40 @@ mod tests {
         let g = t.ground_at_or_above(25.0, Some([0.0, 0.0, 200.0, 200.0]));
         assert!((region_area(&g) - 100.0 * 200.0).abs() < 1e-6);
         assert!((t.height([40.0, 7.0]).unwrap() - 10.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn two_tetrahedra_on_one_edge_split_into_two_spheres() {
+        // Outward tetrahedra on either side of the shared edge 0-1 along z.
+        let mut coords = vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [-1.0, -1.0, 0.0],
+        ];
+        let tet = |a: u32, b: u32, c: u32, d: u32| [[a, c, b], [a, b, d], [a, d, c], [b, c, d]];
+        let mut tris: Vec<[u32; 3]> = tet(0, 1, 2, 3).into_iter().chain(tet(0, 1, 4, 5)).collect();
+        split_pinches(&mut coords, &mut tris);
+        assert_eq!(coords.len(), 8);
+        let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+        for t in &tris {
+            for k in 0..3 {
+                assert!(seen.insert((t[k], t[(k + 1) % 3])));
+            }
+        }
+        assert!(seen.iter().all(|&(a, b)| seen.contains(&(b, a))));
+        // Each tetrahedron keeps its own four vertices.
+        let ids = |r: &[[u32; 3]]| {
+            let mut v: Vec<u32> = r.iter().flatten().copied().collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let (a, b) = (ids(&tris[..4]), ids(&tris[4..]));
+        assert_eq!((a.len(), b.len()), (4, 4));
+        assert!(a.iter().all(|v| !b.contains(v)));
     }
 
     #[test]
