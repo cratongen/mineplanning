@@ -11,7 +11,8 @@ use mineplanning_core::MineplanningError;
 use serde::{Deserialize, Serialize};
 
 use crate::geom2d::{
-    BoolOp, FillRule, P2, Region, Ring, boolean, cross, region_area, sub, union_all,
+    BoolOp, FillRule, P2, Region, Ring, add, boolean, cross, dist, dot, region_area, scale, sub,
+    union_all,
 };
 
 fn invalid(msg: impl Into<String>) -> MineplanningError {
@@ -320,11 +321,31 @@ pub fn void_below(
     };
     let mut lower: Vec<[u32; 3]> = Vec::new();
     let mut upper: Vec<[u32; 3]> = Vec::new();
+    // Vertical triangles (cut walls), grouped by the plan segment they stand on.
+    let mut walls: HashMap<[[u64; 2]; 2], ([P2; 2], Vec<[[f64; 3]; 3]>)> = HashMap::new();
+    let mut order: Vec<[[u64; 2]; 2]> = Vec::new();
     for t in tris {
         let v = t.map(|i| coords[i as usize]);
         let plan = [[v[0][0], v[0][1]], [v[1][0], v[1][1]], [v[2][0], v[2][1]]];
         let a2 = cross(sub(plan[1], plan[0]), sub(plan[2], plan[0]));
         if a2 == 0.0 {
+            let (s, e) = wall_segment(&v);
+            if s != e {
+                let key = if (s[0], s[1]) <= (e[0], e[1]) {
+                    [s, e]
+                } else {
+                    [e, s]
+                };
+                let k = key.map(|p| p.map(f64::to_bits));
+                walls
+                    .entry(k)
+                    .or_insert_with(|| {
+                        order.push(k);
+                        (key, Vec::new())
+                    })
+                    .1
+                    .push(v);
+            }
             continue;
         }
         let Some(pit) = Facet::new(v[0], v[1], v[2]) else {
@@ -342,6 +363,14 @@ pub fn void_below(
             let below: Vec<f64> = piece.iter().map(|&q| f.at(q) - pit.at(q)).collect();
             let q = clip_linear(&piece, &below);
             if q.len() < 3 {
+                continue;
+            }
+            // A pit piece lying on the ground bounds no void.
+            let thick = q
+                .iter()
+                .map(|&p| f.at(p) - pit.at(p))
+                .fold(0.0f64, f64::max);
+            if thick <= 1e-12 * extent {
                 continue;
             }
             if up {
@@ -379,6 +408,10 @@ pub fn void_below(
                 }
             }
         }
+    }
+    for k in &order {
+        let (seg, group) = &walls[k];
+        wall_below(&facets, *seg, group, &mut weld, &mut lower);
     }
     // Daylight: directed edges of the pit pieces with no reversed partner among them.
     let mut edges: HashMap<(u32, u32), usize> = HashMap::new();
@@ -425,6 +458,118 @@ pub fn void_below(
         n_pit,
         daylight,
     })
+}
+
+/// The plan segment a vertical triangle stands on: its two farthest plan points.
+fn wall_segment(v: &[[f64; 3]; 3]) -> (P2, P2) {
+    let p: [P2; 3] = v.map(|q| [q[0], q[1]]);
+    let (i, j) = [(0, 1), (1, 2), (0, 2)]
+        .into_iter()
+        .max_by(|x, y| dist(p[x.0], p[x.1]).total_cmp(&dist(p[y.0], p[y.1])))
+        .expect("three pairs");
+    (p[i], p[j])
+}
+
+/// Part below the ground of a vertical cut wall: the vertical triangles standing on
+/// plan segment `seg`, merged into their convex hull in the wall plane as `(t, z)`
+/// with `t` along the segment, then clipped to each topography facet's span of the
+/// segment and to `z <= ground`. Merging first keeps the wall's top on the ground
+/// split only where the ground pieces beside it are. Pieces keep the orientation
+/// of the triangles.
+fn wall_below(
+    facets: &[Facet],
+    seg: [P2; 2],
+    group: &[[[f64; 3]; 3]],
+    weld: &mut Welder,
+    out: &mut Vec<[u32; 3]>,
+) {
+    let (s, e) = (seg[0], seg[1]);
+    let d = sub(e, s);
+    let l2 = dot(d, d);
+    let tz = |q: [f64; 3]| -> P2 { [dot(sub([q[0], q[1]], s), d) / l2, q[2]] };
+    let (mut lo0, mut hi0, mut lo1, mut hi1) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for v in group {
+        for &q in v {
+            let p = tz(q);
+            if p[0] < 0.5 {
+                lo0 = lo0.min(p[1]);
+                hi0 = hi0.max(p[1]);
+            } else {
+                lo1 = lo1.min(p[1]);
+                hi1 = hi1.max(p[1]);
+            }
+        }
+    }
+    let mut hull: Vec<P2> = Vec::with_capacity(4);
+    for p in [[0.0, lo0], [1.0, lo1], [1.0, hi1], [0.0, hi0]] {
+        if p[1].is_finite() && hull.last() != Some(&p) && hull.first() != Some(&p) {
+            hull.push(p);
+        }
+    }
+    if hull.len() < 3 {
+        return;
+    }
+    let first = group[0].map(tz);
+    if cross(sub(first[1], first[0]), sub(first[2], first[0])) < 0.0 {
+        hull.reverse();
+    }
+    let bb = [
+        s[0].min(e[0]),
+        s[1].min(e[1]),
+        s[0].max(e[0]),
+        s[1].max(e[1]),
+    ];
+    for f in facets {
+        if !overlaps(&bb, &f.bb) {
+            continue;
+        }
+        let (mut lo, mut hi) = (0.0f64, 1.0f64);
+        for k in 0..3 {
+            let (a, b) = (f.p[k], f.p[(k + 1) % 3]);
+            let (g0, g1) = (cross(sub(b, a), sub(s, a)), cross(sub(b, a), sub(e, a)));
+            if g0 < 0.0 && g1 < 0.0 {
+                hi = lo;
+                break;
+            }
+            if g0 < 0.0 {
+                lo = lo.max(g0 / (g0 - g1));
+            } else if g1 < 0.0 {
+                hi = hi.min(g0 / (g0 - g1));
+            }
+        }
+        if hi <= lo {
+            continue;
+        }
+        let (g0, g1) = (f.at(s), f.at(e));
+        let mut poly = hull.clone();
+        for side in 0..3 {
+            let vals: Vec<f64> = poly
+                .iter()
+                .map(|q| match side {
+                    0 => q[0] - lo,
+                    1 => hi - q[0],
+                    _ => g0 + q[0] * (g1 - g0) - q[1],
+                })
+                .collect();
+            poly = clip_linear(&poly, &vals);
+        }
+        let mut ring: Vec<u32> = Vec::with_capacity(poly.len());
+        for q in &poly {
+            let xy = add(s, scale(d, q[0]));
+            let id = weld.id([xy[0], xy[1], q[1]]);
+            if ring.last() != Some(&id) && ring.first() != Some(&id) {
+                ring.push(id);
+            }
+        }
+        for k in 1..ring.len().saturating_sub(1) {
+            out.push([ring[0], ring[k], ring[k + 1]]);
+        }
+    }
 }
 
 /// Intersection of a region with the ground-at-or-above region (plan booleans).

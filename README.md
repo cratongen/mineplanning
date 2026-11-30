@@ -286,10 +286,10 @@ runnable example, and the acceptance check below.
   reproduces the bench strings bit-for-bit; and in the reconciliation table,
   $\text{tonnes}(\text{shell}) + \Delta\text{discretization} + \Delta\text{ramp} = \text{tonnes}(\text{design})$
   holds both per bench and for the total pit.
-- **Status**: partial: missing ramp road edges as constraints of the pit
-  surface triangulation (the surface follows the toe strings with each road
-  strip cut in, but the graded road surface is not in the mesh). Done and
-  passing `python/tests/test_m7_parametric_pit_and_reconciliation.py`: the
+- **Status**: done. The pit surface carries the graded ramp road, with both
+  road edges and the switchback turns as constrained edges at the station
+  elevations, and the solid stays closed after the topography clip. Passing
+  `python/tests/test_m7_parametric_pit_and_reconciliation.py`: the
   time-ordered wavefront event-queue offset (edge-collapse, split, and vanish
   events, with per-segment strips added for unequal distances), bench toe and
   crest projection with domain splits, spiral ramps (several per pit) with flat
@@ -297,7 +297,7 @@ runnable example, and the acceptance check below.
   and an enforced exit pose (a flat exit road, or an exit road on the
   topography), the design validator, pins, segment overrides, bit-for-bit recipe
   replay, topography daylight clipping (in-house and through `wireframes`),
-  constrained Delaunay pit surfaces with multi-ring benches, horizontal and
+  constrained Delaunay pit surfaces with multi-ring benches and the ramp road built in, horizontal and
   draped dump lifts (berm setbacks on a topography included) with closed
   `to_surface` solids, reconciliation tables with per-sector achieved overall
   slope, and bench-phase panels.
@@ -324,8 +324,7 @@ runnable example, and the acceptance check below.
   section plane, Morgenstern-Price, Spencer, Bishop, and Janbu from one slice
   march, circular and 12-vertex non-circular search, Mohr-Coulomb, Hoek-Brown,
   and bedding strength, tension cracks with water, and seeded Gaussian-copula
-  Monte Carlo PoF. The M7 ramp-edge gap does not affect M8, which cuts sections
-  from the bench strings and not from the surface mesh.
+  Monte Carlo PoF.
 
 ## Decisions
 

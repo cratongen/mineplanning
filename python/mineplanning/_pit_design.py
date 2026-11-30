@@ -234,10 +234,16 @@ class DesignedPit:
     def to_surface(self, *, clip_to_topography: bool = True, engine: str = "auto") -> Mesh:
         """Closed triangulated solid of the pit void, protocol kind ``mesh``.
 
-        The floor, every bench face and berm, and a flat cap at the top crest elevation,
-        with outward faces. Each band between consecutive strings (every ring of a bench)
-        is a constrained Delaunay triangulation through both strings. Its volume is the
-        excavated void below the cap.
+        The floor, every bench face and berm, the graded ramp road, and a flat cap at the
+        top crest elevation, with outward faces. Both road edges of every ramp are
+        constrained edges: each station of the road is a mesh vertex at its station
+        elevation, and each station interval is triangulated on its own, so the mesh
+        follows the road gradient. Where a road strip crosses the toe and crest strings
+        the road wins, and a vertical cut wall closes the solid where the road runs
+        below the rim. The rest of the plan is a constrained Delaunay triangulation of
+        the faces between strings and road edges. A station whose inside edge point
+        folds back against the centreline (a turn tighter than half the road width) is
+        left out of that edge only. Its volume is the excavated void below the cap.
 
         Parameters
         ----------
@@ -254,7 +260,8 @@ class DesignedPit:
         InvalidInput
             For an unknown engine, or ``engine="wireframes"`` without the package.
         SolverError
-            When strings touch, or the cap stands below the ground.
+            When strings touch, a ramp road overlaps itself or another ramp in plan, or
+            the cap stands below the ground.
         """
         if engine not in ("auto", "wireframes", "in-house"):
             raise InvalidInput(f"engine must be 'auto', 'wireframes', or 'in-house'; got {engine!r}")

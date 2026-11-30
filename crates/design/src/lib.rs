@@ -5,6 +5,7 @@ pub mod dubins;
 pub mod dump_design;
 pub mod geom2d;
 pub mod pit_design;
+pub mod surface;
 pub mod topo;
 pub mod underground;
 

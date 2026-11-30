@@ -195,18 +195,42 @@ over panels, each quantity equals the cumulative design.
 ## Surfaces
 
 `to_surface()` returns a closed triangulated `mesh`: the floor, each bench
-face and berm, and a flat cap on the top crest, with outward faces. Each band
-between consecutive strings is a constrained Delaunay triangulation: an
-ear-clipping triangulation of the annulus between the lower and upper rings,
-followed by Lawson edge flips on every edge that is not a string segment. A
-bench with several rings (two pits that share benches, or an island) gets
-one band per ring pair, with each lower ring assigned to the upper ring that
-contains it. Every bench is a polyhedron with all vertices on its toe and crest
-planes, so the mesh volume equals the prismoidal sum
-`H / 6 (A_0 + 4 A_mid + A_1)` of the mesh's own sections just inside each bench
-and at mid-height, and the tests check that to `1e-9`, together with closedness
-by directed-edge pairing and `wireframes.Mesh.is_closed`. `to_polylines()` and
-`ramp_centreline()` return `polylines`.
+face and berm, the graded ramp road, and a flat cap on the top crest, with
+outward faces. The pit part is a height field over the top crest region.
+
+The road comes first. Each ramp's in-pit stations form a road loop (right edge
+up, left edge back down), and both edges enter the mesh as constrained edges,
+one vertex per station at its station elevation. Each station interval is
+triangulated on its own, so every road triangle lies between two stations and
+the mesh follows the road gradient. Where a toe or crest string crosses a road
+edge, the crossing becomes a vertex of that edge at the road elevation, and
+the string pieces inside the road strip are dropped. Where the road runs below
+the rim on the top bench, a vertical cut wall joins it to the cap. On a tight
+turn the inside edge point of a station can step back against the centreline
+by a few centimetres (the station-scale turn is tighter than half the road
+width). That station is left out of the inside edge only; its cross-section
+and the outside edge keep it. Two ramps that overlap in plan, or a ramp that
+overlaps itself, raise `SolverError`.
+
+The rest of the plan splits into faces bounded by string pieces and road
+edges. Each face is a constrained Delaunay triangulation: an ear-clipping
+triangulation of its rings, followed by Lawson edge flips on every edge that is
+not a string or road segment. A bench with several rings (two pits that share
+benches, or an island) works the same way, with each hole assigned to the face
+that contains it. The side slopes beside the road are these face triangles,
+running from the road edge to the next string.
+
+Without a ramp every bench is a polyhedron with all vertices on its toe and
+crest planes, so the mesh volume equals the prismoidal sum
+`H / 6 (A_0 + 4 A_mid + A_1)` of the mesh's own sections just inside each
+bench and at mid-height, and the tests check that to `1e-9`. With a ramp the
+tests check that every kept road edge segment is a chain of mesh edges whose
+vertices sit on the straight grade between its two stations, that each
+station cross-section is a chain of mesh edges, that the mesh is a closed
+2-manifold of genus zero (directed-edge pairing, one face cycle around each
+vertex, and `V - E + F = 2`), and that the downward faces cover the cap
+exactly once in plan. `to_polylines()` and `ramp_centreline()` return
+`polylines`.
 
 ## Topography
 
@@ -224,7 +248,12 @@ inclined plane against the exact integral of `min(ground, cap) - bottom` over
 the lower faces of the unclipped solid, to `1e-9` in-house and `1e-6` through
 wireframes. With a topography, a ramp that daylights stops there and an exit
 road on the ground joins it to the exit pose, which the validator checks as
-without a topography.
+without a topography. The in-house clipper cuts the vertical road walls in their
+own plane, against each ground triangle they stand under. On flat ground at the
+elevation of the road's last station, the pit surface touches the ground along
+that station's cross-section from both sides, and the void has edges shared by
+four faces there (paired in both directions). The tests allow those edges only
+on the ground, and check the void as a 2-manifold on the inclined plane.
 
 ## Dumps
 
@@ -264,12 +293,6 @@ ground and the dump top: slabs at every toe vertex `y` and on a plan grid of
 minimum over each toe segment), capped at the last lift top and lowered by the
 berm setbacks. Where the top meets the ground the two share a vertex. The tests
 check closedness and that the mesh volume matches `volume_m3` to `5e-4`.
-
-## Not implemented
-
-- Ramp road edges as constraints of the pit surface triangulation. The surface
-  bands follow the toe strings, which include each road strip cut into the next
-  bench, but the graded road surface and its edges are not in the mesh.
 
 ## Example
 

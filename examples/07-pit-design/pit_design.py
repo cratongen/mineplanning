@@ -81,6 +81,13 @@ again = mp.replay_pit_design(pit.recipe, model, slopes)
 assert all(np.array_equal(a.coords, b.coords) for a, b in zip(pit.strings, again.strings, strict=True))
 surface = pit.to_surface()
 print(f"pit surface: {surface}, {surface.volume:,.0f} m3")
+# The graded road is part of the surface: every right road edge point of the spiral
+# is a mesh vertex at its station elevation.
+in_pit = ~np.asarray(pit.ramp["exit"])
+edge = np.column_stack([pit.ramp["right_x"], pit.ramp["right_y"], pit.ramp["z"]])[in_pit]
+vertices = {tuple(p) for p in surface.coords}
+assert all(tuple(p) in vertices for p in edge)
+print(f"road edge stations in the mesh: {len(edge)}")
 
 # An inclined ground surface, z = 35 + 0.05 (x - 200), as a two-triangle mesh.
 corners = np.array([[x, y, 35.0 + 0.05 * (x - 200.0)] for y in (-100.0, 500.0) for x in (-100.0, 500.0)])

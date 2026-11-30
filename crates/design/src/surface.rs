@@ -1,0 +1,935 @@
+//! Closed triangulated solid of a designed pit: the floor, the bench faces and
+//! berms through the toe and crest strings, the graded ramp road with both road
+//! edges as constrained edges, vertical cut walls where the road runs below the
+//! rim, and a flat cap at the top crest elevation.
+//!
+//! The pit surface is a height field over the top crest region. Where a road strip
+//! overlaps the strings the road wins: each string is cut where it meets a road
+//! edge, the cut points become vertices of that edge (at the road elevation), and
+//! the string pieces inside a strip or lying on a road edge are dropped. The road
+//! itself is a ladder of station cross-sections (left edge, right edge, and the
+//! station elevation), triangulated one station interval at a time. The rest of the
+//! plan splits into faces bounded by string pieces and road edges, and each face is
+//! a constrained Delaunay triangulation of its boundary rings.
+
+use std::collections::{HashMap, HashSet};
+
+use mineplanning_core::MineplanningError;
+
+use crate::cdt;
+use crate::geom2d::{
+    BoolOp, FillRule, P2, Region, Ring, add, boolean, closest_on_segment, contains, cross, dist,
+    dot, norm, region_area, scale, signed_area, sub, winding,
+};
+use crate::pit_design::{PitDesign, RampStation, StringKind};
+
+fn fail(message: String) -> MineplanningError {
+    MineplanningError::SolverError {
+        solver: "to_surface",
+        message,
+    }
+}
+
+/// Uniform plan grid of segment ids.
+struct Grid {
+    o: P2,
+    cell: f64,
+    nx: usize,
+    ny: usize,
+    cells: Vec<Vec<u32>>,
+}
+
+impl Grid {
+    fn new(bb: [f64; 4], cell: f64) -> Self {
+        let (w, h) = (bb[2] - bb[0], bb[3] - bb[1]);
+        let cell = cell.max(w / 2047.0).max(h / 2047.0).max(1e-9);
+        let nx = (w / cell).ceil() as usize + 1;
+        let ny = (h / cell).ceil() as usize + 1;
+        Grid {
+            o: [bb[0], bb[1]],
+            cell,
+            nx,
+            ny,
+            cells: vec![Vec::new(); nx * ny],
+        }
+    }
+
+    /// Cell ranges covering the box of \`a\` and \`b\` grown by \`pad\` (clamped to the grid).
+    fn span(&self, a: P2, b: P2, pad: f64) -> [usize; 4] {
+        let ix =
+            |v: f64, o: f64, n: usize| (((v - o) / self.cell).floor().max(0.0) as usize).min(n - 1);
+        [
+            ix(a[0].min(b[0]) - pad, self.o[0], self.nx),
+            ix(a[1].min(b[1]) - pad, self.o[1], self.ny),
+            ix(a[0].max(b[0]) + pad, self.o[0], self.nx),
+            ix(a[1].max(b[1]) + pad, self.o[1], self.ny),
+        ]
+    }
+
+    fn insert(&mut self, id: u32, a: P2, b: P2, pad: f64) {
+        let [x0, y0, x1, y1] = self.span(a, b, pad);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                self.cells[y * self.nx + x].push(id);
+            }
+        }
+    }
+
+    fn query(&self, a: P2, b: P2, pad: f64, out: &mut Vec<u32>) {
+        out.clear();
+        let [x0, y0, x1, y1] = self.span(a, b, pad);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                out.extend_from_slice(&self.cells[y * self.nx + x]);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+}
+
+/// Boundary loops of the road strips (counter-clockwise), one per ramp, with the
+/// vertices that strings add to them.
+struct Roads {
+    a: Vec<P2>,
+    b: Vec<P2>,
+    za: Vec<f64>,
+    zb: Vec<f64>,
+    ia: Vec<u32>,
+    ib: Vec<u32>,
+    inserted: Vec<Vec<(f64, u32)>>,
+    /// First segment and number of stations of each loop.
+    loops: Vec<(usize, usize)>,
+    rings: Vec<Ring>,
+    boxes: Vec<[f64; 4]>,
+    grid: Grid,
+}
+
+impl Roads {
+    /// Nearest boundary segment within \`pad\` of \`p\`: (segment, parameter, distance).
+    fn nearest(&self, p: P2, pad: f64) -> Option<(usize, f64, f64)> {
+        let mut cand = Vec::new();
+        self.grid.query(p, p, pad, &mut cand);
+        let mut best: Option<(usize, f64, f64)> = None;
+        for &s in &cand {
+            let s = s as usize;
+            let (q, t) = closest_on_segment(p, self.a[s], self.b[s]);
+            let d = dist(p, q);
+            if d <= pad && best.is_none_or(|b| d < b.2) {
+                best = Some((s, t, d));
+            }
+        }
+        best
+    }
+
+    fn inside(&self, p: P2) -> bool {
+        self.rings.iter().zip(&self.boxes).any(|(r, b)| {
+            p[0] >= b[0]
+                && p[0] <= b[2]
+                && p[1] >= b[1]
+                && p[1] <= b[3]
+                && winding(p, std::slice::from_ref(r)) != 0
+        })
+    }
+
+    /// Vertex of the road boundary at \`p\` (within \`pad\`): an existing one within
+    /// \`merge\` along the segment, or a new one at the road elevation.
+    fn snap(&mut self, p: P2, pad: f64, merge: f64, coords: &mut Vec<[f64; 3]>) -> Option<u32> {
+        let (s, t, _) = self.nearest(p, pad)?;
+        let len = dist(self.a[s], self.b[s]);
+        if t * len <= merge {
+            return Some(self.ia[s]);
+        }
+        if (1.0 - t) * len <= merge {
+            return Some(self.ib[s]);
+        }
+        if let Some(&(_, id)) = self.inserted[s]
+            .iter()
+            .find(|(u, _)| (u - t).abs() * len <= merge)
+        {
+            return Some(id);
+        }
+        let q = add(self.a[s], scale(sub(self.b[s], self.a[s]), t));
+        let id = coords.len() as u32;
+        coords.push([q[0], q[1], self.za[s] + t * (self.zb[s] - self.za[s])]);
+        self.inserted[s].push((t, id));
+        Some(id)
+    }
+
+    /// Vertex ids of segment \`s\` from its start, inserted vertices in order.
+    fn chain(&self, s: usize) -> Vec<u32> {
+        let mut ins = self.inserted[s].clone();
+        ins.sort_by(|x, y| x.0.total_cmp(&y.0));
+        std::iter::once(self.ia[s])
+            .chain(ins.into_iter().map(|x| x.1))
+            .collect()
+    }
+}
+
+/// In-pit stations of each ramp (exit roads left out, repeated stations merged).
+fn road_stations(
+    stations: &[RampStation],
+    tol: f64,
+) -> Result<Vec<Vec<&RampStation>>, MineplanningError> {
+    let mut groups: Vec<Vec<&RampStation>> = Vec::new();
+    let mut last = None;
+    for s in stations.iter().filter(|s| !s.exit) {
+        if last != Some(s.ramp) {
+            groups.push(Vec::new());
+            last = Some(s.ramp);
+        }
+        let g = groups.last_mut().expect("a group was pushed");
+        if let Some(prev) = g.last() {
+            let (dl, dr) = (dist(prev.left, s.left), dist(prev.right, s.right));
+            if dl <= tol && dr <= tol {
+                continue;
+            }
+            if dl <= tol || dr <= tol {
+                return Err(fail(format!(
+                    "ramp {} pivots on one road edge at chainage {:.3} m (turning radius below half the road width)",
+                    s.ramp, s.chainage
+                )));
+            }
+        }
+        g.push(s);
+    }
+    groups.retain(|g| g.len() >= 2);
+    Ok(groups)
+}
+
+/// Stations kept on one road edge: a station whose edge point steps back against
+/// the centreline from the last kept one (a cusp where the station-scale turning
+/// radius drops below half the road width) is left out of that edge. The first and
+/// last stations are always kept.
+fn unfolded(edge: &[P2], centre: &[P2]) -> Vec<usize> {
+    let n = edge.len() - 1;
+    let mut keep = vec![0usize];
+    for j in 1..n {
+        let k = *keep.last().expect("the first station is kept");
+        if dot(sub(edge[j], edge[k]), sub(centre[j], centre[k])) > 0.0 {
+            keep.push(j);
+        }
+    }
+    keep.push(n);
+    keep
+}
+
+fn seg_distance(a: P2, b: P2, c: P2, d: P2) -> f64 {
+    let o = |p: P2, q: P2, r: P2| cross(sub(q, p), sub(r, p));
+    let (d1, d2, d3, d4) = (o(a, b, c), o(a, b, d), o(c, d, a), o(c, d, b));
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+    {
+        return 0.0;
+    }
+    [
+        dist(c, closest_on_segment(c, a, b).0),
+        dist(d, closest_on_segment(d, a, b).0),
+        dist(a, closest_on_segment(a, c, d).0),
+        dist(b, closest_on_segment(b, c, d).0),
+    ]
+    .into_iter()
+    .fold(f64::INFINITY, f64::min)
+}
+
+fn plan(c: &[[f64; 3]], i: u32) -> P2 {
+    let p = c[i as usize];
+    [p[0], p[1]]
+}
+
+fn tri_area(c: &[[f64; 3]], t: &[u32; 3]) -> f64 {
+    0.5 * cross(
+        sub(plan(c, t[1]), plan(c, t[0])),
+        sub(plan(c, t[2]), plan(c, t[0])),
+    )
+}
+
+struct Overlay {
+    coords: Vec<[f64; 3]>,
+    edges: Vec<(u32, u32)>,
+    edge_set: HashSet<(u32, u32)>,
+    roads: Roads,
+    tol: f64,
+}
+
+impl Overlay {
+    fn edge(&mut self, u: u32, v: u32) {
+        if u != v && self.edge_set.insert((u.min(v), u.max(v))) {
+            self.edges.push((u, v));
+        }
+    }
+
+    fn path(&mut self, ids: &[u32], closed: bool) {
+        let mut v: Vec<u32> = Vec::with_capacity(ids.len());
+        for &i in ids {
+            if v.last() != Some(&i) {
+                v.push(i);
+            }
+        }
+        if closed {
+            while v.len() > 1 && v.first() == v.last() {
+                v.pop();
+            }
+            if v.len() < 3 {
+                return;
+            }
+            for i in 0..v.len() {
+                self.edge(v[i], v[(i + 1) % v.len()]);
+            }
+        } else {
+            for w in v.windows(2) {
+                self.edge(w[0], w[1]);
+            }
+        }
+    }
+
+    /// A string point: a road vertex when it lies on a road edge, else a new vertex.
+    fn point(&mut self, p: P2, near: bool, z: f64) -> u32 {
+        let tol = self.tol;
+        if near && let Some(id) = self.roads.snap(p, 3.0 * tol, 2.0 * tol, &mut self.coords) {
+            return id;
+        }
+        self.coords.push([p[0], p[1], z]);
+        (self.coords.len() - 1) as u32
+    }
+
+    /// End of a string piece next to a dropped piece: always on a road edge.
+    fn end(&mut self, p: P2) -> Result<u32, MineplanningError> {
+        let tol = self.tol;
+        self.roads
+            .snap(p, 1e3 * tol, 2.0 * tol, &mut self.coords)
+            .ok_or_else(|| {
+                fail(format!(
+                    "a string piece ends off the ramp road at ({:.3}, {:.3})",
+                    p[0], p[1]
+                ))
+            })
+    }
+
+    /// Adds the parts of a closed string at elevation \`z\` that lie outside every road strip.
+    fn string(&mut self, ring: &[P2], z: f64) -> Result<(), MineplanningError> {
+        let tol = self.tol;
+        let n = ring.len();
+        // Split points (with a near-road flag) and whether each piece's segment
+        // passes near a road edge.
+        let mut pts: Vec<(P2, bool)> = Vec::new();
+        let mut near_seg: Vec<bool> = Vec::new();
+        let mut cand = Vec::new();
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            let d = sub(b, a);
+            let len = norm(d);
+            if len == 0.0 {
+                continue;
+            }
+            self.roads.grid.query(a, b, 3.0 * tol, &mut cand);
+            let near_a = !cand.is_empty() && self.roads.nearest(a, 3.0 * tol).is_some();
+            let mut ts: Vec<f64> = Vec::new();
+            for &s in &cand {
+                let (p, q) = (self.roads.a[s as usize], self.roads.b[s as usize]);
+                let e = sub(q, p);
+                let le = norm(e);
+                let den = cross(d, e);
+                if le > 0.0 && den.abs() > 1e-14 * len * le {
+                    let w = sub(p, a);
+                    let t = cross(w, e) / den;
+                    let u = cross(w, d) / den;
+                    let (et, eu) = (tol / len, tol / le);
+                    if t > -et && t < 1.0 + et && u > -eu && u < 1.0 + eu {
+                        ts.push(t.clamp(0.0, 1.0));
+                    }
+                }
+                for c in [p, q] {
+                    let (x, t) = closest_on_segment(c, a, b);
+                    if dist(x, c) <= 2.0 * tol {
+                        ts.push(t);
+                    }
+                }
+            }
+            ts.sort_by(f64::total_cmp);
+            pts.push((a, near_a));
+            near_seg.push(!cand.is_empty());
+            let mut last = 0.0;
+            for t in ts {
+                if (t - last) * len > 2.0 * tol && (1.0 - t) * len > 2.0 * tol {
+                    pts.push((add(a, scale(d, t)), true));
+                    near_seg.push(true);
+                    last = t;
+                }
+            }
+        }
+        let m = pts.len();
+        if m < 3 {
+            return Ok(());
+        }
+        let mut keep = vec![true; m];
+        let mut inside: Option<bool> = None;
+        for j in 0..m {
+            let (p, np) = pts[j];
+            let (q, nq) = pts[(j + 1) % m];
+            let mid = scale(add(p, q), 0.5);
+            match inside {
+                Some(ins) if !near_seg[j] && !np => keep[j] = !ins,
+                _ => {
+                    let on_edge = np && nq && self.roads.nearest(mid, 3.0 * tol).is_some();
+                    let ins = self.roads.inside(mid);
+                    inside = Some(ins);
+                    keep[j] = !on_edge && !ins;
+                }
+            }
+        }
+        if keep.iter().all(|&k| k) {
+            let ids: Vec<u32> = pts
+                .iter()
+                .map(|&(p, near)| self.point(p, near, z))
+                .collect();
+            self.path(&ids, true);
+            return Ok(());
+        }
+        let start = (0..m).find(|&j| !keep[j]).expect("a piece is dropped");
+        let mut chain: Vec<u32> = Vec::new();
+        for step in 1..=m {
+            let j = (start + step) % m;
+            if !keep[j] {
+                if chain.len() >= 2 {
+                    let c = std::mem::take(&mut chain);
+                    self.path(&c, false);
+                }
+                chain.clear();
+                continue;
+            }
+            if chain.is_empty() {
+                let id = self.end(pts[j].0)?;
+                chain.push(id);
+            }
+            let nj = (j + 1) % m;
+            let id = if keep[nj] {
+                self.point(pts[nj].0, pts[nj].1, z)
+            } else {
+                self.end(pts[nj].0)?
+            };
+            chain.push(id);
+        }
+        Ok(())
+    }
+}
+
+/// Closed, outward-oriented solid of the excavated pit void (see the module notes).
+pub fn pit_surface(
+    design: &PitDesign,
+) -> Result<(Vec<[f64; 3]>, Vec<[u32; 3]>), MineplanningError> {
+    // Every toe and crest of every bench, in climbing order, as (rings, z, name).
+    let mut levels: Vec<(Region, f64, String)> = Vec::new();
+    for k in 0..design.n_benches {
+        for kind in [StringKind::Toe, StringKind::Crest] {
+            let mut of_kind: Vec<_> = design
+                .strings
+                .iter()
+                .filter(|s| s.bench == k && s.kind == kind)
+                .collect();
+            if of_kind.is_empty() {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "to_surface needs a {} string on bench {k}",
+                    kind.as_str()
+                )));
+            }
+            of_kind.sort_by_key(|s| s.ring);
+            let z = of_kind[0].elevation;
+            let rings = of_kind.iter().map(|s| s.coords.clone()).collect();
+            levels.push((rings, z, format!("bench {k} {}", kind.as_str())));
+        }
+    }
+    for w in levels.windows(2) {
+        let (lo, hi) = (&w[0], &w[1]);
+        let outside = region_area(&boolean(
+            &lo.0,
+            &hi.0,
+            BoolOp::Difference,
+            FillRule::NonZero,
+        ));
+        let (aa, ab) = (region_area(&lo.0), region_area(&hi.0));
+        if outside > 1e-9 * aa.max(1.0) || ab - aa <= 1e-9 * ab.max(1.0) {
+            return Err(fail(format!(
+                "the {} strings are not strictly inside the {} strings",
+                lo.2, hi.2
+            )));
+        }
+    }
+    let top = levels.last().expect("a design has benches");
+    let (top_region, z_top) = (top.0.clone(), top.1);
+    let mut bb = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut grow = |p: P2| {
+        bb = [
+            bb[0].min(p[0]),
+            bb[1].min(p[1]),
+            bb[2].max(p[0]),
+            bb[3].max(p[1]),
+        ];
+    };
+    for (rings, _, _) in &levels {
+        rings.iter().flatten().for_each(|&p| grow(p));
+    }
+    for s in design.ramp.iter().filter(|s| !s.exit) {
+        grow(s.left);
+        grow(s.right);
+    }
+    let extent = (bb[2] - bb[0]).max(bb[3] - bb[1]).max(1.0);
+    // Strings and road edges closer than this are taken to coincide (the boolean
+    // kernel snaps strings to about 1e-8 of the extent).
+    let tol = 1e-6 * extent;
+
+    // Road loops: right edge forward, end cross-section, left edge back, start
+    // cross-section (swapped when that runs clockwise).
+    let mut coords: Vec<[f64; 3]> = Vec::new();
+    let mut roads = Roads {
+        a: Vec::new(),
+        b: Vec::new(),
+        za: Vec::new(),
+        zb: Vec::new(),
+        ia: Vec::new(),
+        ib: Vec::new(),
+        inserted: Vec::new(),
+        loops: Vec::new(),
+        rings: Vec::new(),
+        boxes: Vec::new(),
+        grid: Grid::new(bb, extent / 64.0),
+    };
+    let groups = road_stations(&design.ramp, tol)?;
+    let mut total_len = 0.0;
+    let mut sides: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for g in &groups {
+        let mut right: Vec<P2> = g.iter().map(|s| s.right).collect();
+        let mut left: Vec<P2> = g.iter().map(|s| s.left).collect();
+        let z: Vec<f64> = g.iter().map(|s| s.p[2]).collect();
+        let c: Vec<P2> = g.iter().map(|s| [s.p[0], s.p[1]]).collect();
+        let ring =
+            |r: &[P2], l: &[P2]| -> Ring { r.iter().chain(l.iter().rev()).copied().collect() };
+        if signed_area(&ring(&right, &left)) < 0.0 {
+            std::mem::swap(&mut right, &mut left);
+        }
+        let n = g.len() - 1;
+        let (kr, kl) = (unfolded(&right, &c), unfolded(&left, &c));
+        let base = coords.len() as u32;
+        for &j in &kr {
+            coords.push([right[j][0], right[j][1], z[j]]);
+        }
+        for &j in kl.iter().rev() {
+            coords.push([left[j][0], left[j][1], z[j]]);
+        }
+        let m = kr.len() + kl.len();
+        let first = roads.a.len();
+        for i in 0..m {
+            let (u, v) = (base + i as u32, base + ((i + 1) % m) as u32);
+            let (pu, pv) = (coords[u as usize], coords[v as usize]);
+            roads.a.push([pu[0], pu[1]]);
+            roads.b.push([pv[0], pv[1]]);
+            roads.za.push(pu[2]);
+            roads.zb.push(pv[2]);
+            roads.ia.push(u);
+            roads.ib.push(v);
+            roads.inserted.push(Vec::new());
+            total_len += dist([pu[0], pu[1]], [pv[0], pv[1]]);
+        }
+        roads.loops.push((first, m));
+        let r: Ring = kr
+            .iter()
+            .map(|&j| right[j])
+            .chain(kl.iter().rev().map(|&j| left[j]))
+            .collect();
+        debug_assert_eq!(kr.last(), Some(&n));
+        let mut b = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for p in &r {
+            b = [
+                b[0].min(p[0]),
+                b[1].min(p[1]),
+                b[2].max(p[0]),
+                b[3].max(p[1]),
+            ];
+        }
+        roads.rings.push(r);
+        roads.boxes.push(b);
+        sides.push((kr, kl));
+    }
+    if !roads.a.is_empty() {
+        roads.grid = Grid::new(
+            bb,
+            (4.0 * total_len / roads.a.len() as f64).max(extent / 2048.0),
+        );
+        for s in 0..roads.a.len() {
+            let (a, b) = (roads.a[s], roads.b[s]);
+            roads.grid.insert(s as u32, a, b, 3.0 * tol);
+        }
+        // The road loops must be simple and apart from each other.
+        let mut cand = Vec::new();
+        for s in 0..roads.a.len() {
+            roads.grid.query(roads.a[s], roads.b[s], 0.0, &mut cand);
+            for &c in &cand {
+                let c = c as usize;
+                if c <= s {
+                    continue;
+                }
+                let shared = [roads.ia[s], roads.ib[s]]
+                    .iter()
+                    .any(|v| *v == roads.ia[c] || *v == roads.ib[c]);
+                if shared {
+                    continue;
+                }
+                if seg_distance(roads.a[s], roads.b[s], roads.a[c], roads.b[c]) <= 1e-9 * extent {
+                    let p = roads.a[s];
+                    return Err(fail(format!(
+                        "the ramp road overlaps itself or another ramp in plan near ({:.3}, {:.3})",
+                        p[0], p[1]
+                    )));
+                }
+            }
+        }
+    }
+
+    let mut ov = Overlay {
+        coords,
+        edges: Vec::new(),
+        edge_set: HashSet::new(),
+        roads,
+        tol,
+    };
+    for (rings, z, _) in &levels {
+        for ring in rings {
+            ov.string(ring, *z)?;
+        }
+    }
+    // Road boundary edges, with the vertices the strings added, and the directed
+    // (counter-clockwise) edges whose left side is the road.
+    let mut road_dir: HashSet<(u32, u32)> = HashSet::new();
+    let mut ladders: Vec<Vec<Vec<u32>>> = Vec::new();
+    for li in 0..ov.roads.loops.len() {
+        let (first, m) = ov.roads.loops[li];
+        let chains: Vec<Vec<u32>> = (0..m).map(|i| ov.roads.chain(first + i)).collect();
+        let seq: Vec<u32> = chains.iter().flatten().copied().collect();
+        for i in 0..seq.len() {
+            let (u, v) = (seq[i], seq[(i + 1) % seq.len()]);
+            road_dir.insert((u, v));
+            ov.edge(u, v);
+        }
+        ladders.push(chains);
+    }
+    let Overlay {
+        mut coords, edges, ..
+    } = ov;
+
+    // Faces of the planar graph: walk each half-edge with its face on the left.
+    let nv = coords.len();
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); nv];
+    for &(u, v) in &edges {
+        adj[u as usize].push(v);
+        adj[v as usize].push(u);
+    }
+    let mut pos: HashMap<(u32, u32), usize> = HashMap::with_capacity(2 * edges.len());
+    for u in 0..nv {
+        let pu = plan(&coords, u as u32);
+        let ang = |v: &u32| {
+            let d = sub(plan(&coords, *v), pu);
+            d[1].atan2(d[0])
+        };
+        let mut nb = std::mem::take(&mut adj[u]);
+        nb.sort_by(|x, y| ang(x).total_cmp(&ang(y)).then(x.cmp(y)));
+        for w in nb.windows(2) {
+            if ang(&w[0]) == ang(&w[1]) {
+                return Err(fail(format!(
+                    "two surface edges overlap at ({:.3}, {:.3})",
+                    pu[0], pu[1]
+                )));
+            }
+        }
+        for (i, &v) in nb.iter().enumerate() {
+            pos.insert((u as u32, v), i);
+        }
+        adj[u] = nb;
+    }
+    let mut off = vec![0usize; nv + 1];
+    for u in 0..nv {
+        off[u + 1] = off[u] + adj[u].len();
+    }
+    let mut seen = vec![false; off[nv]];
+    let mut cycles: Vec<Vec<u32>> = Vec::new();
+    for u in 0..nv {
+        for i0 in 0..adj[u].len() {
+            if seen[off[u] + i0] {
+                continue;
+            }
+            let mut cyc = Vec::new();
+            let (mut a, mut i) = (u, i0);
+            loop {
+                seen[off[a] + i] = true;
+                cyc.push(a as u32);
+                let b = adj[a][i] as usize;
+                let len = adj[b].len();
+                let r = pos[&(b as u32, a as u32)];
+                (a, i) = (b, (r + len - 1) % len);
+                if a == u && i == i0 {
+                    break;
+                }
+            }
+            cycles.push(cyc);
+        }
+    }
+    // Connected components (a hole belongs to a face of another component).
+    let mut parent: Vec<usize> = (0..nv).collect();
+    fn root(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for &(u, v) in &edges {
+        let (ru, rv) = (root(&mut parent, u as usize), root(&mut parent, v as usize));
+        if ru != rv {
+            parent[ru.max(rv)] = ru.min(rv);
+        }
+    }
+    let ring_of = |c: &[u32]| -> Ring { c.iter().map(|&i| plan(&coords, i)).collect() };
+    let mut outer: Vec<(usize, Ring, f64, bool)> = Vec::new();
+    let mut holes: Vec<(usize, Ring)> = Vec::new();
+    for (ci, c) in cycles.iter().enumerate() {
+        let r = ring_of(c);
+        let a = signed_area(&r);
+        if a > 0.0 {
+            let road = road_dir.contains(&(c[0], c[1 % c.len()]));
+            outer.push((ci, r, a, road));
+        } else if a < 0.0 {
+            holes.push((ci, r));
+        } else {
+            return Err(fail(format!(
+                "a surface edge dangles at ({:.3}, {:.3})",
+                plan(&coords, c[0])[0],
+                plan(&coords, c[0])[1]
+            )));
+        }
+    }
+    let comp: Vec<usize> = (0..nv).map(|v| root(&mut parent, v)).collect();
+    let mut owned: Vec<Vec<usize>> = vec![Vec::new(); outer.len()];
+    for (hi, (ci, r)) in holes.iter().enumerate() {
+        let own = comp[cycles[*ci][0] as usize];
+        let p = r[0];
+        let host = outer
+            .iter()
+            .enumerate()
+            .filter(|(_, (oc, ring, _, _))| {
+                comp[cycles[*oc][0] as usize] != own && winding(p, std::slice::from_ref(ring)) != 0
+            })
+            .min_by(|x, y| x.1.2.total_cmp(&y.1.2))
+            .map(|x| x.0);
+        if let Some(o) = host {
+            owned[o].push(hi);
+        }
+    }
+    let mut surface: Vec<[u32; 3]> = Vec::new();
+    let mut road_area = 0.0;
+    for (oi, (ci, ring, area, road)) in outer.iter().enumerate() {
+        if *road {
+            road_area += area;
+            continue;
+        }
+        let mut rings = vec![(cycles[*ci].clone(), ring.clone())];
+        let mut want = *area;
+        for &h in &owned[oi] {
+            let (hc, hr) = &holes[h];
+            want += signed_area(hr);
+            rings.push((cycles[*hc].clone(), hr.clone()));
+        }
+        let p0 = ring[0];
+        let tris = cdt::triangulate(&rings)
+            .map_err(|e| fail(format!("face at ({:.3}, {:.3}): {e}", p0[0], p0[1])))?;
+        let got: f64 = tris.iter().map(|t| tri_area(&coords, t)).sum();
+        if (got - want).abs() > 1e-7 * want.abs().max(1.0) {
+            return Err(fail(format!(
+                "the face at ({:.3}, {:.3}) triangulates to {got:.6} m2 of {want:.6} m2",
+                p0[0], p0[1]
+            )));
+        }
+        let Some(big) = tris
+            .iter()
+            .max_by(|x, y| tri_area(&coords, x).total_cmp(&tri_area(&coords, y)))
+        else {
+            continue;
+        };
+        let c = big.iter().fold([0.0, 0.0], |s, &i| {
+            add(s, scale(plan(&coords, i), 1.0 / 3.0))
+        });
+        if contains(&top_region, c) {
+            surface.extend(tris);
+        }
+    }
+    // The road: one ring per station interval, through the vertices strings added.
+    let mut ladder_area = 0.0;
+    for (li, chains) in ladders.iter().enumerate() {
+        let (kr, kl) = &sides[li];
+        let (nr, nl) = (kr.len(), kl.len());
+        let n = kr[nr - 1];
+        // Station intervals between cross-sections kept on both edges.
+        let full: Vec<usize> = kr.iter().copied().filter(|j| kl.contains(j)).collect();
+        let at_r = |j: usize| kr.iter().position(|&x| x == j).expect("kept on the right");
+        // Left stations run backward along the loop.
+        let at_l = |j: usize| nl - 1 - kl.iter().position(|&x| x == j).expect("kept on the left");
+        for w in full.windows(2) {
+            let (f0, f1) = (w[0], w[1]);
+            let mut ids: Vec<u32> = Vec::new();
+            for ch in &chains[at_r(f0)..at_r(f1)] {
+                ids.extend_from_slice(ch);
+            }
+            ids.push(chains[at_r(f1)][0]);
+            if f1 == n {
+                ids.extend_from_slice(&chains[nr - 1][1..]);
+            }
+            for ch in &chains[nr + at_l(f1)..nr + at_l(f0)] {
+                ids.extend_from_slice(ch);
+            }
+            ids.push(chains[nr + at_l(f0)][0]);
+            if f0 == 0 {
+                ids.extend_from_slice(&chains[nr + nl - 1][1..]);
+            }
+            let pts: Ring = ids.iter().map(|&i| plan(&coords, i)).collect();
+            let tris = cdt::triangulate(&[(ids, pts)]).map_err(|e| {
+                fail(format!(
+                    "ramp road {li} folds between stations {f0} and {f1}: {e}"
+                ))
+            })?;
+            ladder_area += tris.iter().map(|t| tri_area(&coords, t)).sum::<f64>();
+            surface.extend(tris);
+        }
+    }
+    if (ladder_area - road_area).abs() > 1e-9 * road_area.max(1.0) {
+        return Err(fail(format!(
+            "the road stations cover {ladder_area:.6} m2 of a {road_area:.6} m2 road"
+        )));
+    }
+    let want = region_area(&top_region);
+    let got: f64 = surface.iter().map(|t| tri_area(&coords, t)).sum();
+    if (got - want).abs() > 1e-7 * want.max(1.0) + 8.0 * tol * total_len.max(extent) {
+        return Err(fail(format!(
+            "the surface covers {got:.6} m2 of the {want:.6} m2 top crest region"
+        )));
+    }
+
+    // Faces flat in the cap plane bound no volume with the cap above them: drop them
+    // and cap the rest. Walls face down and out.
+    let ztol = 1e-9 * design.bench_height.max(1.0);
+    let at_top = |i: u32, c: &[[f64; 3]]| c[i as usize][2] >= z_top - ztol;
+    let mut tris: Vec<[u32; 3]> = surface
+        .into_iter()
+        .filter(|t| !t.iter().all(|&i| at_top(i, &coords)))
+        .map(|t| [t[0], t[2], t[1]])
+        .collect();
+    let mut directed: HashSet<(u32, u32)> = HashSet::with_capacity(3 * tris.len());
+    for t in &tris {
+        for k in 0..3 {
+            if !directed.insert((t[k], t[(k + 1) % 3])) {
+                return Err(fail("the pit surface is not a manifold".into()));
+            }
+        }
+    }
+    // Rim: the surface boundary, raised to the cap by vertical cut walls where the
+    // road runs below it.
+    let mut twin: HashMap<u32, u32> = HashMap::new();
+    let mut next: HashMap<u32, u32> = HashMap::new();
+    let mut walls: Vec<[u32; 3]> = Vec::new();
+    let mut starts: Vec<u32> = Vec::new();
+    for t in &tris {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            if directed.contains(&(b, a)) {
+                continue;
+            }
+            let mut lift = |v: u32, coords: &mut Vec<[f64; 3]>| -> u32 {
+                if at_top(v, coords) {
+                    return v;
+                }
+                *twin.entry(v).or_insert_with(|| {
+                    let p = coords[v as usize];
+                    coords.push([p[0], p[1], z_top]);
+                    (coords.len() - 1) as u32
+                })
+            };
+            let (a2, b2) = (lift(a, &mut coords), lift(b, &mut coords));
+            if a2 != a {
+                walls.push([b, a, a2]);
+            }
+            if b2 != b {
+                walls.push([b, a2, b2]);
+            }
+            if next.insert(b2, a2).is_some() {
+                return Err(fail(format!("the cap boundary pinches at vertex {b2}")));
+            }
+            starts.push(b2);
+        }
+    }
+    starts.sort_unstable();
+    let mut used: HashSet<u32> = HashSet::new();
+    let mut cap_rings: Vec<(Vec<u32>, Ring)> = Vec::new();
+    for s in starts {
+        if used.contains(&s) {
+            continue;
+        }
+        let mut ids = Vec::new();
+        let mut v = s;
+        loop {
+            if !used.insert(v) {
+                return Err(fail(format!("the cap boundary revisits vertex {v}")));
+            }
+            ids.push(v);
+            v = *next
+                .get(&v)
+                .ok_or_else(|| fail(format!("the cap boundary breaks at vertex {v}")))?;
+            if v == s {
+                break;
+            }
+        }
+        let pts = ids.iter().map(|&i| plan(&coords, i)).collect();
+        cap_rings.push((ids, pts));
+    }
+    let cap = cdt::triangulate(&cap_rings).map_err(|e| fail(format!("cap: {e}")))?;
+    let cap_area: f64 = cap.iter().map(|t| tri_area(&coords, t)).sum();
+    let floor_area: f64 = -tris.iter().map(|t| tri_area(&coords, t)).sum::<f64>();
+    if (cap_area - floor_area).abs() > 1e-7 * floor_area.max(1.0) {
+        return Err(fail(format!(
+            "cap: the triangulation covers {cap_area:.6} m2 of a {floor_area:.6} m2 region"
+        )));
+    }
+    tris.extend(walls);
+    tris.extend(cap);
+    // Every directed edge once, with its reverse: a closed oriented 2-manifold.
+    let mut all: HashSet<(u32, u32)> = HashSet::with_capacity(3 * tris.len());
+    for t in &tris {
+        for k in 0..3 {
+            if !all.insert((t[k], t[(k + 1) % 3])) {
+                return Err(fail("the pit solid repeats a directed edge".into()));
+            }
+        }
+    }
+    if let Some((a, b)) = all.iter().find(|(a, b)| !all.contains(&(*b, *a))) {
+        return Err(fail(format!("the pit solid is open along edge {a} to {b}")));
+    }
+    // Keep only the vertices the triangles use.
+    let mut map = vec![u32::MAX; coords.len()];
+    let mut out: Vec<[f64; 3]> = Vec::new();
+    for t in tris.iter_mut() {
+        for v in t.iter_mut() {
+            if map[*v as usize] == u32::MAX {
+                map[*v as usize] = out.len() as u32;
+                out.push(coords[*v as usize]);
+            }
+            *v = map[*v as usize];
+        }
+    }
+    Ok((out, tris))
+}
