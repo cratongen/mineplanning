@@ -168,7 +168,7 @@ Raw nested shells and threshold slices often contain narrow bench floors or 1-bl
      - If $C_{\text{new}} == C$, break; otherwise set $C \leftarrow C_{\text{new}}$.
    - Set $S'_k \leftarrow C$.
 3. **Mathematical guarantees**:
-   - **Monotone termination**: in every pass, $D_z \subseteq I_z$ and $C_{\text{new}} \subseteq \tilde{C} \subseteq C$. Since $C$ is finite and only shrinks, the loop terminates in at most $|S_k \setminus S'_{k-1}|$ steps (typically 2 to 4 passes).
+   - **Monotone termination**: in every pass, $D_z \subseteq I_z$ and $C_{\text{new}} \subseteq \tilde{C} \subseteq C$. Since $C$ is finite and only shrinks, the loop terminates in at most $|S_k \setminus S'_{k-1}|$ steps (pass count not measured).
    - **Precedence closure**: $S'_k$ is precedence-closed because the last step of every iteration is `largest_closed_subset`, and $S'_{k-1}$ is already closed so no block in $S'_{k-1}$ is ever dropped ($S'_{k-1} \subseteq S'_k$).
    - **Width compliance**: at the fixed point $C_{\text{new}} == C$, every bench increment $S'_{k,z} \setminus S'_{k-1,z}$ equals its own opening $\operatorname{open}(I_z, \mathcal{D}(W_{\text{pb}}))$, so every non-empty bench increment is a union of $W_{\text{pb}}$-discs.
    - **Empty phase handling and width loss**: if $S'_k \setminus S'_{k-1} = \emptyset$, drop the empty phase, increment `dropped_empty_phases`, and renumber remaining phases. Blocks deferred out of the final phase $S'_K$ ($S_K \setminus S'_K$) are reported in `width_loss_tonnes` and `width_loss_value`.

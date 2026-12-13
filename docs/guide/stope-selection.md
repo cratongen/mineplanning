@@ -68,9 +68,11 @@ $$\max_{z, \eta, u} \; \lambda \frac{1}{S} \sum_s V_s(z) + (1 - \lambda) \Bigl(\
 
 At the optimum the bracket is the lower-tail $\mathrm{CVaR}_\alpha$: the mean of the worst
 $\alpha$ fraction of the realisations, the boundary realisation counted fractionally.
-`lambda_ev=1` is expected-value selection and `lambda_ev=0` maximizes the CVaR alone. The
-realisations couple every component, so one MIP covers the whole graph, and candidates with
-a negative mean stay in it because they can lift the tail. `probability_target` rejects,
+`lambda_ev=1` is expected-value selection and `lambda_ev=0` maximizes the CVaR alone. In
+0.1.0, `select_stopes_cvar` solves one coupled MIP over all viable candidates and all
+realisations (the exact portfolio CVaR) and honours `mip.time_limit_s`. Candidates with a
+negative mean stay in the MIP because they can lift the tail. The practical size limit in
+candidates times realisations is not measured. `probability_target` rejects,
 before the MIP, every candidate whose value is positive in fewer than that fraction of the
 realisations; `rejections["probability_target_failed"]` marks them.
 
