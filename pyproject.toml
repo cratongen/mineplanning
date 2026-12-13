@@ -51,6 +51,7 @@ manifest-path = "crates/py/Cargo.toml"
 module-name = "mineplanning._mineplanning"
 python-source = "python"
 locked = true
+strip = true
 
 [tool.uv]
 package = false

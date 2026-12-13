@@ -1,6 +1,7 @@
 /target
 __pycache__/
 /.venv
+/.venv-wheel
 *.pyd
 *.so
 *.pdb

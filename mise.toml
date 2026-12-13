@@ -68,3 +68,36 @@ run = [
   "uv run --no-sync mkdocs build --strict",
   "uv run --no-sync pytest -q -p no:cacheprovider python/tests/test_docs_theme.py python/tests/test_docs_pages.py",
 ]
+
+[tasks.wheel]
+description = "Release abi3 wheel for this platform into dist/ (the build the release workflow runs), with no build-machine paths in the extension"
+depends = ["py:sync"]
+env = { CARGO_TARGET_DIR = "{{config_root}}/target/wheel" }
+run = """python -c "import os, pathlib, shlex, subprocess; [p.unlink() for p in pathlib.Path('dist').glob('mineplanning-*.whl')]; env = dict(os.environ); home = pathlib.Path.home(); root = pathlib.Path.cwd(); pairs = [(str(home), '/home'), (home.as_posix(), '/home'), (str(home / '.cargo'), '/cargo'), ((home / '.cargo').as_posix(), '/cargo'), (str(root), '/mineplanning'), (root.as_posix(), '/mineplanning')]; remap = [f'--remap-path-prefix={src}={dst}' for src, dst in dict.fromkeys(pairs)]; base = [tok for k, v in env.items() if k.startswith('CARGO_TARGET_') and k.endswith('_RUSTFLAGS') for tok in shlex.split(v)] + shlex.split(env.get('RUSTFLAGS', '')); env['CARGO_ENCODED_RUSTFLAGS'] = chr(31).join(base + remap); subprocess.run(['uv', 'run', '--no-sync', 'maturin', 'build', '--release', '--locked', '--out', 'dist'], env=env, check=True)" """
+
+[tasks.sdist]
+description = "The sdist into dist/, as the release workflow builds it"
+depends = ["py:sync"]
+run = [
+  "python -c \"import pathlib; [p.unlink() for p in pathlib.Path('dist').glob('mineplanning-*.tar.gz')]\"",
+  "uv run --no-sync maturin sdist --out dist",
+]
+
+[tasks.dist]
+description = "Release abi3 wheel and sdist for this platform into dist/"
+depends = ["wheel", "sdist"]
+
+[tasks.test-wheel]
+description = "Install dist/'s wheel in a fresh venv (default: the 3.11 floor) and run pytest against it from outside the checkout, as the release workflow does"
+depends = ["wheel"]
+usage = 'arg "[python]" help="Python version for the fresh venv" default="3.11"'
+run = """python -c "import os, pathlib, shutil, subprocess; root = pathlib.Path.cwd(); py = os.environ.get('usage_python', '3.11'); venv = root / '.venv-wheel'; shutil.rmtree(venv, ignore_errors=True); subprocess.run(['uv', 'venv', '-q', '--python', py, str(venv)], check=True); vpy = venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python'); subprocess.run(['uv', 'pip', 'install', '-q', '--python', str(vpy), '--find-links', 'dist', 'mineplanning', 'pytest'], check=True); subprocess.run([str(vpy), '-c', 'import mineplanning, sys; assert \\'site-packages\\' in mineplanning.__file__; print(sys.version.split()[0], mineplanning.__version__, mineplanning.__file__)'], check=True); work = root / 'target' / 'test-wheel'; work.mkdir(parents=True, exist_ok=True); subprocess.run([str(vpy), '-m', 'pytest', '-q', '-p', 'no:cacheprovider', f'--rootdir={root}', str(root / 'python' / 'tests')], cwd=work, check=True)" """
+
+[tasks."dist:check"]
+description = "twine check --strict of dist/ (the metadata and README as PyPI renders them) and the wheel contents test; uploads nothing"
+depends = ["dist"]
+env = { MINEPLANNING_DIST = "{{config_root}}/dist" }
+run = [
+  "python -c \"import pathlib, subprocess; files = sorted(str(p) for pat in ('*.whl', '*.tar.gz') for p in pathlib.Path('dist').glob(pat)); subprocess.run(['uv', 'tool', 'run', '--python', '3.13', 'twine==6.2.0', 'check', '--strict', *files], check=True)\"",
+  "uv run --no-sync pytest -q python/tests/test_dist.py",
+]

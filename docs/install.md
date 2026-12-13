@@ -45,6 +45,11 @@ dependency.
 | `mise run examples` | every `examples/NN-*/*.py` script, writing each one's `output.txt` |
 | `mise run docs` | `mkdocs serve`, a local preview of this site |
 | `mise run docs-build` | `mkdocs build --strict` into `site/`, then the theme and page checks |
+| `mise run wheel` | release `abi3` wheel into `dist/` with build paths remapped |
+| `mise run sdist` | source distribution into `dist/` |
+| `mise run dist` | `wheel` and `sdist` |
+| `mise run test-wheel` | install `dist/`'s wheel into a fresh Python 3.11 venv and run pytest outside the checkout |
+| `mise run dist:check` | `twine check --strict` and `python/tests/test_dist.py` over `dist/` |
 
 ## Sibling checkouts
 
