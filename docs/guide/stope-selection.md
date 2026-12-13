@@ -73,8 +73,10 @@ $\alpha$ fraction of the realisations, the boundary realisation counted fraction
 realisations (the exact portfolio CVaR) and honours `mip.time_limit_s`. Candidates with a
 negative mean stay in the MIP because they can lift the tail. The practical size limit in
 candidates times realisations is not measured. `probability_target` rejects,
-before the MIP, every candidate whose value is positive in fewer than that fraction of the
-realisations; `rejections["probability_target_failed"]` marks them.
+before the MIP, every candidate that passes in fewer than that fraction of the realisations.
+A realisation passes when the stope value is positive, its diluted grade is at or above
+`cutoff_grade`, and, when `max_waste_fraction` is set, its waste fraction is within that
+limit; `rejections["probability_target_failed"]` marks the rejected candidates.
 
 The result carries `expected_value`, `cvar`, `alpha`, and `scenario_values` (the net value
 in each realisation). Its reserve tables use the mean grade of the realisations; value is

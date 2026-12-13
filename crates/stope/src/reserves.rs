@@ -413,12 +413,18 @@ fn scenario_inputs(
     let econ_params = extract_econ_params(econ, &rules.grade_attr)?;
     let cands = graph_candidates(pool, graph)?;
     let cell = grid.cell_volume();
-    let evaluated: Vec<(BlockFractions, Vec<f64>)> = cands
+    let track_waste = rules.max_waste_fraction.is_some();
+    let evaluated: Vec<(BlockFractions, Vec<f64>, usize)> = cands
         .par_iter()
         .map(|c| {
             let f = candidate_fractions(framework, rules, c, fractions, n)?;
             let mut tonnes = 0.0;
             let mut metal = vec![0.0; s];
+            let mut waste = if track_waste {
+                vec![0.0; s]
+            } else {
+                Vec::new()
+            };
             for k in 0..f.nodes.len() {
                 let b = f.nodes[k];
                 let rho = real.density[b];
@@ -427,11 +433,19 @@ fn scenario_inputs(
                 }
                 let t = f.diluted[k] * cell * rho;
                 tonnes += t;
-                for (m, g) in metal.iter_mut().zip(&real.grades[b * s..(b + 1) * s]) {
+                let row = &real.grades[b * s..(b + 1) * s];
+                for (m, &g) in metal.iter_mut().zip(row) {
                     *m += t * g;
                 }
+                if track_waste {
+                    for (w, &g) in waste.iter_mut().zip(row) {
+                        if g < rules.cutoff_grade {
+                            *w += t;
+                        }
+                    }
+                }
             }
-            let values = metal
+            let values: Vec<f64> = metal
                 .iter()
                 .map(|&md| match rules.objective {
                     ObjectiveMode::TotalSubjectToCutoff => {
@@ -442,7 +456,18 @@ fn scenario_inputs(
                     }
                 })
                 .collect();
-            Ok((f, values))
+            let mut passed = 0usize;
+            for j in 0..s {
+                let value_ok = values[j] > 0.0;
+                let cutoff_ok = tonnes > 0.0 && metal[j] / tonnes >= rules.cutoff_grade - 1e-12;
+                let waste_ok = rules
+                    .max_waste_fraction
+                    .is_none_or(|mw| tonnes > 0.0 && waste[j] / tonnes <= mw + 1e-12);
+                if value_ok && cutoff_ok && waste_ok {
+                    passed += 1;
+                }
+            }
+            Ok((f, values, passed))
         })
         .collect::<Result<_, MineplanningError>>()?;
     let mut out = ScenarioInputs {
@@ -454,8 +479,8 @@ fn scenario_inputs(
         mean_grade,
         econ_params,
     };
-    for (c, (f, v)) in cands.iter().zip(evaluated) {
-        let pass = v.iter().filter(|&&x| x > 0.0).count() as f64 / s as f64;
+    for (c, (f, v, passed)) in cands.iter().zip(evaluated) {
+        let pass = passed as f64 / s as f64;
         if pass < probability_target {
             out.failed.push(c.id);
             continue;

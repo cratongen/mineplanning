@@ -240,7 +240,7 @@ Given an MIP with integer/binary variable subset $\mathcal{I} \subseteq \{0, \do
 
 Over $S$ realisations streamed in block-major chunks (`grade_realisations`):
 1. Evaluate $v_{m,s}$ for each viable candidate $m \in \{1, \dots, M\}$ and scenario $s \in \{1, \dots, S\}$ in one block-major matrix-vector pass $V = \Phi G$ requiring $O(\text{nnz}(\Phi) + M S)$ memory.
-2. If `probability_target` $> 0$, reject any candidate whose pass fraction across the $S$ scenarios is below `probability_target` with `RejectReason::ProbabilityTargetFailed`.
+2. If `probability_target` $> 0$, reject any candidate whose pass fraction across the $S$ scenarios is below `probability_target` with `RejectReason::ProbabilityTargetFailed`. A scenario passes when $v_{m,s} > 0$, the diluted grade of the stope in that scenario is at or above `cutoff_grade`, and, when `max_waste_fraction` is set, the tonnage fraction of blocks below `cutoff_grade` in that scenario is within it (owner decision 2026-12-13).
 3. Solve the Rockafellar-Uryasev (2000) linear MIP with binary $z_m \in \{0, 1\}$, free VaR variable $\eta \in \mathbb{R}$, and shortfall variables $u_s \ge 0$:
    $$\max_{z, \eta, u} \; \lambda \frac{1}{S} \sum_{s=1}^S V_s(z) + (1 - \lambda)\left(\eta - \frac{1}{\alpha S} \sum_{s=1}^S u_s\right)$$
    $$\text{s.t.} \quad \sum_{m \in K} z_m \le 1 \;\; \forall K \in \mathcal{K}, \quad V_s(z) = \sum_{m=1}^M v_{m,s} z_m, \quad u_s + V_s(z) - \eta \ge 0 \;\; \forall s, \quad u_s \ge 0$$
