@@ -118,6 +118,11 @@ source)` per scale, and each section below its limits adds a warning that names 
 source. A scale with no criterion adds an info finding. `SlopeCheckResult.by_sector`
 takes the minimum FoS and maximum PoF over the sections of each sector.
 
+A rule-of-three bound is judged like a measured PoF. When `3 / n` is above `pof_max`, the
+sample is too small to show the limit is met, so the section gets a warning that names the
+trial count that resolves it (`3 / pof_max`) and the sector does not pass. Raise `mc_n_max`
+to at least that count.
+
 ## Checks
 
 `python/tests/test_m8_slope_stability.py` holds the acceptance tests:

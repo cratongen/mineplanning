@@ -743,15 +743,26 @@ pub fn judge(r: &mut SectionSlopeResult, label: &str, acceptance: &[SlopeAccepta
     if let Some(pof) = r.pof
         && pof > a.pof_max
     {
-        let what = if r.pof_is_upper_bound {
-            "the rule-of-three PoF upper bound"
+        // No observed failure only bounds the PoF by 3 / n; the limit stays unresolved until
+        // n reaches 3 / pof_max, so the sector is warned and not passed.
+        let (what, hint) = if r.pof_is_upper_bound {
+            (
+                format!(
+                    "no failure in {} trials, so the rule-of-three PoF upper bound",
+                    r.mc_samples
+                ),
+                format!(
+                    "; at least {:.0} trials resolve this limit",
+                    (3.0 / a.pof_max).ceil()
+                ),
+            )
         } else {
-            "PoF"
+            ("PoF".to_string(), String::new())
         };
         r.findings.push(finding(
             Severity::Warning,
             format!(
-                "{label}: {what} {pof:.4} exceeds the {scale} maximum {:.4} ({})",
+                "{label}: {what} {pof:.4} exceeds the {scale} maximum {:.4} ({}){hint}",
                 a.pof_max, a.source
             ),
         ));
