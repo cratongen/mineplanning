@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "mineplanning",
+  "displayName": "mineplanning",
+  "version": "0.1.0",
+  "description": "How to write correct mineplanning code: grid rules, on-the-fly block value, slope precedence, pits, pushbacks, stopes, development, pit design, slope checks, and where to look up signatures.",
+  "author": { "name": "Gustavo Pretto Scholze" },
+  "homepage": "https://cratongen.github.io/mineplanning/",
+  "repository": "https://github.com/cratongen/mineplanning",
+  "license": "MIT",
+  "keywords": ["mining", "open pit", "underground", "mine planning", "precedence", "stopes", "python"],
+  "suggestedPrompts": [
+    "Build slope precedence and solve the ultimate pit and nested shells on a block model",
+    "Generate underground stope candidates with dilution skins and select non-overlapping stopes",
+    "Design benches, berms, and a spiral haul ramp around a pit shell and reconcile tonnes"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "mineplanning",
+        "shortDescription": "Open-pit and underground plans",
+        "longDescription": "How to write correct mineplanning code: grid rules, on-the-fly block value, slope precedence, pits, pushbacks, stopes, development, pit design, slope checks, and where to look up signatures.",
+        "developerName": "Gustavo Pretto Scholze",
+        "category": "Coding",
+        "websiteURL": "https://cratongen.github.io/mineplanning/"
+      }
+    }
+  }
+}

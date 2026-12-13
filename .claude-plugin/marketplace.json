@@ -1,0 +1,12 @@
+{
+  "name": "mineplanning",
+  "description": "Teaches coding agents the mineplanning open-pit and underground mine planning library.",
+  "owner": { "name": "Gustavo Pretto Scholze" },
+  "plugins": [
+    {
+      "name": "mineplanning",
+      "source": "./packaging/plugin",
+      "description": "How to write correct mineplanning code: grid rules, on-the-fly block value, slope precedence, pits, pushbacks, stopes, development, pit design, slope checks, and where to look up signatures."
+    }
+  ]
+}

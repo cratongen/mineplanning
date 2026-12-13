@@ -47,10 +47,8 @@ API follows the `cratongen` family conventions:
 - Tabular reserve, rejection, and reconciliation reports are protocol `table`
   objects (`.column_names`, 1D NumPy columns, `__arrow_c_stream__`, and
   `.to_polars()`, `.to_pandas()`, `.to_pyarrow()`).
-- Plotting functions in `mp.plot` accepting `ax=None` and returning
-  `(fig, ax)`, datasets in `mp.datasets`, invariant helpers in
-  `mp.checks`, and typed exceptions rooted at `MineplanningError`
-  (`InvalidInput`, `SolverError`).
+- Typed exceptions rooted at `MineplanningError` (`InvalidInput`,
+  `PrecedenceCycle`, `SolverError`, `MemoryLimitExceeded`).
 
 ## Stack
 
@@ -384,6 +382,33 @@ multi-round timings reporting medians with system load noted, comparing
 | 3D graded Dubins decline layout (M6) | 15 levels with stope keep-out solids | not measured | not measured |
 | Parametric pit design with spiral ramp (M7) | 30-bench shell, 2 switchbacks | not measured | not measured |
 | 2D limit-equilibrium search + Monte Carlo PoF (M8) | 8 wall sectors, 4,000 trial surfaces/sector | not measured | not measured |
+
+## Agent plugin
+
+Without help, a coding agent guesses at `mineplanning` calls. The plugin gives it the library's rules
+(grid origin and axis order, on-the-fly block value, units, missing values, and protocol handoffs) and
+tells it to read each signature from the installed package so generated code matches your version. One
+plugin serves Claude, Codex, ChatGPT, and Antigravity.
+
+In [Claude Code](https://claude.com/claude-code):
+
+```text
+/plugin marketplace add cratongen/mineplanning
+/plugin install mineplanning@mineplanning
+```
+
+In [Codex](https://developers.openai.com/codex), and from there in the ChatGPT desktop app:
+
+```sh
+codex plugin marketplace add cratongen/mineplanning
+codex plugin add mineplanning@mineplanning
+```
+
+In [Antigravity](https://antigravity.google):
+
+```sh
+agy plugin install https://github.com/cratongen/mineplanning/tree/main/packaging/plugin
+```
 
 ## Documentation
 

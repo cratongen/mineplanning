@@ -1,0 +1,10 @@
+{
+  "name": "mineplanning",
+  "version": "0.1.0",
+  "description": "How to write correct mineplanning code: grid rules, on-the-fly block value, slope precedence, pits, pushbacks, stopes, development, pit design, slope checks, and where to look up signatures.",
+  "author": { "name": "Gustavo Pretto Scholze" },
+  "homepage": "https://cratongen.github.io/mineplanning/",
+  "repository": "https://github.com/cratongen/mineplanning",
+  "license": "MIT",
+  "keywords": ["mining", "open pit", "underground", "mine planning", "precedence", "stopes", "python"]
+}
