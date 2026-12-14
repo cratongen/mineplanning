@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 
 use mineplanning_core::{ColumnValues, ScenarioAttributes, Table};
 use mineplanning_pit::{
-    NestedShellsResult, PitResult, solve_nested_shells, solve_nested_shells_expected,
-    solve_ultimate_pit, solve_ultimate_pit_expected,
+    NestedShellsResult, PitResult, RealisationPits, evaluate_set_risk, solve_nested_shells,
+    solve_nested_shells_expected, solve_realisation_pits, solve_ultimate_pit,
+    solve_ultimate_pit_expected,
 };
 use mineplanning_solver::{SelectionRule, SolveRecord, solve_max_closure};
-use numpy::{PyArray1, PyReadonlyArray1};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
@@ -249,6 +250,89 @@ impl PyNestedShellsResult {
     }
 }
 
+/// One ultimate pit per grade realisation and the mining probability of each block.
+///
+/// `pits[s]` is the maximum closure on the block values of realisation `s`, and
+/// `mining_probability[i]` is the summed probability of the realisations whose pit mines block
+/// `i`.
+#[pyclass(
+    module = "mineplanning",
+    name = "RealisationPits",
+    frozen,
+    eq,
+    skip_from_py_object
+)]
+#[derive(Clone, PartialEq)]
+pub struct PyRealisationPits {
+    pub(crate) inner: RealisationPits,
+}
+
+#[pymethods]
+impl PyRealisationPits {
+    #[getter]
+    fn probabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.probabilities.clone())
+    }
+
+    #[getter]
+    fn pits<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items: Vec<PyPitResult> = self
+            .inner
+            .pits
+            .iter()
+            .map(|s| PyPitResult { inner: s.clone() })
+            .collect();
+        PyTuple::new(py, items)
+    }
+
+    #[getter]
+    fn mining_probability<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.mining_probability.clone())
+    }
+
+    /// Probability shells `P_q`, one boolean row per threshold `q` in `(0, 1]`: the blocks
+    /// whose mining probability is at least `q` (less 1e-9). Each row is a closure of the
+    /// slope precedence, and a larger `q` gives a subset.
+    fn probability_shells<'py>(
+        &self,
+        py: Python<'py>,
+        q: Vec<f64>,
+    ) -> PyResult<Bound<'py, PyArray2<bool>>> {
+        let shells = self.inner.probability_shells(&q).map_err(to_py)?;
+        let n = self.inner.mining_probability.len();
+        let array = PyArray1::from_vec(py, shells.concat()).reshape([q.len(), n])?;
+        array.getattr("flags")?.setattr("writeable", false)?;
+        Ok(array)
+    }
+
+    fn to_table<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        table_to_py(py, self.inner.to_table())
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        self.inner.to_json().map_err(to_py)
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Self> {
+        RealisationPits::from_json(json_str)
+            .map(|inner| Self { inner })
+            .map_err(to_py)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RealisationPits({} realisations, {} blocks mined in at least one)",
+            self.inner.pits.len(),
+            self.inner
+                .mining_probability
+                .iter()
+                .filter(|&&p| p > 0.0)
+                .count()
+        )
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (graph, weights, *, rule = "race"))]
 fn _pseudoflow_max_closure<'py>(
@@ -353,8 +437,96 @@ fn _solve_nested_shells(
     Ok(PyNestedShellsResult { inner })
 }
 
+#[pyfunction]
+#[pyo3(signature = (grid_args, graph, econ, density, grades, n_scenarios, revenue_factor = 1.0, rule = "race", probabilities = None))]
+fn _solve_realisation_pits(
+    py: Python,
+    grid_args: GridArgs,
+    graph: PyRef<PyPrecedenceGraph>,
+    econ: PyRef<PyEconomicModel>,
+    density: PyReadonlyArray1<f64>,
+    grades: BTreeMap<String, PyReadonlyArray1<f64>>,
+    n_scenarios: usize,
+    revenue_factor: f64,
+    rule: &str,
+    probabilities: Option<PyReadonlyArray1<f64>>,
+) -> PyResult<PyRealisationPits> {
+    let grid = grid(grid_args)?;
+    let sel = SelectionRule::parse(rule).map_err(to_py)?;
+    let owned = owned_grades(&grades)?;
+    let attrs = ScenarioAttributes {
+        density: density.as_slice()?,
+        grades: &owned,
+        n_scenarios,
+        probabilities: match &probabilities {
+            Some(p) => Some(p.as_slice()?),
+            None => None,
+        },
+    };
+    let (g, model) = (&graph.inner, &econ.inner);
+    let inner = py
+        .detach(|| solve_realisation_pits(&grid, g, model, &attrs, revenue_factor, sel))
+        .map_err(to_py)?;
+    Ok(PyRealisationPits { inner })
+}
+
+#[pyfunction]
+#[pyo3(signature = (grid_args, econ, density, grades, sets, n_scenarios, quantiles, revenue_factor = 1.0, probabilities = None))]
+fn _shell_risk_profile<'py>(
+    py: Python<'py>,
+    grid_args: GridArgs,
+    econ: PyRef<PyEconomicModel>,
+    density: PyReadonlyArray1<f64>,
+    grades: BTreeMap<String, PyReadonlyArray1<f64>>,
+    sets: PyReadonlyArray2<bool>,
+    n_scenarios: usize,
+    quantiles: PyReadonlyArray1<f64>,
+    revenue_factor: f64,
+    probabilities: Option<PyReadonlyArray1<f64>>,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let grid = grid(grid_args)?;
+    let owned = owned_grades(&grades)?;
+    let attrs = ScenarioAttributes {
+        density: density.as_slice()?,
+        grades: &owned,
+        n_scenarios,
+        probabilities: match &probabilities {
+            Some(p) => Some(p.as_slice()?),
+            None => None,
+        },
+    };
+    let n = grid.n_blocks();
+    if sets.as_array().ncols() != n {
+        return Err(invalid(format!(
+            "sets have {} columns; the block model has {n} blocks",
+            sets.as_array().ncols()
+        )));
+    }
+    let flat = sets.as_slice()?;
+    let rows: Vec<&[bool]> = if n == 0 {
+        Vec::new()
+    } else {
+        flat.chunks(n).collect()
+    };
+    let qs = quantiles.as_slice()?;
+    let model = &econ.inner;
+    let res = py
+        .detach(|| evaluate_set_risk(&grid, model, &attrs, &rows, revenue_factor, qs))
+        .map_err(to_py)?;
+    PyTuple::new(
+        py,
+        [
+            table_to_py(py, res.summary)?,
+            table_to_py(py, res.by_realisation)?,
+        ],
+    )
+}
+
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PySolveRecord>()?;
+    m.add_class::<PyRealisationPits>()?;
+    m.add_function(wrap_pyfunction!(_solve_realisation_pits, m)?)?;
+    m.add_function(wrap_pyfunction!(_shell_risk_profile, m)?)?;
     m.add_class::<PyPitResult>()?;
     m.add_class::<PyNestedShellsResult>()?;
     m.add_function(wrap_pyfunction!(_pseudoflow_max_closure, m)?)?;

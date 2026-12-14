@@ -4,7 +4,10 @@ The deposit is a 24 x 24 x 10 grid of 10 m blocks routed across waste, leach,
 and mill destinations. Warm-started pseudoflow evaluates 13 revenue factors
 from 0.40 to 1.30 and checks the mass and metal balance across the shell slices.
 The last part values every block over 16 grade realisations, each sent to its best
-destination realisation by realisation, and solves the expected-value pit and shells.
+destination realisation by realisation, and solves the expected-value pit and shells. It then
+solves one pit per realisation, draws probability shells from the mining probability of each
+block, and reports how the value of those shells and of the expected-value pit spreads over the
+realisations.
 """
 
 import mineplanning as mp
@@ -127,3 +130,34 @@ assert np.all(ev.value >= etype.value - 1e-9)
 assert np.isclose(ev_pit.total_value, ev.value[ev_pit.mask].sum(), rtol=1e-12)
 for a, b in zip(ev_shells.shells, ev_shells.shells[1:]):
     assert graph.is_closed(a.mask) and np.all(a.mask <= b.mask)
+
+# Pit risk: one ultimate pit per realisation, the probability that each block is mined, and
+# probability shells P_q (blocks mined in at least a share q of the realisations).
+risk = mp.solve_realisation_pits(model, graph, econ, grades={"cu": sims})
+sizes = [int(p.mask.sum()) for p in risk.pits]
+print(f"realisation pits: {min(sizes)} to {max(sizes)} blocks")
+qs = [0.2, 0.5, 0.8]
+p_shells = risk.probability_shells(qs)
+summary, per_real = mp.shell_risk_profile(
+    model, econ, np.vstack([p_shells, ev_pit.mask]), grades={"cu": sims}
+)
+for k, name in enumerate([f"P{int(q * 100)}" for q in qs] + ["EV pit"]):
+    print(
+        f"{name:6s}: {int(summary['blocks'][k]):4d} blocks, value mean=${summary['value_mean'][k]:,.0f}, "
+        f"P10=${summary['value_p10'][k]:,.0f}, P90=${summary['value_p90'][k]:,.0f}"
+    )
+
+# Each P_q is a closure with no repair, the shells nest, none beats the EV pit on expected value,
+# and the mean over realisations of a shell's tonnes, metal and value equals its total on the
+# expected block values.
+masks = np.array([p.mask for p in risk.pits])
+assert np.allclose(risk.mining_probability, masks.mean(axis=0), rtol=0, atol=1e-12)
+for j, shell in enumerate(p_shells):
+    assert graph.is_closed(shell)
+    assert ev.value[shell].sum() <= ev_pit.total_value + 1e-6
+    if j:
+        assert not (shell & ~p_shells[j - 1]).any()
+sets = np.vstack([p_shells, ev_pit.mask])
+for col, field in [("total_tonnes", ev.tonnes), ("contained_metal", ev.contained_metal), ("value", ev.value)]:
+    assert np.allclose(summary[f"{col}_mean"], sets.astype(float) @ field, rtol=1e-11)
+assert np.isclose(summary["value_mean"][-1], ev_pit.total_value, rtol=1e-11)

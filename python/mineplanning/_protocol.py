@@ -445,6 +445,170 @@ def solve_nested_shells(
     )
 
 
+def solve_realisation_pits(
+    model: Any,
+    graph: _ext.PrecedenceGraph,
+    econ: _ext.EconomicModel,
+    density: Any = "density",
+    grades: Mapping[str, Any] | None = None,
+    *,
+    revenue_factor: float = 1.0,
+    rule: str = "race",
+    probabilities: Any = None,
+) -> _ext.RealisationPits:
+    """Solve one ultimate pit per grade realisation and count how often each block is mined.
+
+    Realisation ``s`` values every block at its best destination with the attributes of
+    that realisation alone, and pseudoflow returns the smallest maximum closure on those
+    values. The mining probability of block ``i`` is ``sum_s p_s [i in pit_s]``. Use
+    :meth:`RealisationPits.probability_shells` for the probability shells ``P_q`` and
+    :func:`shell_risk_profile` for the spread of any shell's totals over the realisations.
+
+    Parameters
+    ----------
+    model
+        As in :func:`solve_ultimate_pit`.
+    graph
+        Precedence graph over the blocks of ``model``.
+    econ
+        Economic model with waste and process destinations.
+    density
+        Column name or array in t/m3, shape ``(N,)`` or ``(N, S)``. Zero or NaN marks air.
+    grades
+        Grade arrays keyed by each process destination's ``grade_attr``, shape
+        ``(N,)`` or ``(N, S)``. A missing key reads the column of that name from
+        ``model``. With no ``(N, S)`` array there is one realisation.
+    revenue_factor
+        Positive factor multiplying process destination revenues.
+    rule
+        Active-root selection rule: ``"race"``, ``"highest_label"``, or
+        ``"lowest_label"``.
+    probabilities
+        As in :func:`evaluate_economics`.
+
+    Returns
+    -------
+    RealisationPits
+        ``pits`` (one ``PitResult`` per realisation), ``probabilities``, and
+        ``mining_probability`` per block.
+
+    Raises
+    ------
+    InvalidInput
+        On a shape mismatch, bad probabilities, or a bad grade or density in a realisation
+        (the message names the realisation).
+
+    Examples
+    --------
+    >>> risk = mp.solve_realisation_pits(model, graph, econ, grades={"cu": cu_sims})  # doctest: +SKIP
+    >>> p50 = risk.probability_shells([0.5])[0]  # doctest: +SKIP
+    """
+    grid, rho, cols, n_s, probs = _model_scenario_inputs(
+        model, econ, density, grades, probabilities, "solve_realisation_pits"
+    )
+    return _ext._solve_realisation_pits(
+        grid,
+        graph,
+        econ,
+        rho,
+        cols,
+        n_s or 1,
+        revenue_factor=float(revenue_factor),
+        rule=rule,
+        probabilities=probs,
+    )
+
+
+def shell_risk_profile(
+    model: Any,
+    econ: _ext.EconomicModel,
+    sets: Any,
+    *,
+    density: Any = "density",
+    grades: Mapping[str, Any] | None = None,
+    revenue_factor: float = 1.0,
+    probabilities: Any = None,
+    quantiles: Any = (0.1, 0.5, 0.9),
+) -> tuple[Table, Table]:
+    """Total each block set in every realisation and summarise the spread.
+
+    Each realisation routes every block to its best destination with its own attributes.
+    The mean of a set's totals over the realisations equals its total on the
+    expected-value block weights of :func:`evaluate_economics`, so the mean value of a
+    shell is the value an expected-value plan gives it.
+
+    Parameters
+    ----------
+    model
+        As in :func:`solve_ultimate_pit`.
+    econ
+        Economic model that routes and values the blocks.
+    sets
+        The block sets: a :class:`NestedShellsResult` (one set per shell), a boolean mask
+        of shape ``(N,)``, or a boolean array of shape ``(K, N)`` such as the output of
+        :meth:`RealisationPits.probability_shells`. For a shell increment pass
+        ``outer & ~inner``.
+    density, grades, probabilities
+        As in :func:`solve_realisation_pits`.
+    revenue_factor
+        Factor at which blocks are valued.
+    quantiles
+        Strictly increasing levels in ``[0, 1]``. The quantile at level ``q`` is the
+        smallest total whose cumulative realisation probability reaches ``q`` (NumPy's
+        ``inverted_cdf`` method when the realisations are equally likely).
+
+    Returns
+    -------
+    tuple[Table, Table]
+        ``(summary, by_realisation)``. ``summary`` has one row per set: ``set``,
+        ``blocks``, and for each of ``total_tonnes``, ``ore_tonnes``,
+        ``contained_metal``, ``recovered_metal`` and ``value`` the columns
+        ``<total>_mean`` (probability-weighted), ``<total>_min``, ``<total>_max`` and
+        one ``<total>_p<percent>`` per quantile, for example ``value_p10``. Minimum,
+        maximum and quantiles skip realisations of zero probability.
+        ``by_realisation`` has one row per set and realisation: ``set``,
+        ``realisation``, ``probability`` and the five totals.
+
+    Raises
+    ------
+    InvalidInput
+        On a set that is not boolean or has the wrong length, bad quantiles, or the
+        errors of :func:`solve_realisation_pits`.
+
+    Examples
+    --------
+    >>> summary, per_real = mp.shell_risk_profile(model, econ, shells, grades={"cu": cu_sims})  # doctest: +SKIP
+    >>> summary["value_p10"]  # doctest: +SKIP
+    """
+    grid, rho, cols, n_s, probs = _model_scenario_inputs(
+        model, econ, density, grades, probabilities, "shell_risk_profile"
+    )
+    if isinstance(sets, _ext.NestedShellsResult):
+        masks = np.stack([s.mask for s in sets.shells])
+    else:
+        masks = np.asarray(sets)
+        if masks.ndim == 1:
+            masks = masks[None, :]
+    if masks.dtype != np.bool_ or masks.ndim != 2:
+        raise InvalidInput(
+            f"sets must be boolean masks of shape (N,) or (K, N); got {masks.dtype} {masks.shape}"
+        )
+    qs = floats(np.atleast_1d(np.asarray(quantiles)), "quantiles")
+    if qs.ndim != 1:
+        raise InvalidInput(f"quantiles must be 1D; got shape {qs.shape}")
+    return _ext._shell_risk_profile(
+        grid,
+        econ,
+        rho,
+        cols,
+        np.ascontiguousarray(masks),
+        n_s or 1,
+        qs,
+        revenue_factor=float(revenue_factor),
+        probabilities=probs,
+    )
+
+
 def select_pushbacks(
     model: Any,
     graph: _ext.PrecedenceGraph,

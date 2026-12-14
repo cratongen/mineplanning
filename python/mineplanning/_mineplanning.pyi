@@ -353,6 +353,19 @@ class NestedShellsResult:
     @staticmethod
     def from_json(json_str: str) -> NestedShellsResult: ...
 
+class RealisationPits:
+    @property
+    def probabilities(self) -> NDArray[np.float64]: ...
+    @property
+    def pits(self) -> tuple[PitResult, ...]: ...
+    @property
+    def mining_probability(self) -> NDArray[np.float64]: ...
+    def probability_shells(self, q: Sequence[float] | NDArray[np.float64]) -> NDArray[np.bool_]: ...
+    def to_table(self) -> Table: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> RealisationPits: ...
+
 def pseudoflow_max_closure(
     graph: PrecedenceGraph,
     weights: NDArray[np.float64],
@@ -382,6 +395,28 @@ def solve_nested_shells(
     rule: Literal["race", "highest_label", "lowest_label"] = "race",
     probabilities: NDArray[np.float64] | Sequence[float] | None = None,
 ) -> NestedShellsResult: ...
+def solve_realisation_pits(
+    model: Any,
+    graph: PrecedenceGraph,
+    econ: EconomicModel,
+    density: NDArray[np.float64] | str = "density",
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
+    *,
+    revenue_factor: float = 1.0,
+    rule: Literal["race", "highest_label", "lowest_label"] = "race",
+    probabilities: NDArray[np.float64] | Sequence[float] | None = None,
+) -> RealisationPits: ...
+def shell_risk_profile(
+    model: Any,
+    econ: EconomicModel,
+    sets: NestedShellsResult | NDArray[np.bool_],
+    *,
+    density: NDArray[np.float64] | str = "density",
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
+    revenue_factor: float = 1.0,
+    probabilities: NDArray[np.float64] | Sequence[float] | None = None,
+    quantiles: Sequence[float] | NDArray[np.float64] = (0.1, 0.5, 0.9),
+) -> tuple[Table, Table]: ...
 def _evaluate_economics(
     grid_args: tuple[Any, ...],
     econ: EconomicModel,
@@ -449,6 +484,28 @@ def _solve_nested_shells(
     n_scenarios: int | None = None,
     probabilities: NDArray[np.float64] | None = None,
 ) -> NestedShellsResult: ...
+def _solve_realisation_pits(
+    grid_args: tuple[Any, ...],
+    graph: PrecedenceGraph,
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    grades: Mapping[str, NDArray[np.float64]],
+    n_scenarios: int,
+    revenue_factor: float = 1.0,
+    rule: Literal["race", "highest_label", "lowest_label"] = "race",
+    probabilities: NDArray[np.float64] | None = None,
+) -> RealisationPits: ...
+def _shell_risk_profile(
+    grid_args: tuple[Any, ...],
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    grades: Mapping[str, NDArray[np.float64]],
+    sets: NDArray[np.bool_],
+    n_scenarios: int,
+    quantiles: NDArray[np.float64],
+    revenue_factor: float = 1.0,
+    probabilities: NDArray[np.float64] | None = None,
+) -> tuple[Table, Table]: ...
 
 class PushbackRules:
     def __init__(

@@ -367,3 +367,112 @@ def test_expected_value_pit_over_realisations():
         mp.evaluate_economics(model, econ, density, {"cu": cu[:, :3]})
     with pytest.raises(mp.InvalidInput):
         mp.evaluate_economics(model, econ, probabilities=[1.0])
+
+
+def test_realisation_pits_probability_shells_and_shell_risk():
+    nx, ny, nz, s = 8, 8, 5, 10
+    n = nx * ny * nz
+    rng = np.random.default_rng(202612_14)
+    iz = np.arange(n) // (nx * ny)
+    ix, iy = np.arange(n) % nx, (np.arange(n) // nx) % ny
+    trend = np.exp(-(((ix - 3.5) / 2.5) ** 2 + ((iy - 3.5) / 2.5) ** 2)) * (1.0 + 0.2 * (nz - 1 - iz))
+    cu = trend[:, None] * rng.lognormal(mean=-0.3, sigma=0.7, size=(n, s))
+    density = np.full(n, 2.7)
+    probs = rng.uniform(0.5, 1.5, s)
+    probs /= probs.sum()
+    model = Blocks((nx, ny, nz), columns={"domain": np.ones(n, np.int32), "density": density})
+    graph = mp.build_slope_precedence(model, mp.SlopeSectorTable([row(1, 0.0, 45.0)]), max_bench_span=3)
+    econ = multi_dest_economics()
+    kw = {"grades": {"cu": cu}, "probabilities": probs}
+
+    risk = mp.solve_realisation_pits(model, graph, econ, **kw)
+    assert len(risk.pits) == s and np.array_equal(risk.probabilities, probs)
+    masks = np.array([p.mask for p in risk.pits])
+    for k, pit in enumerate(risk.pits):
+        val = mp.evaluate_economics(model, econ, density, {"cu": cu[:, k]})
+        assert np.array_equal(pit.mask, dinic_minimal_closure(graph, val.value))
+        assert pit.total_value == pytest.approx(float(val.value[pit.mask].sum()), rel=1e-12)
+    np.testing.assert_allclose(risk.mining_probability, probs @ masks, rtol=0, atol=1e-12)
+    assert ((risk.mining_probability > 0) & (risk.mining_probability < 1 - 1e-9)).any()
+
+    # P_q is a closure with no repair, nests in q, and is worth at most the EV pit.
+    qs = np.round(np.arange(0.05, 1.0001, 0.05), 2)
+    shells = risk.probability_shells(qs)
+    assert shells.shape == (len(qs), n) and not shells.flags.writeable
+    ev = mp.evaluate_economics(model, econ, density, **kw)
+    ev_pit = mp.solve_ultimate_pit(model, graph, econ, density, **kw)
+    for j, shell in enumerate(shells):
+        assert graph.is_closed(shell)
+        assert np.array_equal(shell, risk.mining_probability >= qs[j] - 1e-9)
+        assert ev.value[shell].sum() <= ev_pit.total_value + 1e-9 * abs(ev_pit.total_value)
+        if j:
+            assert not (shell & ~shells[j - 1]).any()
+    assert np.array_equal(risk.probability_shells([1e-6])[0], masks.any(axis=0))
+    assert np.array_equal(shells[-1], masks.all(axis=0))
+    assert len({int(m.sum()) for m in shells}) >= 3
+
+    # Per-realisation totals; their weighted mean is the total on the expected block values.
+    sets = np.vstack([shells, ev_pit.mask])
+    quantiles = [0.0, 0.1, 0.5, 0.9, 1.0]
+    summary, per = mp.shell_risk_profile(model, econ, sets, quantiles=quantiles, density=density, **kw)
+    assert len(summary) == len(sets) and len(per) == len(sets) * s
+    assert np.array_equal(summary["blocks"], sets.sum(axis=1))
+    for name, field in [
+        ("total_tonnes", ev.tonnes),
+        ("ore_tonnes", ev.ore_tonnes),
+        ("contained_metal", ev.contained_metal),
+        ("recovered_metal", ev.recovered_metal),
+        ("value", ev.value),
+    ]:
+        want = sets.astype(float) @ field
+        np.testing.assert_allclose(summary[f"{name}_mean"], want, rtol=1e-11, atol=1e-6)
+        x = np.asarray(per[name]).reshape(len(sets), s)
+        np.testing.assert_allclose(x @ probs, want, rtol=1e-11, atol=1e-6)
+        assert np.array_equal(summary[f"{name}_min"], x.min(axis=1))
+        assert np.array_equal(summary[f"{name}_max"], x.max(axis=1))
+        for q in quantiles:
+            order = np.argsort(x, axis=1, kind="stable")
+            cum = np.cumsum(probs[order], axis=1)
+            pick = np.argmax(cum >= q - 1e-9, axis=1)
+            oracle = np.take_along_axis(x, order, axis=1)[np.arange(len(sets)), pick]
+            assert np.array_equal(summary[f"{name}_p{q * 100:g}"], oracle)
+    np.testing.assert_allclose(per["probability"], np.tile(probs, len(sets)))
+    for k in (0, s - 1):
+        val = mp.evaluate_economics(model, econ, density, {"cu": cu[:, k]})
+        np.testing.assert_allclose(
+            np.asarray(per["contained_metal"]).reshape(len(sets), s)[:, k],
+            sets.astype(float) @ val.contained_metal,
+            rtol=1e-12,
+        )
+    assert summary["value_mean"][-1] == pytest.approx(ev_pit.total_value, rel=1e-11)
+
+    # Equally likely realisations: the quantiles are NumPy's inverted_cdf.
+    nested = mp.solve_nested_shells(model, graph, econ, grades={"cu": cu}, revenue_factors=[0.6, 0.8, 1.0])
+    summary, per = mp.shell_risk_profile(model, econ, nested, grades={"cu": cu})
+    x = np.asarray(per["value"]).reshape(3, s)
+    for q in (0.1, 0.5, 0.9):
+        assert np.array_equal(
+            summary[f"value_p{q * 100:g}"], np.quantile(x, q, axis=1, method="inverted_cdf")
+        )
+    inc = nested.shells[2].mask & ~nested.shells[1].mask
+    one, _ = mp.shell_risk_profile(model, econ, inc, grades={"cu": cu})
+    assert one["value_mean"][0] == pytest.approx(
+        summary["value_mean"][2] - summary["value_mean"][1], abs=1e-6
+    )
+
+    assert type(risk).from_json(risk.to_json()) == risk
+    assert pickle.loads(pickle.dumps(risk)) == risk
+    assert len(risk.to_table()) == s
+    for bad in ([0.0], [1.2]):
+        with pytest.raises(mp.InvalidInput):
+            risk.probability_shells(bad)
+    for bad_sets in (sets.astype(int), sets[:, :-1], np.zeros((0, n), bool)):
+        with pytest.raises(mp.InvalidInput):
+            mp.shell_risk_profile(model, econ, bad_sets, **kw)
+    for bad_q in ([0.5, 0.5], [0.9, 0.1], [1.5]):
+        with pytest.raises(mp.InvalidInput):
+            mp.shell_risk_profile(model, econ, sets, quantiles=bad_q, **kw)
+    with pytest.raises(mp.InvalidInput, match="realisation 3"):
+        bad_cu = cu.copy()
+        bad_cu[7, 3] = -1.0
+        mp.solve_realisation_pits(model, graph, econ, grades={"cu": bad_cu})

@@ -66,6 +66,28 @@ still rise with $\lambda$, so expected-value shells nest. `destination_idx` repo
 the destination with the largest probability mass, and tonnes, ore tonnes and metal
 are probability-weighted means.
 
+## Pit risk over realisations
+
+The expected-value pit answers one question. The risk tools ask how much a pit, a shell or
+a shell increment changes from one realisation to the next (Godoy, AASMP ch. 7; Robins,
+AASMP ch. 29).
+
+`solve_realisation_pits` values the blocks of each realisation on its own and solves one
+maximum closure per realisation. It returns the `S` pits and the mining probability of
+each block, $p_i = \sum_s p_s [i \in \text{pit}_s]$. `probability_shells(q)` returns the
+probability shells $P_q = \{i : p_i \ge q\}$. Each realisation pit holds the predecessors
+of every block it mines, so a predecessor's probability is never lower than its
+successor's. Every $P_q$ is then a closure of the slope precedence with no repair, and a
+larger $q$ gives a smaller shell. $P_q$ optimizes neither expected value nor risk: its
+expected value is at most the value of the expected-value pit, and its mean value can go
+down and up again as $q$ grows.
+
+`shell_risk_profile` totals tonnes, ore tonnes, contained and recovered metal, and value
+of any block set in every realisation: a `NestedShellsResult`, the probability shells, or a
+shell increment `outer & ~inner`. It returns a summary table with the mean, minimum,
+maximum and quantiles of each total, and a table with one row per set and realisation.
+The mean of a set's totals equals its total on the expected-value block weights.
+
 ## Example
 
 A 16 x 16 x 6 model with one copper body, valued at a revenue factor of 1:
@@ -126,6 +148,30 @@ print(
 ('shell', 'revenue_factor', 'blocks', 'total_tonnes', 'ore_tonnes', 'waste_tonnes', 'strip_ratio', 'total_value')
 blocks per shell: [364, 556, 796, 956]
 nested: True, last shell equals the ultimate pit: True
+```
+
+Sixteen seeded grade realisations around the same body, one pit each, and the value spread
+of the shells $P_{50}$ and $P_{90}$ and of the expected-value pit:
+
+```python
+rng = np.random.default_rng(7)
+sims = cu[:, None] * rng.lognormal(mean=-0.125, sigma=0.5, size=(cu.size, 16))
+risk = mp.solve_realisation_pits(model, graph, econ, grades={"cu": sims})
+ev_pit = mp.solve_ultimate_pit(model, graph, econ, grades={"cu": sims})
+p_shells = risk.probability_shells([0.5, 0.9])
+summary, per_real = mp.shell_risk_profile(model, econ, np.vstack([p_shells, ev_pit.mask]), grades={"cu": sims})
+sizes = [int(p.mask.sum()) for p in risk.pits]
+print(f"realisation pits: {min(sizes)} to {max(sizes)} blocks")
+print("blocks:", summary["blocks"].tolist(), "closed:", all(graph.is_closed(m) for m in p_shells))
+print("mean value:", [f"{v:,.0f}" for v in summary["value_mean"]])
+print("P10 value: ", [f"{v:,.0f}" for v in summary["value_p10"]])
+```
+
+```text
+realisation pits: 824 to 988 blocks
+blocks: [940, 771, 971] closed: True
+mean value: ['33,379,289', '33,090,487', '33,443,151']
+P10 value:  ['31,117,560', '30,865,794', '31,135,157']
 ```
 
 The full script, with its checks and printed output, is on the [Pseudoflow pit and shells](../examples/03-pseudoflow-pit-and-shells.md) example page.

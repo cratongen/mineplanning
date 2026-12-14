@@ -5,6 +5,7 @@ pub mod morphology;
 pub mod precedence;
 pub mod pushbacks;
 pub mod reserves;
+pub mod risk;
 pub mod shells;
 pub mod upit;
 
@@ -14,6 +15,7 @@ pub use pushbacks::{
     evaluate_phase_reserves, select_pushbacks,
 };
 pub use reserves::{PitReserves, evaluate_pit_reserves};
+pub use risk::{RealisationPits, SetRiskProfile, evaluate_set_risk, solve_realisation_pits};
 pub use shells::{
     DEFAULT_REVENUE_FACTORS, NestedShellsResult, default_revenue_factors, solve_nested_shells,
     solve_nested_shells_expected,
