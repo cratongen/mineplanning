@@ -19,3 +19,6 @@ under topography: 5 benches, 627,263 m3 below the ground
 DesignedDump(5 lifts, volume_m3=1208760.0, stop="setback_closes")
 DesignedDump(4 lifts, volume_m3=86091.9, stop="apex")
 draped dump surface: Mesh(66058 vertices, 131786 triangles), 86,088 m3
+road across the crest: 1 piece inside (287.3 m), 2 outside
+loop cut: 6 vertices -> [[0.0, 0.0], [40.0, 0.0], [40.0, -20.0], [100.0, -20.0]]
+smoothed edge: 25 vertices, shortest step 2.37 m

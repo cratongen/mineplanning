@@ -1810,6 +1810,253 @@ pub fn simplify_dp(pts: &[P2], tol: f64, closed: bool) -> Vec<P2> {
         .collect()
 }
 
+/// Parameters `(t, u)` where the lines through `a -> b` and `c -> d` meet, or
+/// `None` when the segments are parallel.
+fn line_hit(a: P2, b: P2, c: P2, d: P2) -> Option<(f64, f64)> {
+    let (ab, cd, ca) = (sub(b, a), sub(d, c), sub(c, a));
+    let den = cross(ab, cd);
+    if den.abs() <= 1e-12 * norm(ab) * norm(cd) {
+        return None;
+    }
+    Some((cross(ca, cd) / den, cross(ca, ab) / den))
+}
+
+/// Pieces of the open path `path` inside (`keep_inside`) or outside `region`
+/// under the `NonZero` rule, in path order. The boundary counts as inside, so a
+/// stretch along a ring edge is kept as inside. Each piece starts and ends on a
+/// boundary crossing or a path end and keeps the path vertices between.
+pub fn clip_open(path: &[P2], region: &[Ring], keep_inside: bool) -> Vec<Vec<P2>> {
+    let mut p: Vec<P2> = Vec::with_capacity(path.len());
+    for &q in path {
+        if p.last() != Some(&q) {
+            p.push(q);
+        }
+    }
+    let mut all = p.clone();
+    all.extend(region.iter().flatten());
+    let Some(b) = bbox(&[all]) else {
+        return Vec::new();
+    };
+    if p.len() < 2 {
+        return Vec::new();
+    }
+    // Extent-relative length tolerance for collinear stretches and boundary hits.
+    let eps = 1e-12 * (b[2] - b[0]).max(b[3] - b[1]);
+    // Breakpoints along the path: the vertices plus every boundary crossing.
+    let mut bp: Vec<(P2, bool)> = vec![(p[0], true)];
+    for w in p.windows(2) {
+        let (a, e) = (w[0], w[1]);
+        let ab = sub(e, a);
+        let l = norm(ab);
+        let mut ts: Vec<f64> = Vec::new();
+        for ring in region {
+            let n = ring.len();
+            for k in 0..n {
+                let (c, d) = (ring[k], ring[(k + 1) % n]);
+                match line_hit(a, e, c, d) {
+                    Some((t, u)) => {
+                        if t > 0.0 && t < 1.0 && (-1e-12..=1.0 + 1e-12).contains(&u) {
+                            ts.push(t);
+                        }
+                    }
+                    // A collinear ring edge splits the segment at its end points.
+                    None if (cross(ab, sub(c, a)) / l).abs() <= eps => {
+                        for q in [c, d] {
+                            let t = dot(sub(q, a), ab) / (l * l);
+                            if t > 0.0 && t < 1.0 {
+                                ts.push(t);
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        ts.sort_by(f64::total_cmp);
+        let mut last = 0.0;
+        for t in ts {
+            if (t - last) * l > eps && (1.0 - t) * l > eps {
+                bp.push((add(a, scale(ab, t)), false));
+                last = t;
+            }
+        }
+        bp.push((e, true));
+    }
+    let kept: Vec<bool> = bp
+        .windows(2)
+        .map(|w| {
+            let m = scale(add(w[0].0, w[1].0), 0.5);
+            let inside = winding(m, region) != 0 || boundary_distance(m, region) <= eps;
+            inside == keep_inside
+        })
+        .collect();
+    let mut pieces = Vec::new();
+    let mut cur: Vec<P2> = Vec::new();
+    for (k, &keep) in kept.iter().enumerate() {
+        if !keep {
+            continue;
+        }
+        if cur.is_empty() {
+            cur.push(bp[k].0);
+        }
+        let (q, vertex) = bp[k + 1];
+        let ends = !kept.get(k + 1).copied().unwrap_or(false);
+        if vertex || ends {
+            cur.push(q);
+        }
+        if ends {
+            pieces.push(std::mem::take(&mut cur));
+        }
+    }
+    pieces
+}
+
+/// Cuts the loops of an open string at its self-crossings. Walking from the start,
+/// the path jumps at the first point where it meets a later segment and goes on
+/// along that segment, so the start, the end, and the start-to-end order survive
+/// and each crossing becomes a vertex. Collinear overlaps are not crossings (spike
+/// removal handles a string that folds back on itself).
+pub fn remove_open_crossings(pts: &[P2]) -> Vec<P2> {
+    let mut p = pts.to_vec();
+    let mut i = 0;
+    // Segment i is p[i] -> p[i + 1]; a later segment j >= i + 2 needs j + 1 < n.
+    while i + 4 <= p.len() {
+        let n = p.len();
+        let mut best: Option<(f64, usize)> = None;
+        for j in i + 2..n - 1 {
+            let Some((t, u)) = line_hit(p[i], p[i + 1], p[j], p[j + 1]) else {
+                continue;
+            };
+            // u < 1: a hit on the end vertex of segment j is the start of j + 1, and
+            // the string's own end lying on segment i is not a crossing.
+            if (-1e-12..=1.0 + 1e-12).contains(&t)
+                && (-1e-12..1.0 - 1e-12).contains(&u)
+                && best.is_none_or(|(bt, _)| t < bt)
+            {
+                best = Some((t, j));
+            }
+        }
+        if let Some((t, j)) = best {
+            let x = add(p[i], scale(sub(p[i + 1], p[i]), t.clamp(0.0, 1.0)));
+            let mut next: Vec<P2> = p[..=i].to_vec();
+            if x != p[i] && x != p[j + 1] {
+                next.push(x);
+            }
+            next.extend_from_slice(&p[j + 1..]);
+            p = next;
+        }
+        i += 1;
+    }
+    p
+}
+
+/// First proper crossing of two non-adjacent segments of a string (closed rings
+/// include the closing segment), if any.
+pub fn self_crossing(pts: &[P2], closed: bool) -> Option<P2> {
+    let n = pts.len();
+    let segs = if closed { n } else { n.saturating_sub(1) };
+    for i in 0..segs {
+        for j in i + 2..segs {
+            if closed && i == 0 && j == n - 1 {
+                continue;
+            }
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            let (c, d) = (pts[j], pts[(j + 1) % n]);
+            if let Some((t, u)) = line_hit(a, b, c, d)
+                && t > 1e-12
+                && t < 1.0 - 1e-12
+                && u > 1e-12
+                && u < 1.0 - 1e-12
+            {
+                return Some(add(a, scale(sub(b, a), t)));
+            }
+        }
+    }
+    None
+}
+
+/// Centred uniform cubic B-spline of the control polygon `pts` with `steps`
+/// samples per span. Span `w` runs between the knots at vertices `w` and
+/// `w + 1` over the window `w - 1 .. w + 2`, so the curve is not shifted along
+/// the string. An open string reflects a phantom control point past each end
+/// (`2 p0 - p1`), which puts the curve's ends on the end vertices; a closed ring
+/// wraps. Each span samples `t` in `[0, 1)` and only the last open span adds
+/// `t = 1`, so neighbouring spans share no sample.
+pub fn smooth_bspline(pts: &[P2], steps: usize, closed: bool) -> Vec<P2> {
+    let n = pts.len();
+    if steps == 0 || n < if closed { 3 } else { 2 } {
+        return pts.to_vec();
+    }
+    let ctrl = |k: isize| -> P2 {
+        if closed {
+            pts[k.rem_euclid(n as isize) as usize]
+        } else if k < 0 {
+            sub(scale(pts[0], 2.0), pts[1])
+        } else if k as usize >= n {
+            sub(scale(pts[n - 1], 2.0), pts[n - 2])
+        } else {
+            pts[k as usize]
+        }
+    };
+    let spans = if closed { n } else { n - 1 };
+    let mut out = Vec::with_capacity(spans * steps + 1);
+    for w in 0..spans as isize {
+        let c = [ctrl(w - 1), ctrl(w), ctrl(w + 1), ctrl(w + 2)];
+        let last = !closed && w as usize == spans - 1;
+        for s in 0..steps + usize::from(last) {
+            let t = s as f64 / steps as f64;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let wts = [
+                (1.0 - t).powi(3) / 6.0,
+                (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+                (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+                t3 / 6.0,
+            ];
+            let mut q = [0.0; 2];
+            for (cp, wt) in c.iter().zip(wts) {
+                q = add(q, scale(*cp, wt));
+            }
+            out.push(q);
+        }
+    }
+    if !closed {
+        // The reflected phantoms make the end samples the end vertices; pin them
+        // exactly against rounding.
+        out[0] = pts[0];
+        *out.last_mut().unwrap() = pts[n - 1];
+    }
+    out
+}
+
+/// Chaikin corner cutting: each round replaces every segment by its points at 1/4
+/// and 3/4. An open string keeps its end vertices; a closed ring wraps.
+pub fn smooth_chaikin(pts: &[P2], rounds: usize, closed: bool) -> Vec<P2> {
+    let mut v = pts.to_vec();
+    if v.len() < if closed { 3 } else { 2 } {
+        return v;
+    }
+    for _ in 0..rounds {
+        let n = v.len();
+        let segs = if closed { n } else { n - 1 };
+        let mut out = Vec::with_capacity(2 * n + 2);
+        if !closed {
+            out.push(v[0]);
+        }
+        for i in 0..segs {
+            let (a, b) = (v[i], v[(i + 1) % n]);
+            let ab = sub(b, a);
+            out.push(add(a, scale(ab, 0.25)));
+            out.push(add(a, scale(ab, 0.75)));
+        }
+        if !closed {
+            out.push(v[n - 1]);
+        }
+        v = out;
+    }
+    v
+}
+
 /// Bench index of elevation `z` above origin `z0` for bench height `h`, inclusive
 /// at the lower bench boundary at every elevation magnitude.
 pub fn snap_bench(z: f64, z0: f64, h: f64) -> i64 {
@@ -2067,6 +2314,155 @@ mod tests {
             (tri[2], tri[0], d),
         ]);
         assert!(xor_area(&inner, &[oracle]) < 1e-6);
+    }
+
+    fn path_length(p: &[P2]) -> f64 {
+        p.windows(2).map(|w| dist(w[0], w[1])).sum()
+    }
+
+    fn assert_points(got: &[P2], want: &[P2], tol: f64) {
+        assert_eq!(got.len(), want.len(), "{got:?} vs {want:?}");
+        for (a, b) in got.iter().zip(want) {
+            assert!(dist(*a, *b) < tol, "{got:?} vs {want:?}");
+        }
+    }
+
+    #[test]
+    fn clip_open_cuts_a_segment_at_a_square_in_either_orientation() {
+        let square = rect(1.0, -1.0, 3.0, 1.0);
+        let path = [[0.0, 0.0], [4.0, 0.0]];
+        let mut cw = square.clone();
+        cw.reverse();
+        for ring in [square, cw] {
+            let inside = clip_open(&path, std::slice::from_ref(&ring), true);
+            assert_eq!(inside.len(), 1);
+            assert_points(&inside[0], &[[1.0, 0.0], [3.0, 0.0]], 1e-9);
+            let outside = clip_open(&path, &[ring], false);
+            assert_eq!(outside.len(), 2);
+            assert_points(&outside[0], &[[0.0, 0.0], [1.0, 0.0]], 1e-9);
+            assert_points(&outside[1], &[[3.0, 0.0], [4.0, 0.0]], 1e-9);
+        }
+    }
+
+    #[test]
+    fn clip_open_returns_every_piece_in_order_and_the_lengths_balance() {
+        // A U-shaped ring; the path crosses both arms, runs along the floor edge,
+        // and turns at vertices inside and outside.
+        let u = vec![
+            [0.0, 0.0],
+            [6.0, 0.0],
+            [6.0, 4.0],
+            [4.0, 4.0],
+            [4.0, 1.0],
+            [2.0, 1.0],
+            [2.0, 4.0],
+            [0.0, 4.0],
+        ];
+        let path = [
+            [-1.0, 2.0],
+            [1.0, 2.0],
+            [1.0, 3.0],
+            [7.0, 3.0],
+            [7.0, 0.0],
+            [5.0, 0.0],
+        ];
+        let region = [u];
+        let inside = clip_open(&path, &region, true);
+        let outside = clip_open(&path, &region, false);
+        assert_eq!(inside.len(), 3);
+        assert_points(
+            &inside[0],
+            &[[0.0, 2.0], [1.0, 2.0], [1.0, 3.0], [2.0, 3.0]],
+            1e-9,
+        );
+        assert_points(&inside[1], &[[4.0, 3.0], [6.0, 3.0]], 1e-9);
+        assert_points(&inside[2], &[[6.0, 0.0], [5.0, 0.0]], 1e-9);
+        assert_eq!(outside.len(), 3);
+        assert_points(&outside[0], &[[-1.0, 2.0], [0.0, 2.0]], 1e-9);
+        assert_points(&outside[1], &[[2.0, 3.0], [4.0, 3.0]], 1e-9);
+        assert_points(
+            &outside[2],
+            &[[6.0, 3.0], [7.0, 3.0], [7.0, 0.0], [6.0, 0.0]],
+            1e-9,
+        );
+        // Every metre of the path is in exactly one of the two clips.
+        let kept: f64 = inside.iter().chain(&outside).map(|p| path_length(p)).sum();
+        assert!((kept - path_length(&path)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn open_crossings_are_cut_keeping_start_to_end_through_the_crossing() {
+        let kept = remove_open_crossings(&[[0.0, 0.0], [2.0, 1.0], [0.0, 1.0], [2.0, 0.0]]);
+        assert_points(&kept, &[[0.0, 0.0], [1.0, 0.5], [2.0, 0.0]], 1e-9);
+        // Two loops; the first segment also crosses the far end of the second loop,
+        // and the walk takes the earliest hit along it.
+        let path = [
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 2.0],
+            [8.0, 2.0],
+            [8.0, -2.0],
+            [12.0, -2.0],
+            [12.0, 4.0],
+            [4.0, 4.0],
+            [4.0, -4.0],
+            [20.0, -4.0],
+        ];
+        let kept = remove_open_crossings(&path);
+        assert_points(
+            &kept,
+            &[[0.0, 0.0], [4.0, 0.0], [4.0, -4.0], [20.0, -4.0]],
+            1e-9,
+        );
+        assert!(self_crossing(&path, false).is_some());
+        assert!(self_crossing(&kept, false).is_none());
+        // A string without crossings is returned unchanged.
+        let clean = [[0.0, 0.0], [5.0, 0.0], [5.0, 5.0], [0.0, 5.0]];
+        assert_eq!(remove_open_crossings(&clean), clean.to_vec());
+        assert!(self_crossing(&clean, true).is_none());
+        assert!(self_crossing(&[[0.0, 0.0], [2.0, 2.0], [2.0, 0.0], [0.0, 2.0]], true).is_some());
+    }
+
+    #[test]
+    fn smoothing_is_centred_keeps_open_ends_and_emits_no_duplicate_vertices() {
+        let ctrl = [
+            [0.0, 0.0],
+            [10.0, 5.0],
+            [20.0, 0.0],
+            [30.0, 5.0],
+            [40.0, 0.0],
+            [50.0, 5.0],
+        ];
+        let min_step = |p: &[P2], closed: bool| {
+            let n = p.len();
+            let segs = if closed { n } else { n - 1 };
+            (0..segs)
+                .map(|i| dist(p[i], p[(i + 1) % n]))
+                .fold(f64::INFINITY, f64::min)
+        };
+        for steps in [1, 4, 8] {
+            let sp = smooth_bspline(&ctrl, steps, false);
+            assert_eq!(sp.len(), (ctrl.len() - 1) * steps + 1);
+            assert_eq!((sp[0], sp[sp.len() - 1]), (ctrl[0], ctrl[5]));
+            assert!(min_step(&sp, false) > 1e-6);
+            let ring = smooth_bspline(&ctrl[..5], steps, true);
+            assert_eq!(ring.len(), 5 * steps);
+            assert!(min_step(&ring, true) > 1e-6);
+        }
+        for rounds in [1, 3] {
+            let ch = smooth_chaikin(&ctrl, rounds, false);
+            assert_eq!((ch[0], ch[ch.len() - 1]), (ctrl[0], ctrl[5]));
+            assert!(min_step(&ch, false) > 1e-6);
+            assert!(min_step(&smooth_chaikin(&ctrl[..5], rounds, true), true) > 1e-6);
+        }
+        // Evenly spaced collinear points: a centred spline reproduces the line with
+        // each knot on its own vertex, not shifted along the string.
+        let line: Vec<P2> = (0..6).map(|i| [3.0 * i as f64, 1.0 * i as f64]).collect();
+        let sp = smooth_bspline(&line, 4, false);
+        for (k, q) in sp.iter().enumerate() {
+            let s = k as f64 / 4.0;
+            assert!(dist(*q, [3.0 * s, s]) < 1e-12, "{k}: {q:?}");
+        }
     }
 
     #[test]

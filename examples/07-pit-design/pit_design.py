@@ -10,7 +10,9 @@ estimates give the ramp volume without a design, and the same shell on 5 m block
 gives the same 10 m benches and tonnes. The same shell under an inclined topography stops where its walls
 daylight, and the void below the ground is the mined volume. A waste dump on a
 flat 300 x 200 m footprint closes at its apex, and a second one drapes over an
-inclined slope with 5 m berms and gives a closed solid of its volume.
+inclined slope with 5 m berms and gives a closed solid of its volume. The plan
+kernel clips a haul road centreline at the pit crest, cuts a loop out of a
+digitized road string, and smooths the road edge with a B-spline.
 """
 
 import mineplanning as mp
@@ -174,3 +176,24 @@ assert draped.draped and draped.stop_reason in ("apex", "setback_closes")
 solid = draped.to_surface()
 print(f"draped dump surface: {solid}, {solid.volume:,.0f} m3")
 assert np.isclose(solid.volume, draped.volume_m3, rtol=5e-4)
+
+# Plan kernel on strings: clip a straight haul road at the top crest ring of the design.
+crest = max((s for s in pit.strings if s.kind == "crest"), key=lambda s: s.bench).coords[:, :2]
+road = np.array([[-50.0, 200.0], [450.0, 200.0]])
+inside = mp.clip_polyline(road, crest)
+outside = mp.clip_polyline(road, crest, keep_inside=False)
+length = lambda p: float(np.sum(np.hypot(*np.diff(p, axis=0).T)))
+print(
+    f"road across the crest: {len(inside)} piece inside ({sum(map(length, inside)):.1f} m), {len(outside)} outside"
+)
+assert np.isclose(sum(map(length, inside + outside)), length(road), rtol=1e-12)
+
+# A digitized road string that loops back over itself: cleanup cuts the loop at the
+# crossing and keeps the start and the end; a B-spline then rounds the remaining corners.
+digitized = np.array([[0.0, 0.0], [60.0, 0.0], [60.0, 20.0], [40.0, 20.0], [40.0, -20.0], [100.0, -20.0]])
+cut = mp.clean_string(digitized)
+print(f"loop cut: {len(digitized)} vertices -> {cut.tolist()}")
+smooth = mp.clean_string(digitized, smooth="bspline", smooth_steps=8)
+steps = np.hypot(*np.diff(smooth, axis=0).T)
+assert np.array_equal(smooth[[0, -1]], digitized[[0, -1]]) and steps.min() > 0.0
+print(f"smoothed edge: {len(smooth)} vertices, shortest step {steps.min():.2f} m")

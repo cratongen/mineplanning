@@ -184,6 +184,58 @@ def test_simplify_keeps_an_end_spike_and_snap_bench_is_exact():
     assert len(clean) == 4 and ring_area(clean) == pytest.approx(200.0, abs=1e-3)
 
 
+def test_clip_polyline_pieces_and_open_string_crossing_cleanup():
+    square = np.array([[1.0, -1.0], [3.0, -1.0], [3.0, 1.0], [1.0, 1.0]])
+    segment = np.array([[0.0, 0.0], [4.0, 0.0]])
+    for ring in (square, square[::-1].copy()):
+        (inside,) = mp.clip_polyline(segment, ring)
+        np.testing.assert_allclose(inside, [[1.0, 0.0], [3.0, 0.0]], atol=1e-9)
+        left, right = mp.clip_polyline(segment, ring, keep_inside=False)
+        np.testing.assert_allclose(left, [[0.0, 0.0], [1.0, 0.0]], atol=1e-9)
+        np.testing.assert_allclose(right, [[3.0, 0.0], [4.0, 0.0]], atol=1e-9)
+    # A zigzag through a U-shaped ring: several pieces each way, in path order, and
+    # the inside and outside pieces add up to the path length.
+    u_ring = np.array([[0, 0], [6, 0], [6, 4], [4, 4], [4, 1], [2, 1], [2, 4], [0, 4]], dtype=float)
+    path = np.array([[-1, 2], [1, 2], [1, 3], [7, 3], [7, 0], [5, 0]], dtype=float)
+    inside = mp.clip_polyline(path, u_ring)
+    outside = mp.clip_polyline(path, u_ring, keep_inside=False)
+    assert [len(p) for p in inside] == [4, 2, 2] and [len(p) for p in outside] == [2, 2, 4]
+    np.testing.assert_allclose(inside[1], [[4.0, 3.0], [6.0, 3.0]], atol=1e-9)
+    length = lambda p: float(np.sum(np.hypot(*np.diff(p, axis=0).T)))
+    assert sum(map(length, inside + outside)) == pytest.approx(length(path), abs=1e-9)
+    with pytest.raises(mp.InvalidInput):
+        mp.clip_polyline(segment, square[:2])
+
+    # Open crossing cleanup keeps start and end and inserts the crossing node.
+    crossed = np.array([[0.0, 0.0], [20.0, 10.0], [0.0, 10.0], [20.0, 0.0]])
+    kept = mp.clean_string(crossed)
+    np.testing.assert_allclose(kept, [[0.0, 0.0], [10.0, 5.0], [20.0, 0.0]], atol=1e-9)
+    far = np.array([654_321.0, 7_812_345.0])
+    looped = np.array([[0, 0], [60, 0], [60, 20], [40, 20], [40, -20], [100, -20]], dtype=float) + far
+    kept = mp.clean_string(looped)
+    np.testing.assert_allclose(kept[[0, -1]], looped[[0, -1]], atol=1e-9)
+    np.testing.assert_allclose(kept - looped[0], [[0, 0], [40, 0], [40, -20], [100, -20]], atol=1e-9)
+
+
+def test_clean_string_smoothing_has_no_duplicate_vertices():
+    zigzag = np.array([[0, 0], [10, 5], [20, 0], [30, 5], [40, 0], [50, 5]], dtype=float)
+    ring = np.array([[0, 0], [40, 0], [40, 30], [0, 30]], dtype=float)
+    for smooth in ("bspline", "chaikin"):
+        for steps in (1, 4, 8):
+            out = mp.clean_string(zigzag, smooth=smooth, smooth_steps=steps)
+            assert np.hypot(*np.diff(out, axis=0).T).min() > 1e-6
+            np.testing.assert_array_equal(out[[0, -1]], zigzag[[0, -1]])
+            closed = mp.clean_string(ring, closed=True, smooth=smooth, smooth_steps=steps)
+            gaps = np.hypot(*(np.roll(closed, -1, axis=0) - closed).T)
+            assert gaps.min() > 1e-6 and 0.0 < ring_area(closed) < 1200.0
+    out = mp.clean_string(zigzag, smooth="bspline", smooth_steps=8)
+    assert len(out) == (len(zigzag) - 1) * 8 + 1
+    np.testing.assert_array_equal(mp.clean_string(zigzag), mp.clean_string(zigzag, smooth=None))
+    for bad in ({"smooth": "spline"}, {"smooth": "bspline", "smooth_steps": 0}, {"smooth_steps": -1}):
+        with pytest.raises(mp.InvalidInput):
+            mp.clean_string(zigzag, **bad)
+
+
 # ---------------------------------------------------------------------------
 # Benches on a rectangular shell
 # ---------------------------------------------------------------------------

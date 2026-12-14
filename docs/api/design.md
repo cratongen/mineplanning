@@ -40,4 +40,6 @@
 
 ::: mineplanning.clean_string
 
+::: mineplanning.clip_polyline
+
 ::: mineplanning.snap_bench

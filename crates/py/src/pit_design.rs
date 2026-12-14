@@ -270,8 +270,47 @@ fn simplify_polyline<'py>(
     xy_array(py, &geom2d::simplify_dp(&pts, tolerance, closed))
 }
 
-/// String cleanup: merge near-duplicate vertices, resolve self-crossings of a
-/// closed ring, merge short segments, drop spikes, and simplify.
+/// Clip an open polyline against a closed ring.
+///
+/// Parameters
+/// ----------
+/// coords : numpy.ndarray
+///     Polyline vertices, shape `(n, 2)`, `n >= 2`.
+/// ring : numpy.ndarray
+///     Ring vertices, shape `(m, 2)`, `m >= 3`, without a repeated closing
+///     vertex. The interior follows the `NonZero` winding rule, so either
+///     orientation reads the same.
+/// keep_inside : bool, optional
+///     Keep the pieces inside the ring (default) or outside it. The ring
+///     boundary counts as inside, so a stretch running along a ring edge is
+///     kept with the inside pieces.
+///
+/// Returns
+/// -------
+/// tuple of numpy.ndarray
+///     Kept pieces in path order, each shape `(k, 2)`. A piece starts and
+///     ends on a boundary crossing or a path end and keeps the path vertices
+///     between. The inside and outside pieces together cover the path.
+#[pyfunction]
+#[pyo3(signature = (coords, ring, *, keep_inside = true))]
+fn clip_polyline<'py>(
+    py: Python<'py>,
+    coords: PyReadonlyArray2<'py, f64>,
+    ring: PyReadonlyArray2<'py, f64>,
+    keep_inside: bool,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let pts = read_xy(&coords, "coords")?;
+    let ring = read_xy(&ring, "ring")?;
+    if pts.len() < 2 || ring.len() < 3 {
+        return Err(invalid(
+            "clip_polyline needs a polyline of 2 or more vertices and a ring of 3 or more",
+        ));
+    }
+    region_tuple(py, &geom2d::clip_open(&pts, &[ring], keep_inside))
+}
+
+/// String cleanup: merge near-duplicate vertices, resolve self-crossings,
+/// merge short segments, drop spikes, simplify, and optionally smooth.
 ///
 /// Parameters
 /// ----------
@@ -280,6 +319,10 @@ fn simplify_polyline<'py>(
 /// closed : bool, optional
 ///     Treat coords as a closed ring. A closed ring is split at its
 ///     self-crossings under the positive fill rule and its largest loop kept.
+///     An open string has each loop cut at its crossing: walking from the
+///     start, the string jumps to the later segment it first meets, so the
+///     start and end vertices and the start-to-end order stay and each
+///     crossing becomes a vertex.
 /// merge_m : float, optional
 ///     Distance below which consecutive vertices merge. None uses
 ///     `max(1e-4, 1e-6 * extent)`.
@@ -289,13 +332,31 @@ fn simplify_polyline<'py>(
 ///     Vertices with a smaller interior angle are removed as spikes.
 /// tolerance_m : float, optional
 ///     Douglas-Peucker tolerance against the finite chord segment.
+/// smooth : {"bspline", "chaikin"}, optional
+///     Smoothing pass after simplification. None (default) leaves the string
+///     as simplified, which is right for bench faces; ramp edges opt in.
+///     `"bspline"` is a centred uniform cubic B-spline through the
+///     simplified vertices as control points, `"chaikin"` is Chaikin corner
+///     cutting. Open strings keep their end vertices.
+/// smooth_steps : int, optional
+///     B-spline samples per span, or Chaikin rounds (each round doubles the
+///     vertex count).
 ///
 /// Returns
 /// -------
 /// numpy.ndarray
-///     Cleaned vertices.
+///     Cleaned vertices. After smoothing, vertices closer than `merge_m`
+///     merge again, so no two consecutive vertices coincide.
+///
+/// Raises
+/// ------
+/// InvalidInput
+///     When a negative tolerance, an unknown `smooth`, or `smooth_steps < 1`
+///     is given, or when the smoothed string crosses itself (the string check
+///     of the design validator runs again after smoothing).
 #[pyfunction]
-#[pyo3(signature = (coords, *, closed = false, merge_m = None, min_segment_m = 1.0, min_angle_deg = 15.0, tolerance_m = 0.1))]
+#[pyo3(signature = (coords, *, closed = false, merge_m = None, min_segment_m = 1.0, min_angle_deg = 15.0, tolerance_m = 0.1, smooth = None, smooth_steps = 4))]
+#[allow(clippy::too_many_arguments)]
 fn clean_string<'py>(
     py: Python<'py>,
     coords: PyReadonlyArray2<'py, f64>,
@@ -304,7 +365,19 @@ fn clean_string<'py>(
     min_segment_m: f64,
     min_angle_deg: f64,
     tolerance_m: f64,
+    smooth: Option<&str>,
+    smooth_steps: i64,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    if !matches!(smooth, None | Some("bspline" | "chaikin")) {
+        return Err(invalid(format!(
+            "smooth {smooth:?} is not None, bspline, or chaikin"
+        )));
+    }
+    let Ok(smooth_steps @ 1..) = usize::try_from(smooth_steps) else {
+        return Err(invalid(format!(
+            "smooth_steps must be >= 1; got {smooth_steps}"
+        )));
+    };
     let mut pts = read_xy(&coords, "coords")?;
     for (v, name) in [
         (min_segment_m, "min_segment_m"),
@@ -327,10 +400,26 @@ fn clean_string<'py>(
             pts.clone()
         };
         pts = main_ring(&normalize(&[ring])).cloned().unwrap_or_default();
+    } else if !closed {
+        pts = geom2d::remove_open_crossings(&pts);
     }
     pts = geom2d::merge_short(&pts, min_segment_m, closed);
     pts = geom2d::remove_spikes(&pts, min_angle_deg.to_radians(), closed);
     pts = geom2d::simplify_dp(&pts, tolerance_m, closed);
+    if let Some(kind) = smooth {
+        pts = if kind == "bspline" {
+            geom2d::smooth_bspline(&pts, smooth_steps, closed)
+        } else {
+            geom2d::smooth_chaikin(&pts, smooth_steps, closed)
+        };
+        pts = geom2d::merge_close(&pts, eps, closed);
+        if let Some(x) = geom2d::self_crossing(&pts, closed) {
+            return Err(invalid(format!(
+                "the smoothed string crosses itself at ({:.3}, {:.3}); smooth=None keeps the cleaned string",
+                x[0], x[1]
+            )));
+        }
+    }
     xy_array(py, &pts)
 }
 
@@ -1366,6 +1455,7 @@ pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(polygon_boolean, m)?)?;
     m.add_function(wrap_pyfunction!(simplify_polyline, m)?)?;
     m.add_function(wrap_pyfunction!(clean_string, m)?)?;
+    m.add_function(wrap_pyfunction!(clip_polyline, m)?)?;
     m.add_function(wrap_pyfunction!(snap_bench, m)?)?;
     m.add_function(wrap_pyfunction!(ramp_volume_straight, m)?)?;
     m.add_function(wrap_pyfunction!(ramp_volume_constant_radius, m)?)?;

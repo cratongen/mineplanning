@@ -23,7 +23,11 @@
 > `4 x 4 x 4` sub-grid), and `ramp_volume_straight`,
 > `ramp_volume_constant_radius` and `ramp_volume_pappus` give screening
 > estimates, with `DesignedPit.ramp_slice_volumes` for switchbacks and
-> overlapping runs.
+> overlapping runs. Since L09 the kernel clips open paths against a ring
+> (`clip_polyline`, every kept piece in path order rather than only the first),
+> `clean_string` cuts the loops of open strings in step 3, and step 7 smoothing
+> is the `smooth` option of `clean_string`; step 8 re-checks the smoothed string
+> for self-crossings (the pit validator does not run on a bare string).
 
 ## 1. Purpose and User-Facing Workflow
 

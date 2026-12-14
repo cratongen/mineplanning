@@ -9,8 +9,8 @@ metal, and value.
 ## Plan geometry kernel
 
 The design runs on a 2D kernel in `crates/design/src/geom2d.rs`, also exposed as
-`offset_polygon`, `offset_polyline`, `polygon_boolean`, `simplify_polyline`,
-`clean_string`, and `snap_bench`.
+`offset_polygon`, `offset_polyline`, `polygon_boolean`, `clip_polyline`,
+`simplify_polyline`, `clean_string`, and `snap_bench`.
 
 - **Booleans** rebase the coordinates on the joint bounding-box centre and round
   them to a power-of-two integer grid of about `4e8` units across the extent, so
@@ -33,10 +33,21 @@ The design runs on a 2D kernel in `crates/design/src/geom2d.rs`, also exposed as
   within a segment's distance of it stays swept. The tests check a notched
   rectangle that splits into its closed-form pieces and two squares that merge
   into their union.
+- **Open-path clipping** (`clip_polyline`) splits a polyline at every crossing
+  with a ring and keeps the pieces inside the ring under the `nonzero` rule
+  (or outside it), in path order. A stretch along the ring boundary counts as
+  inside, and the inside and outside pieces add up to the whole path.
 - **Cleanup** merges near-duplicate vertices, splits self-crossing rings and
-  keeps the largest loop, merges short segments, drops spikes, and runs
+  keeps the largest loop, cuts each loop of an open string at its crossing
+  (the start, the end, and the start-to-end order stay, and the crossing
+  becomes a vertex), merges short segments, drops spikes, and runs
   Douglas-Peucker against the finite chord, so a spike at the end of an open
-  string survives.
+  string survives. `smooth="bspline"` or `smooth="chaikin"` adds a smoothing
+  pass for ramp edges; bench faces leave it off (the default). The B-spline is
+  centred on the simplified vertices and samples each span over `[0, 1)`, so no
+  two spans share a sample, and an open string keeps its end vertices. After
+  smoothing, `clean_string` merges near-duplicate vertices again and raises
+  `InvalidInput` if the smoothed string crosses itself.
 
 ## Benches
 
