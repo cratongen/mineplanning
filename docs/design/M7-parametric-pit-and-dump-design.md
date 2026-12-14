@@ -17,7 +17,13 @@
 > draped dumps take berm setbacks and `to_surface` builds a height-field solid;
 > reconciliation is `DesignedPit.reconcile` returning a `PitReconciliation` of
 > `by_bench`, `summary`, and `sectors`, and `pit_panels` builds bench-phase
-> panels.
+> panels. Since L08 the bench height comes from the slope table when its rows
+> share one, blocks need not align with benches (each block sums its exact plan
+> shares over the bench prisms it crosses, weighted by height, instead of a
+> `4 x 4 x 4` sub-grid), and `ramp_volume_straight`,
+> `ramp_volume_constant_radius` and `ramp_volume_pappus` give screening
+> estimates, with `DesignedPit.ramp_slice_volumes` for switchbacks and
+> overlapping runs.
 
 ## 1. Purpose and User-Facing Workflow
 

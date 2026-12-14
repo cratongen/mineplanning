@@ -89,7 +89,7 @@ class PitReconciliation(NamedTuple):
     Attributes
     ----------
     by_bench : Table
-        One row per block layer with shell or design rock.
+        One row per bench slab with shell or design rock.
     summary : Table
         One row per quantity.
     sectors : Table
@@ -200,7 +200,12 @@ class DesignedPit:
 
     @property
     def block_fractions(self) -> np.ndarray:
-        """Fraction of each block's plan area inside its bench mid-section of the design."""
+        """Fraction of each block inside the design.
+
+        The design inside bench ``k`` is the vertical prism of its mid-height section. A
+        block's fraction is the share of its plan area inside that section, summed over the
+        bench slabs the block crosses with the share of its height on each slab as weight.
+        """
         return self._core.fractions
 
     @property
@@ -210,7 +215,7 @@ class DesignedPit:
 
     @property
     def bench_of_block(self) -> np.ndarray:
-        """Design bench of each block, -1 outside the designed benches."""
+        """Design bench of each block's centre, -1 outside the designed benches."""
         return self._core.bench_of_block
 
     @property
@@ -355,13 +360,19 @@ class DesignedPit:
         ``delta_ramp = design - no_ramp``, so ``shell + delta_discretization + delta_ramp``
         equals ``design`` on every row.
 
+        A bench is the vertical prism of its mid-height section. When the block height is
+        not the bench height, a block crosses several bench slabs: it counts on each with
+        the share of its height on that slab, times the share of its plan footprint inside
+        that bench's section in the design and no-ramp weights, so the bench rows of every
+        quantity add up to the totals. Blocks aligned with the benches give one slab each.
+
         A sub-blocked model on the same parent grid (layout ``subblocked`` with ``parent``,
         ``offset`` and ``scale``) is read sub-block by sub-block. A sub-block counts in the
         shell when its parent cell does, and in each design with the share of its plan
-        footprint inside its bench's section, since a bench is the vertical prism of its
-        mid-height section as for :attr:`block_fractions`. It is routed and valued at its own
-        volume and centroid elevation. Sub-blocks that carry their parent cell's density and
-        grade give the parent model's tonnes and metal to a relative 1e-9.
+        footprint inside the section of each bench slab it crosses, as for
+        :attr:`block_fractions`. It is routed and valued at its own volume and centroid
+        elevation. Sub-blocks that carry their parent cell's density and grade give the
+        parent model's tonnes and metal to a relative 1e-9.
 
         Parameters
         ----------
@@ -376,28 +387,47 @@ class DesignedPit:
         -------
         PitReconciliation
             ``(by_bench, summary, sectors)``; ``sectors`` is :meth:`sector_osa` on
-            ``sector_azimuths_deg``. ``by_bench`` has a row per block layer that holds shell
-            or design rock (bench index relative to the design floor, negative below it)
-            with ``<quantity>_<shell|no_ramp|design|delta_discretization|delta_ramp>``
-            columns; ``summary`` has one row per quantity.
+            ``sector_azimuths_deg``. ``by_bench`` has a row per bench slab that holds shell
+            or design rock (bench index relative to the design floor, negative below it, and
+            ``elevation`` its bottom) with
+            ``<quantity>_<shell|no_ramp|design|delta_discretization|delta_ramp>`` columns;
+            ``summary`` has one row per quantity.
         """
         if self._inputs is None:
             raise InvalidInput("reconcile needs the design inputs; rebuild it with replay_pit_design")
+        inp = self._inputs
         m = read_model(model, subblocked=True)
         if m.sub is not None:
-            bv, weights, layer = self._subblock_terms(m, econ, density, grades, revenue_factor)
+            if tuple(m.grid[:4]) != tuple(inp["grid"][:4]):
+                raise InvalidInput(
+                    "the sub-blocked model's parent grid is not the grid the pit was designed on"
+                )
+            parent = m.sub[0].astype(np.int64)
+            node = parent
+            if inp["grid"][4] is not None:
+                index = np.asarray(inp["grid"][4], dtype=np.int64)
+                node = np.minimum(np.searchsorted(index, parent), max(len(index) - 1, 0))
+                if len(parent) and not np.array_equal(index[node], parent):
+                    raise InvalidInput(
+                        "every sub-block's parent cell must be a block of the model the pit was designed on"
+                    )
+            _, rho, cols = _economics_inputs(m, econ, density, grades, "reconcile")
+            bv = _ext._evaluate_subblock_economics(m.grid, econ, m.sub, rho, cols, revenue_factor)
+            shell = inp["shell"][node]
+            item, bench, height, design, no_ramp = self._core.bench_shares(inp["grid"], m.sub)
         else:
             if m.n != len(self._core.fractions):
                 raise InvalidInput(
                     f"the design covers {len(self._core.fractions)} blocks; the model has {m.n}"
                 )
             bv = _ext_eval(model, econ, density, grades, revenue_factor)
-            weights = {
-                "shell": self._inputs["shell"].astype(np.float64),
-                "no_ramp": np.asarray(self._core.fractions_no_ramp),
-                "design": np.asarray(self._core.fractions),
-            }
-            layer = _layer_of_block(m.grid, m.n)
+            shell = inp["shell"]
+            item, bench, height, design, no_ramp = self._core.bench_shares(inp["grid"])
+        weights = {
+            "shell": shell[item] * height,
+            "no_ramp": height * no_ramp,
+            "design": height * design,
+        }
         tonnes = np.asarray(bv.tonnes)
         ore = np.asarray(bv.ore_tonnes)
         per = {
@@ -407,19 +437,19 @@ class DesignedPit:
             "contained_metal": np.asarray(bv.contained_metal),
             "value": np.asarray(bv.value),
         }
-        layer = layer - self.floor_layer
         held = (weights["shell"] > 0) | (weights["design"] > 0) | (weights["no_ramp"] > 0)
-        benches = np.unique(layer[held])
-        pos = np.searchsorted(benches, layer[held])
+        benches = np.unique(bench[held])
+        pos = np.searchsorted(benches, bench[held])
         cols: dict[str, np.ndarray] = {
             "bench": benches.astype(np.int32),
             "elevation": self.floor_elevation_m + benches * self.bench_height_m,
         }
         summary: dict[str, list[float]] = {k: [] for k in ("shell", "no_ramp", "design")}
         for q in _QUANTITIES:
+            pq = per[q][item]
             for w, wv in weights.items():
-                cols[f"{q}_{w}"] = np.bincount(pos, weights=(per[q] * wv)[held], minlength=len(benches))
-                summary[w].append(float(np.sum(per[q] * wv)))
+                cols[f"{q}_{w}"] = np.bincount(pos, weights=(pq * wv)[held], minlength=len(benches))
+                summary[w].append(float(np.sum(pq * wv)))
             cols[f"{q}_delta_discretization"] = cols[f"{q}_no_ramp"] - cols[f"{q}_shell"]
             cols[f"{q}_delta_ramp"] = cols[f"{q}_design"] - cols[f"{q}_no_ramp"]
         s = {k: np.asarray(v) for k, v in summary.items()}
@@ -437,35 +467,27 @@ class DesignedPit:
             Table(cols, units={"elevation": "m"}), summary_table, self.sector_osa(sector_azimuths_deg)
         )
 
-    def _subblock_terms(
-        self, m: Any, econ: Any, density: Any, grades: Any, revenue_factor: Any
-    ) -> tuple[Any, dict[str, np.ndarray], np.ndarray]:
-        """Valuation, shell and design weights, and block layer of each sub-block of ``m``."""
-        inp = self._inputs
-        grid = inp["grid"]
-        if tuple(m.grid[:4]) != tuple(grid[:4]):
-            raise InvalidInput("the sub-blocked model's parent grid is not the grid the pit was designed on")
-        parent = m.sub[0].astype(np.int64)
-        node = parent
-        if grid[4] is not None:
-            index = np.asarray(grid[4], dtype=np.int64)
-            node = np.minimum(np.searchsorted(index, parent), max(len(index) - 1, 0))
-            if len(parent) and not np.array_equal(index[node], parent):
-                raise InvalidInput(
-                    "every sub-block's parent cell must be a block of the model the pit was designed on"
-                )
-        # The no-ramp walls are the design rebuilt without ramps, pins or overrides.
-        no_ramp = (
-            _run({**inp, "ramps": [], "pins": [], "overrides": []}, None) if inp["ramps"] else self._core
-        )
-        _, rho, cols = _economics_inputs(m, econ, density, grades, "reconcile")
-        bv = _ext._evaluate_subblock_economics(m.grid, econ, m.sub, rho, cols, revenue_factor)
-        weights = {
-            "shell": inp["shell"][node].astype(np.float64),
-            "no_ramp": np.asarray(no_ramp.subblock_fractions(m.grid, m.sub)),
-            "design": np.asarray(self._core.subblock_fractions(m.grid, m.sub)),
-        }
-        return bv, weights, parent // (int(m.grid[2][0]) * int(m.grid[2][1]))
+    def ramp_slice_volumes(self) -> np.ndarray:
+        """Volume the ramps add on each bench, from the bench sections alone.
+
+        Bench ``k`` adds ``H (area(section_k) - area(no_ramp_section_k))`` cubic metres: the
+        bench-slice difference between the design and the same design without ramps, with
+        no block model involved. Where the block model covers the benches, the blocks
+        weighted by ``block_fractions - block_fractions_no_ramp`` hold the same volume.
+        These are the volumes :func:`ramp_volume_pappus` takes for switchbacks and
+        overlapping runs.
+
+        Returns
+        -------
+        numpy.ndarray
+            One volume per bench, in cubic metres.
+
+        Raises
+        ------
+        InvalidInput
+            For a design loaded from a JSON that predates the stored no-ramp sections.
+        """
+        return self._core.ramp_slice_volumes()
 
     def _rebuild(self, pins: list[Any], overrides: list[Any]) -> DesignedPit:
         if self._inputs is None:
@@ -619,11 +641,13 @@ def design_pit(
 
     The floor is the lowest block layer of the shell whose footprint survives an opening
     by ``max(min_floor_width_m / 2, smoothing_radius_m)`` and a closing by
-    ``smoothing_radius_m`` (round joins). Bench ``k`` spans block layer
-    ``floor_layer + k``. Its toe is the previous crest offset outward by the slope-table berm
-    width of each segment (round joins), united with the smoothed shell footprint of the
-    layer and the ramp cut; its crest is the toe offset outward by ``H cot(face angle)``
-    of each segment (mitre joins), where ``H`` is the block height. Strings are split
+    ``smoothing_radius_m`` (round joins). The bench height ``H`` is the slope table's when
+    all its rows share one, else the block height. Bench ``k`` spans ``floor + k H`` to
+    ``floor + (k + 1) H`` (block layer ``floor_layer + k`` when ``H`` is the block height).
+    Its toe is the previous crest offset outward by the slope-table berm width of each
+    segment (round joins), united with the smoothed shell footprint of the block layers the
+    bench overlaps and the ramp cut; its crest is the toe offset outward by
+    ``H cot(face angle)`` of each segment (mitre joins). Strings are split
     where the wall-rock domain changes; each segment takes the face angle and berm of its
     domain and outward azimuth from ``slopes``.
 
@@ -652,8 +676,8 @@ def design_pit(
     shell
         Boolean mask of the target shell blocks, or a :class:`PitResult`.
     slopes
-        Slope-sector table. Every domain on a wall needs a row, and each row's bench
-        height must equal the block height.
+        Slope-sector table. Every domain on a wall needs a row. When the rows disagree on
+        the bench height, each wall domain's bench height must equal the block height.
     domain
         Column name or integer codes of the geotechnical domain.
     ramps
@@ -678,8 +702,8 @@ def design_pit(
     Raises
     ------
     InvalidInput
-        For a rotated model, a missing domain or slope row, or a bench height that is not
-        the block height.
+        For a rotated model, a missing domain or slope row, or a wall domain whose bench
+        height differs from the design bench height.
     SolverError
         When no shell layer is wide enough for the floor, a ramp guide or switchback lane
         vanishes, a graded switchback climbs a full bench, or (with a topography) the walls
@@ -942,3 +966,133 @@ def pit_panels(
     for qn in _QUANTITIES:
         out[qn] = np.asarray(cols[qn], dtype=np.float64)
     return Table(out, units={"elevation": "m", "tonnes": "t", "ore_tonnes": "t", "waste_tonnes": "t"})
+
+
+class RampVolume(NamedTuple):
+    """A Pappus ramp-volume screening estimate (see :func:`ramp_volume_pappus`).
+
+    Attributes
+    ----------
+    volume_m3 : float
+        ``pappus_m3 + slice_m3``.
+    pappus_m3 : float
+        Pappus integral over the station intervals that sweep without overlap.
+    slice_m3 : float
+        Bench-slice volumes of the benches the excluded intervals cross, each bench once.
+    overlap : numpy.ndarray
+        Per station, whether the swept section overlaps its neighbours.
+    slice_benches : numpy.ndarray
+        Benches whose slice volume stands in for the excluded intervals.
+    """
+
+    volume_m3: float
+    pappus_m3: float
+    slice_m3: float
+    overlap: np.ndarray
+    slice_benches: np.ndarray
+
+
+def ramp_volume_pappus(
+    chainage_m: Any,
+    wall_height_m: Any,
+    curvature: Any,
+    *,
+    w_eff_m: Any,
+    wall_angle_deg: Any = 90.0,
+    switchback: Any = None,
+    bench: Any = None,
+    bench_slice_m3: Any = None,
+) -> RampVolume:
+    """Curved-wall screening estimate of the rock a haul ramp adds (Pappus integral).
+
+    A ramp of effective width ``W_eff`` cut into a wall pushes the wall above it outward by
+    ``W_eff``. At inside-edge chainage ``s`` the added section is a parallelogram of area
+    ``A = W_eff h`` (``h`` the wall height above the road) whose centroid lies
+    ``x_bar = W_eff / 2 + h cot(beta) / 2`` outward of the inside edge, with ``beta`` the wall
+    angle. Swept along the inside edge, Pappus' theorem for a varying section gives
+
+        V = integral of A(s) (1 + kappa(s) x_bar(s)) ds,
+
+    evaluated by the trapezoid rule over the stations. ``kappa`` is the plan curvature of
+    the inside edge, positive when its centre lies on the pit side. ``kappa = 0`` gives
+    :func:`ramp_volume_straight` and a constant ``kappa = 1 / rho`` on a vertical wall gives
+    :func:`ramp_volume_constant_radius`.
+
+    The integral holds only while neighbouring sections do not overlap,
+    ``1 + kappa (W_eff + h cot(beta)) > 0``. An interval with an overlapping station or a
+    switchback station at either end is left out of the integral; its volume comes from
+    ``bench_slice_m3`` of the benches its two stations lie on, each bench counted once (for
+    example :meth:`DesignedPit.ramp_slice_volumes` with ``DesignedPit.ramp["bench"]``).
+
+    Parameters
+    ----------
+    chainage_m
+        Inside-edge chainage of each station, non-decreasing.
+    wall_height_m
+        Wall height above the road at each station.
+    curvature
+        Plan curvature of the inside edge at each station, in 1/m.
+    w_eff_m
+        Effective ramp width, one value or one per station.
+    wall_angle_deg
+        Wall angle above the road, in (0, 90], one value or one per station.
+    switchback
+        Optional boolean per station: stations of a switchback bay.
+    bench
+        Bench of each station; needed when an interval is excluded.
+    bench_slice_m3
+        Slice volume per bench; needed when an interval is excluded.
+
+    Returns
+    -------
+    RampVolume
+        ``(volume_m3, pappus_m3, slice_m3, overlap, slice_benches)``.
+
+    Raises
+    ------
+    InvalidInput
+        For mismatched lengths, fewer than two stations, a decreasing chainage, a negative
+        wall height, a width that is not positive, a wall angle outside (0, 90], or an
+        excluded interval without ``bench`` and ``bench_slice_m3``.
+
+    Examples
+    --------
+    >>> s = np.linspace(0.0, 1000.0, 101)
+    >>> v = mp.ramp_volume_pappus(s, 0.1 * s, np.zeros_like(s), w_eff_m=20.0)
+    >>> round(v.volume_m3)
+    1000000
+    """
+    s = np.ascontiguousarray(chainage_m, dtype=np.float64)
+    if s.ndim != 1:
+        raise InvalidInput("chainage_m must be one-dimensional")
+    n = len(s)
+
+    def per_station(v: Any, name: str, dtype: Any) -> np.ndarray:
+        a = np.asarray(v, dtype=dtype)
+        if a.ndim == 0:
+            a = np.full(n, a, dtype=dtype)
+        if a.shape != (n,):
+            raise InvalidInput(f"{name} needs one value per station ({n}); got shape {a.shape}")
+        return np.ascontiguousarray(a)
+
+    sw = np.zeros(n, dtype=bool) if switchback is None else per_station(switchback, "switchback", bool)
+    b = None
+    if bench is not None:
+        b = per_station(bench, "bench", np.int64)
+        if np.any(b < 0):
+            raise InvalidInput("bench indices must be >= 0")
+        b = b.astype(np.uint32)
+    vols = (
+        None if bench_slice_m3 is None else np.ascontiguousarray(bench_slice_m3, dtype=np.float64).reshape(-1)
+    )
+    volume, pappus, slice_m3, overlap, benches = _ext._ramp_volume_pappus(
+        s,
+        per_station(wall_height_m, "wall_height_m", np.float64),
+        per_station(curvature, "curvature", np.float64),
+        per_station(w_eff_m, "w_eff_m", np.float64),
+        per_station(wall_angle_deg, "wall_angle_deg", np.float64),
+        sw,
+        b,
+        vols,
+    )
+    return RampVolume(volume, pappus, slice_m3, overlap, benches)

@@ -7,8 +7,11 @@
 //! topography. With a topography the benches continue until the walls daylight.
 //!
 //! Plan coordinates are metres in the block model frame (x east, y north).
-//! Bench `k` spans block layer `floor_layer + k`: its toe string sits at the layer
-//! bottom `z_k` and its crest string at `z_k + H`, where `H` is the block height.
+//! Bench `k` spans `z_k = z_f + k H` to `z_k + H`, where `z_f` is the bottom of block
+//! layer `floor_layer` and `H` the bench height: its toe string sits at `z_k` and its
+//! crest string at `z_k + H`. When the slope table's bench height equals the block
+//! height, bench `k` is block layer `floor_layer + k`; otherwise benches and block
+//! layers are not aligned and each block counts on every bench slab it crosses.
 
 use mineplanning_core::{
     BlockGrid, MineplanningError, Severity, SlopeSectorTable, SubBlocks, ValidationFinding,
@@ -277,6 +280,9 @@ pub struct PitDesign {
     pub clipped_strings: Vec<BenchString>,
     pub ramp: Vec<RampStation>,
     pub sections: Vec<Region>,
+    /// Bench sections of the same design without its ramps (empty when loaded from a
+    /// JSON written before they were stored).
+    pub sections_no_ramp: Vec<Region>,
     pub fractions: Vec<f64>,
     pub fractions_no_ramp: Vec<f64>,
     pub bench_of_block: Vec<i32>,
@@ -300,7 +306,11 @@ struct Ctx<'a> {
     domain: &'a [i32],
     slopes: &'a SlopeSectorTable,
     h: f64,
+    /// Block height over bench height; exactly 1 when blocks align with benches.
+    ratio: f64,
     floor_layer: u32,
+    /// Block layer whose domains the walls of bench k read (the layer at mid-bench).
+    wall_layer: Vec<u32>,
     n: u32,
     floor: Region,
     layers: Vec<Region>,
@@ -356,6 +366,41 @@ fn layer_mask(grid: &BlockGrid, shell: &[bool], iz: u32) -> Vec<bool> {
         }
     }
     m
+}
+
+/// Bench height and block height over bench height. The bench height is the slope
+/// table's when every row shares one that differs from the block height `dz`;
+/// otherwise it is `dz` (ratio exactly 1), and each wall segment checks its own row
+/// against it.
+fn bench_height(slopes: &SlopeSectorTable, dz: f64) -> (f64, f64) {
+    let rows = slopes.rows();
+    match rows.first() {
+        Some(r0)
+            if rows.iter().all(|r| r.bench_height_m == r0.bench_height_m)
+                && (r0.bench_height_m - dz).abs() > 1e-9 * dz.max(1.0) =>
+        {
+            (r0.bench_height_m, dz / r0.bench_height_m)
+        }
+        _ => (dz, 1.0),
+    }
+}
+
+/// Toe elevation of bench `k`: `z_f + k H` with `z_f` the bottom of the floor layer.
+fn bench_z(grid: &BlockGrid, floor_layer: u32, h: f64, ratio: f64, k: u32) -> f64 {
+    if ratio == 1.0 {
+        grid.origin[2] + f64::from(floor_layer + k) * h
+    } else {
+        grid.origin[2] + f64::from(floor_layer) * grid.size[2] + f64::from(k) * h
+    }
+}
+
+/// First and last block layer that bench `k` overlaps with a positive height, within
+/// the grid (`None` above it).
+fn bench_layers(floor_layer: u32, k: u32, ratio: f64, nz: u32) -> Option<(u32, u32)> {
+    let lo = f64::from(floor_layer) + (f64::from(k) / ratio + 1e-9).floor();
+    let hi = (f64::from(floor_layer) + (f64::from(k + 1) / ratio - 1e-9).ceil() - 1.0)
+        .min(f64::from(nz) - 1.0);
+    (lo <= hi).then_some((lo as u32, hi as u32))
 }
 
 fn context<'a>(
@@ -422,26 +467,43 @@ fn context<'a>(
         });
     };
     let topo = params.topography.as_ref();
+    let (h, ratio) = bench_height(slopes, grid.size[2]);
     // With a topography the walls continue above the shell until they daylight.
-    let nb = match topo {
-        Some(_) => grid.nz() - floor_layer,
-        None => hi as u32 - floor_layer + 1,
+    let top_layer = match topo {
+        Some(_) => grid.nz(),
+        None => hi as u32 + 1,
+    };
+    let nb = if ratio == 1.0 {
+        top_layer - floor_layer
+    } else {
+        (f64::from(top_layer - floor_layer) * ratio - 1e-9)
+            .ceil()
+            .max(1.0) as u32
     };
     let mut layers = vec![Vec::new(); nb as usize];
     for k in 1..nb {
-        let raw = raster_region(
-            &layer_mask(grid, shell, floor_layer + k),
-            nx,
-            ny,
-            origin,
-            cell,
-        );
+        // The shell footprint of a bench is every shell layer the bench slab overlaps.
+        let Some((a, b)) = bench_layers(floor_layer, k, ratio, grid.nz()) else {
+            continue;
+        };
+        let mut mask = layer_mask(grid, shell, a);
+        for iz in a + 1..=b {
+            for (m, s) in mask.iter_mut().zip(layer_mask(grid, shell, iz)) {
+                *m |= s;
+            }
+        }
+        let raw = raster_region(&mask, nx, ny, origin, cell);
         if !raw.is_empty() {
             layers[k as usize] = smooth(&raw, r_open, r_close, arc)?;
         }
     }
-    let h = grid.size[2];
-    let zk = |k: u32| grid.origin[2] + f64::from(floor_layer + k) * h;
+    let wall_layer = (0..nb)
+        .map(|k| {
+            let mid = ((f64::from(k) + 0.5) / ratio).floor() as u32;
+            (floor_layer + mid).min(grid.nz() - 1)
+        })
+        .collect();
+    let zk = |k: u32| bench_z(grid, floor_layer, h, ratio, k);
     let (mut ground, mut ground_mid) = (Vec::new(), Vec::new());
     if let Some(t) = topo {
         let (w, d) = (
@@ -468,7 +530,9 @@ fn context<'a>(
         domain,
         slopes,
         h,
+        ratio,
         floor_layer,
+        wall_layer,
         n: nb,
         floor,
         layers,
@@ -483,7 +547,7 @@ fn context<'a>(
 
 impl Ctx<'_> {
     fn z(&self, k: u32) -> f64 {
-        self.grid.origin[2] + f64::from(self.floor_layer + k) * self.h
+        bench_z(self.grid, self.floor_layer, self.h, self.ratio, k)
     }
 
     fn domain_at(&self, p: P2, layer: u32) -> Result<i32, MineplanningError> {
@@ -512,7 +576,7 @@ impl Ctx<'_> {
         let (alpha, h, berm, clamped) = self.slopes.face_parameters(domain, az)?;
         if (h - self.h).abs() > 1e-9 * self.h.max(1.0) {
             return Err(invalid(format!(
-                "domain {domain} has bench height {h} m at azimuth {az:.1}; the block height is {} m",
+                "domain {domain} has bench height {h} m at azimuth {az:.1}; the design bench height is {} m (a slope table whose rows share one bench height sets it, else the block height does)",
                 self.h
             )));
         }
@@ -1354,7 +1418,7 @@ fn build(
         })
         .collect();
     for k in 0..n {
-        let layer = ctx.floor_layer + k;
+        let layer = ctx.wall_layer[k as usize];
         let raw_toe = if k == 0 {
             ctx.floor.clone()
         } else {
@@ -2195,71 +2259,188 @@ fn sections(ctx: &Ctx, built: &Built) -> Result<Vec<Region>, MineplanningError> 
         .collect()
 }
 
+/// Calls `f(bench, share)` for each bench slab crossed by the height `t` (fractions of
+/// the block height, `[0, 1]` for a whole block) of a cell on block layer `iz`, with the
+/// share of that height on the slab. Bench `k` spans `[k, k + 1] / ratio` block heights
+/// above the bottom of layer `floor_layer`. Ends within 1e-9 bench heights of a bench
+/// boundary snap to it, so a cell aligned with the benches gives one piece of share 1.
+fn bench_pieces(iz: u32, t: [f64; 2], floor_layer: u32, ratio: f64, mut f: impl FnMut(i64, f64)) {
+    let base = f64::from(iz) - f64::from(floor_layer);
+    let snap = |u: f64| {
+        let r = u.round();
+        if (u - r).abs() <= 1e-9 { r } else { u }
+    };
+    let (u0, u1) = (snap((base + t[0]) * ratio), snap((base + t[1]) * ratio));
+    let mut k = u0.floor();
+    while k < u1 {
+        let share = (u1.min(k + 1.0) - u0.max(k)) / (u1 - u0);
+        if share > 0.0 {
+            f(k as i64, share);
+        }
+        k += 1.0;
+    }
+}
+
+/// Share of the plan rectangle `[x0, x1] x [y0, y1]` (of area `area`) inside `section`.
+fn plan_share(section: &Region, bb: Option<[f64; 4]>, r: [f64; 4], area: f64) -> f64 {
+    let Some(bb) = bb else { return 0.0 };
+    let [x0, y0, x1, y1] = r;
+    if x1 <= bb[0] || x0 >= bb[2] || y1 <= bb[1] || y0 >= bb[3] {
+        return 0.0;
+    }
+    // Round-off can push a fully covered footprint a few ulps past one.
+    (box_overlap_area(section, x0, y0, x1, y1) / area).clamp(0.0, 1.0)
+}
+
+/// Design fraction of every block, the height-weighted sum of its plan shares inside
+/// the sections of the bench slabs it crosses, and the bench of its centre (-1 off the
+/// designed benches).
 fn fractions(ctx: &Ctx, secs: &[Region]) -> (Vec<f64>, Vec<i32>) {
     let g = ctx.grid;
     let nblk = g.n_blocks();
+    let n = secs.len() as i64;
     let mut f = vec![0.0; nblk];
     let mut bench = vec![-1i32; nblk];
     let boxes: Vec<Option<[f64; 4]>> = secs.iter().map(|s| bbox(s)).collect();
     let cell_area = g.size[0] * g.size[1];
     for node in 0..nblk {
         let (ix, iy, iz) = g.ijk_of_node(node);
-        if iz < ctx.floor_layer || iz >= ctx.floor_layer + secs.len() as u32 {
-            continue;
+        let kc = (((f64::from(iz) - f64::from(ctx.floor_layer)) + 0.5) * ctx.ratio).floor() as i64;
+        if (0..n).contains(&kc) {
+            bench[node] = kc as i32;
         }
-        let k = (iz - ctx.floor_layer) as usize;
-        bench[node] = k as i32;
-        let Some(bb) = boxes[k] else { continue };
         let x0 = g.origin[0] + f64::from(ix) * g.size[0];
         let y0 = g.origin[1] + f64::from(iy) * g.size[1];
-        let (x1, y1) = (x0 + g.size[0], y0 + g.size[1]);
-        if x1 <= bb[0] || x0 >= bb[2] || y1 <= bb[1] || y0 >= bb[3] {
-            continue;
-        }
-        let a = box_overlap_area(&secs[k], x0, y0, x1, y1) / cell_area;
-        // Round-off can push a fully covered cell a few ulps past one.
-        f[node] = a.clamp(0.0, 1.0);
+        let r = [x0, y0, x0 + g.size[0], y0 + g.size[1]];
+        let mut sum = 0.0;
+        bench_pieces(iz, [0.0, 1.0], ctx.floor_layer, ctx.ratio, |k, share| {
+            if (0..n).contains(&k) {
+                sum += share * plan_share(&secs[k as usize], boxes[k as usize], r, cell_area);
+            }
+        });
+        f[node] = sum;
     }
     (f, bench)
 }
 
-/// Fractions of the sub-blocks `subs` of `grid` inside the bench sections `sections`
-/// (bench `k` on block layer `floor_layer + k`), one per sub-block. A bench is the vertical
-/// prism of its section, as for [`PitDesign::fractions`], so each sub-block's fraction is
-/// the share of its plan footprint inside its bench's section.
-pub fn subblock_section_fractions(
-    sections: &[Region],
-    floor_layer: u32,
+/// One piece of a block or sub-block on one bench slab of a design.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BenchShare {
+    /// Block (node) or sub-block index.
+    pub item: usize,
+    /// Bench counted from the design floor: negative below it, `n_benches` and up above the top.
+    pub bench: i64,
+    /// Share of the item's height on this bench.
+    pub height: f64,
+    /// Share of the item's plan footprint inside the bench section (0 off the designed benches).
+    pub design: f64,
+    /// As `design`, for the sections of the same design without its ramps.
+    pub no_ramp: f64,
+}
+
+/// Splits every block of `grid` (or every sub-block of `subs`) across the bench slabs of
+/// `design` it crosses. A bench is the vertical prism of its mid-height section, so the
+/// design fraction of an item is the sum of `height * design` over its pieces, and the
+/// pieces of each item cover its whole height (`height` sums to 1). When blocks align
+/// with benches every item has one piece of height 1.
+pub fn bench_shares(
+    design: &PitDesign,
     grid: &BlockGrid,
-    subs: &SubBlocks,
-) -> Result<Vec<f64>, MineplanningError> {
+    subs: Option<&SubBlocks>,
+) -> Result<Vec<BenchShare>, MineplanningError> {
     if grid.rotation.iter().any(|&r| r != 0.0) {
-        return Err(invalid("sub-block fractions need an unrotated block model"));
+        return Err(invalid("bench shares need an unrotated block model"));
     }
-    let boxes: Vec<Option<[f64; 4]>> = sections.iter().map(|s| bbox(s)).collect();
-    let (lo, hi) = (subs.lo(), subs.hi());
-    Ok(subs
-        .parent()
-        .iter()
-        .enumerate()
-        .map(|(i, &p)| {
-            let (ix, iy, iz) = grid.ijk(p);
-            if iz < floor_layer || iz >= floor_layer + sections.len() as u32 {
-                return 0.0;
+    if design.sections_no_ramp.len() != design.sections.len() {
+        return Err(invalid(
+            "this design carries no no-ramp sections; rebuild it with replay_pit_design",
+        ));
+    }
+    let (dz, h) = (grid.size[2], design.bench_height);
+    let z_floor = grid.origin[2] + f64::from(design.floor_layer) * dz;
+    if (z_floor - design.floor_elevation).abs() > 1e-9 * dz.max(design.floor_elevation.abs()) {
+        return Err(invalid(format!(
+            "the floor layer {} of the design sits at {z_floor} m on this grid, not at the design floor {} m; use the grid the pit was designed on",
+            design.floor_layer, design.floor_elevation
+        )));
+    }
+    let ratio = if (dz - h).abs() <= 1e-9 * dz.max(1.0) {
+        1.0
+    } else {
+        dz / h
+    };
+    let n = design.sections.len() as i64;
+    let boxes: Vec<Option<[f64; 4]>> = design.sections.iter().map(|s| bbox(s)).collect();
+    let boxes0: Vec<Option<[f64; 4]>> = design.sections_no_ramp.iter().map(|s| bbox(s)).collect();
+    let mut out = Vec::new();
+    let mut add = |item: usize, iz: u32, t: [f64; 2], r: [f64; 4], area: f64| {
+        bench_pieces(iz, t, design.floor_layer, ratio, |k, height| {
+            let (design_share, no_ramp) = if (0..n).contains(&k) {
+                let i = k as usize;
+                (
+                    plan_share(&design.sections[i], boxes[i], r, area),
+                    plan_share(&design.sections_no_ramp[i], boxes0[i], r, area),
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            out.push(BenchShare {
+                item,
+                bench: k,
+                height,
+                design: design_share,
+                no_ramp,
+            });
+        });
+    };
+    match subs {
+        None => {
+            let cell_area = grid.size[0] * grid.size[1];
+            for node in 0..grid.n_blocks() {
+                let (ix, iy, iz) = grid.ijk_of_node(node);
+                let x0 = grid.origin[0] + f64::from(ix) * grid.size[0];
+                let y0 = grid.origin[1] + f64::from(iy) * grid.size[1];
+                let r = [x0, y0, x0 + grid.size[0], y0 + grid.size[1]];
+                add(node, iz, [0.0, 1.0], r, cell_area);
             }
-            let k = (iz - floor_layer) as usize;
-            let Some(bb) = boxes[k] else { return 0.0 };
-            let x = |t: f64| grid.origin[0] + (f64::from(ix) + t) * grid.size[0];
-            let y = |t: f64| grid.origin[1] + (f64::from(iy) + t) * grid.size[1];
-            let (x0, y0, x1, y1) = (x(lo[i][0]), y(lo[i][1]), x(hi[i][0]), y(hi[i][1]));
-            if x1 <= bb[0] || x0 >= bb[2] || y1 <= bb[1] || y0 >= bb[3] {
-                return 0.0;
+        }
+        Some(subs) => {
+            let (lo, hi) = (subs.lo(), subs.hi());
+            for (i, &p) in subs.parent().iter().enumerate() {
+                let (ix, iy, iz) = grid.ijk(p);
+                let x = |t: f64| grid.origin[0] + (f64::from(ix) + t) * grid.size[0];
+                let y = |t: f64| grid.origin[1] + (f64::from(iy) + t) * grid.size[1];
+                let r = [x(lo[i][0]), y(lo[i][1]), x(hi[i][0]), y(hi[i][1])];
+                add(
+                    i,
+                    iz,
+                    [lo[i][2], hi[i][2]],
+                    r,
+                    (r[2] - r[0]) * (r[3] - r[1]),
+                );
             }
-            // Round-off can push a fully covered footprint a few ulps past one.
-            (box_overlap_area(&sections[k], x0, y0, x1, y1) / ((x1 - x0) * (y1 - y0)))
-                .clamp(0.0, 1.0)
-        })
-        .collect())
+        }
+    }
+    Ok(out)
+}
+
+impl PitDesign {
+    /// Volume the ramps add on each bench: the bench height times the plan area of the
+    /// bench section less that of the same design without ramps. This is the bench-slice
+    /// difference of the bench-prism design, independent of the block model.
+    pub fn ramp_slice_volumes(&self) -> Result<Vec<f64>, MineplanningError> {
+        if self.sections_no_ramp.len() != self.sections.len() {
+            return Err(invalid(
+                "this design carries no no-ramp sections; rebuild it with replay_pit_design",
+            ));
+        }
+        Ok(self
+            .sections
+            .iter()
+            .zip(&self.sections_no_ramp)
+            .map(|(a, b)| self.bench_height * (region_area(a) - region_area(b)))
+            .collect())
+    }
 }
 
 /// Toe and crest regions cut to the ground standing above their elevation.
@@ -2453,11 +2634,12 @@ pub fn design_pit(
     let validation = validate(&ctx, &built, params);
     let secs = sections(&ctx, &built)?;
     let (fractions_design, bench_of_block) = fractions(&ctx, &secs);
-    let fractions_no_ramp = if params.ramps.is_empty() {
-        fractions_design.clone()
+    let (sections_no_ramp, fractions_no_ramp) = if params.ramps.is_empty() {
+        (secs.clone(), fractions_design.clone())
     } else {
-        let base = build(&ctx, &[], &[], &[])?;
-        fractions(&ctx, &sections(&ctx, &base)?).0
+        let base = sections(&ctx, &build(&ctx, &[], &[], &[])?)?;
+        let f = fractions(&ctx, &base).0;
+        (base, f)
     };
     let recipe = DesignRecipe {
         version: 1,
@@ -2484,6 +2666,7 @@ pub fn design_pit(
         clipped_strings: clipped_strings(&ctx, &built),
         ramp: built.ramp.clone(),
         sections: secs,
+        sections_no_ramp,
         fractions: fractions_design,
         fractions_no_ramp,
         bench_of_block,
@@ -2662,6 +2845,27 @@ mod tests {
     }
 
     #[test]
+    fn bench_pieces_split_a_cell_height_across_bench_slabs() {
+        let pieces = |iz, t, ratio| {
+            let mut v = Vec::new();
+            bench_pieces(iz, t, 2, ratio, |k, s| v.push((k, s)));
+            v
+        };
+        // Aligned: one piece of share exactly 1, below the floor too.
+        assert_eq!(pieces(5, [0.0, 1.0], 1.0), vec![(3, 1.0)]);
+        assert_eq!(pieces(0, [0.0, 1.0], 1.0), vec![(-2, 1.0)]);
+        // 4 m blocks on 10 m benches: layer 4 spans 8..12 m above the floor, half on each bench.
+        let p = pieces(4, [0.0, 1.0], 0.4);
+        assert_eq!(p.iter().map(|q| q.0).collect::<Vec<_>>(), vec![0, 1]);
+        assert!(p.iter().all(|q| (q.1 - 0.5).abs() < 1e-15));
+        // 25 m blocks on 10 m benches: shares 10, 10 and 5 of 25 m.
+        let p = pieces(2, [0.0, 1.0], 2.5);
+        assert_eq!(p.iter().map(|q| q.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert!((p.iter().map(|q| q.1).sum::<f64>() - 1.0).abs() < 1e-15);
+        assert!((p[2].1 - 0.2).abs() < 1e-15);
+    }
+
+    #[test]
     fn box_pit_walls_sit_at_the_closed_form_bench_offsets() {
         let (nx, ny, nz) = (40u32, 40u32, 4u32);
         let grid = BlockGrid::regular(
@@ -2765,11 +2969,11 @@ mod tests {
         let lo = (0..n).flat_map(|_| parts.iter().map(|p| p.0)).collect();
         let hi = (0..n).flat_map(|_| parts.iter().map(|p| p.1)).collect();
         let subs = SubBlocks::new(&grid, parent, lo, hi).unwrap();
-        let f = subblock_section_fractions(&pit.sections, pit.floor_layer, &grid, &subs).unwrap();
         let cell = grid.cell_volume();
         let mut sums = vec![0.0; n];
-        for (i, &p) in subs.parent().iter().enumerate() {
-            sums[p as usize] += f[i] * subs.volume(&grid, i) / cell;
+        for s in bench_shares(&pit, &grid, Some(&subs)).unwrap() {
+            let p = subs.parent()[s.item] as usize;
+            sums[p] += s.height * s.design * subs.volume(&grid, s.item) / cell;
         }
         for (node, (&got, &want)) in sums.iter().zip(&pit.fractions).enumerate() {
             assert!((got - want).abs() < 1e-12, "block {node}: {got} vs {want}");

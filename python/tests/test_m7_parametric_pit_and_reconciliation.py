@@ -1186,8 +1186,11 @@ def test_topography_must_cover_the_pit():
 
 def test_invalid_inputs_raise():
     model, shell = model_with(column_shell)
+    # Benches need one height: a domain whose rows disagree with the rest is refused.
+    split, _ = model_with(column_shell, domain=lambda cx, cy: np.where(cx < 200.0, 1, 2))
+    rows = [mp.SlopeSectorRow(1, 0.0, 70.0, 10.0, 6.0, 4.0), mp.SlopeSectorRow(2, 0.0, 70.0, 15.0, 6.0, 4.0)]
     with pytest.raises(mp.InvalidInput, match="bench height"):
-        mp.design_pit(model, shell, mp.SlopeSectorTable([mp.SlopeSectorRow(1, 0.0, 70.0, 15.0, 6.0, 4.0)]))
+        mp.design_pit(split, shell, mp.SlopeSectorTable(rows), min_floor_width_m=30.0)
     missing, _ = model_with(column_shell, domain=lambda cx, cy: np.where(cx > 240.0, -1, 1))
     with pytest.raises(mp.InvalidInput, match="domain"):
         mp.design_pit(missing, shell, SLOPES, min_floor_width_m=30.0)

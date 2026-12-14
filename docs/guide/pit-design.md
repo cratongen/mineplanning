@@ -40,18 +40,23 @@ The design runs on a 2D kernel in `crates/design/src/geom2d.rs`, also exposed as
 
 ## Benches
 
-The bench height comes from the slope table and must equal the block height.
-The design floor is the lowest block layer of the shell. For each bench `k`:
+The bench height `H` comes from the slope table. When every row of the table
+shares one bench height, that height sets the benches; otherwise the block
+height does and each domain's rows must match it. The design floor is the
+bottom of the lowest block layer of the shell, and bench `k` spans
+`floor + k H` to `floor + (k + 1) H`. When `H` equals the block height, bench
+`k` is block layer `floor_layer + k`. For each bench `k`:
 
 1. The **floor** (bench 0 toe) is the shell's floor layer as a polygon, opened by
    `max(min_floor_width_m / 2, smoothing_radius_m)` and closed by
    `smoothing_radius_m`. When the opening leaves nothing, `design_pit` raises
    `SolverError` naming `min_floor_width_m`.
 2. The **toe** of bench `k > 0` is the union of the bench `k - 1` crest offset
-   outward by its berm (round joins), the smoothed shell layer `k`, and the ramp
-   road cut on the bench below.
+   outward by its berm (round joins), the smoothed shell footprint of the block
+   layers the bench overlaps, and the ramp road cut on the bench below.
 3. Each toe ring is split where the wall-rock domain changes (sampled a quarter
-   block outside the wall) and at block grid lines. Every segment reads its face
+   block outside the wall, on the block layer at mid-bench) and at block grid
+   lines. Every segment reads its face
    angle, berm, and minimum berm from the `SlopeSectorTable` at its wall
    azimuth, taken from the chord one block either side of the segment midpoint.
    A block staircase then reads as its mean direction, and a 45 degree
@@ -59,8 +64,8 @@ The design floor is the lowest block layer of the shell. For each bench `k`:
 4. The **crest** is the toe offset outward by `H / tan(face)` per segment with
    mitre joins.
 
-A missing domain in the slope table, a bench height that differs from the block
-height, or a rotated block model raises `InvalidInput`.
+A missing domain in the slope table, a domain whose bench height differs from
+the design bench height, or a rotated block model raises `InvalidInput`.
 
 ## Pins and segment overrides
 
@@ -158,11 +163,15 @@ replay first.
 ## Block fractions and reconciliation
 
 The plan section of bench `k` at mid-height is the toe offset by half the face
-run (mitre joins), joined with the top road strip on the last bench. The design
+run (mitre joins), joined with the top road strip on the last bench, and the
+design inside bench `k` is the vertical prism of that section. The design
 fraction `f_b` of a block on bench `k` is the exact area of that section inside
-the block's plan cell divided by the cell area. `block_fractions_no_ramp` comes
-from the same design built without the ramp, and `bench_of_block` gives each
-block's bench (`-1` outside the design).
+the block's plan cell divided by the cell area. A block that crosses several
+bench slabs (block height not equal to `H`) sums those plan shares weighted by
+the share of its height on each slab, so the fraction stays exact for the
+bench prisms with no sub-grid sampling. `block_fractions_no_ramp` comes from
+the same design built without the ramp, and `bench_of_block` gives the bench
+of each block's centre (`-1` outside the design).
 
 `reconcile(model, econ)` evaluates the economics once and weights each block
 three ways: 1 or 0 for the shell, `f_b` for the design, and the no-ramp
@@ -173,10 +182,16 @@ fraction. It reports
 - `delta_ramp = design - no_ramp`, the rock the ramp cut adds,
 
 so `shell + delta_discretization + delta_ramp = design` holds on every bench and
-for the total. `reconcile` returns a `PitReconciliation` named tuple:
-`by_bench` has a row per block layer that holds shell or design rock (`bench`
+for the total. A block that crosses bench slabs puts the share of its height on
+each slab into that slab's row, so the bench rows add up to the totals for
+every quantity. `reconcile` returns a `PitReconciliation` named tuple:
+`by_bench` has a row per bench slab that holds shell or design rock (`bench`
 counts from the design floor and goes negative below it), `summary` has one row
-per quantity, and `sectors` is `sector_osa(sector_azimuths_deg)`.
+per quantity, and `sectors` is `sector_osa(sector_azimuths_deg)`. The tests
+design a pit on 4 m and 5 m blocks with 10 m benches and check the fractions
+against a clip of every cell by the bench sections, against a `4 x 4 x 4`
+point sub-grid (within 1/8 of a block), and the 5 m and 4 m box pits against
+the same pit on 10 m blocks.
 
 `sector_osa(azimuths_deg)` casts a ray from the centroid of the bench 0 toe
 along each azimuth and reports where it crosses the bench 0 toe and the top
@@ -191,6 +206,49 @@ bench-phase panels for scheduling. Phase `p` mines each block's fraction
 twice, and the panel table has one row per phase and block layer with
 `phase`, `layer`, `elevation`, and the five reconciliation quantities. Summed
 over panels, each quantity equals the cumulative design.
+
+## Ramp-volume screening
+
+Three functions estimate the rock a haul ramp adds before you project any
+bench. A ramp of effective width `W_eff` (the road width less the berm it
+replaces) pushes the wall above it outward by `W_eff`.
+
+- `ramp_volume_straight(w_eff_m, depth_m, gradient)` is `W_eff D^2 / (2 g)`
+  for a ramp that descends a straight wall of depth `D`.
+- `ramp_volume_constant_radius(w_eff_m, depth_m, gradient, radius_m)` is
+  `W_eff D^2 / (2 g) (1 + W_eff / (2 rho))` for a vertical wall whose inside
+  road edge keeps the plan radius `rho`.
+- `ramp_volume_pappus(chainage_m, wall_height_m, curvature, w_eff_m=...)`
+  integrates `A (1 + kappa x_bar)` over stations along the inside edge, with
+  `A = W_eff h` and `x_bar = W_eff / 2 + h cot(beta) / 2`. It leaves out any
+  interval with a switchback station or a station where
+  `1 + kappa (W_eff + h cot(beta)) <= 0` (a concave run tight enough that
+  neighbouring sections overlap) and adds the bench-slice volumes of the
+  benches those intervals cross instead.
+
+`DesignedPit.ramp_slice_volumes()` gives those bench-slice volumes for a
+design: `H` times the section area less the no-ramp section area, per bench.
+On a model that covers the benches they equal the ramp term of `reconcile` at
+unit density. The tests check the straight form against a numerical
+cross-section integral and the Pappus integral against seeded Monte Carlo
+volumes in a conical and a cylindrical pit:
+
+```python
+import mineplanning as mp
+import numpy as np
+
+print(f"{mp.ramp_volume_straight(20.0, 300.0, 0.10):,.0f} m3")
+print(f"{mp.ramp_volume_constant_radius(20.0, 100.0, 0.10, 220.0):,.0f} m3")
+s = np.linspace(0.0, 1000.0, 1001)
+v = mp.ramp_volume_pappus(s, 0.1 * s, np.full_like(s, 1 / 220.0), w_eff_m=20.0)
+print(f"{v.volume_m3:,.0f} m3")
+```
+
+```text
+9,000,000 m3
+1,045,455 m3
+1,045,455 m3
+```
 
 ## Surfaces
 

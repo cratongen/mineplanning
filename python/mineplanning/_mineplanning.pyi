@@ -4,7 +4,7 @@ from typing import Any, Literal, TypeAlias
 import numpy as np
 from numpy.typing import NDArray
 
-from mineplanning._pit_design import DesignedPit
+from mineplanning._pit_design import DesignedPit, RampVolume
 from mineplanning._protocol import DevelopmentFeedback, Mesh, Polylines, Table
 
 __version__: str
@@ -1108,6 +1108,31 @@ def clean_string(
     tolerance_m: float = 0.1,
 ) -> NDArray[np.float64]: ...
 def snap_bench(z: float, z0: float, bench_height_m: float) -> int: ...
+def ramp_volume_straight(w_eff_m: float, depth_m: float, gradient: float) -> float: ...
+def ramp_volume_constant_radius(
+    w_eff_m: float, depth_m: float, gradient: float, radius_m: float
+) -> float: ...
+def ramp_volume_pappus(
+    chainage_m: Any,
+    wall_height_m: Any,
+    curvature: Any,
+    *,
+    w_eff_m: Any,
+    wall_angle_deg: Any = 90.0,
+    switchback: Any = None,
+    bench: Any = None,
+    bench_slice_m3: Any = None,
+) -> RampVolume: ...
+def _ramp_volume_pappus(
+    chainage: NDArray[np.float64],
+    wall_height: NDArray[np.float64],
+    curvature: NDArray[np.float64],
+    w_eff: NDArray[np.float64],
+    wall_angle_deg: NDArray[np.float64],
+    switchback: NDArray[np.bool_],
+    bench: NDArray[np.uint32] | None = None,
+    bench_slice_m3: NDArray[np.float64] | None = None,
+) -> tuple[float, float, float, NDArray[np.bool_], NDArray[np.uint32]]: ...
 
 class RampRule:
     def __init__(
@@ -1203,11 +1228,14 @@ class _PitDesignCore:
     findings: list[tuple[str, str]]
     sections: list[Rings]
     ramp_columns: dict[str, NDArray[Any]]
-    def subblock_fractions(
+    def bench_shares(
         self,
         grid_args: tuple[Any, ...],
-        sub_args: tuple[NDArray[np.uint64], NDArray[np.float64], NDArray[np.float64]],
-    ) -> NDArray[np.float64]: ...
+        sub_args: tuple[NDArray[np.uint64], NDArray[np.float64], NDArray[np.float64]] | None = None,
+    ) -> tuple[
+        NDArray[np.int64], NDArray[np.int64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]
+    ]: ...
+    def ramp_slice_volumes(self) -> NDArray[np.float64]: ...
     def surface(self) -> tuple[NDArray[np.float64], NDArray[np.uint32]]: ...
     def void(self) -> tuple[NDArray[np.float64], NDArray[np.uint32], list[NDArray[np.float64]]]: ...
     def to_json(self) -> str: ...

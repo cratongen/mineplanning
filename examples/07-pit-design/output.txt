@@ -10,6 +10,9 @@ sector   0.0 deg: overall slope 32.65 deg
 sector  90.0 deg: overall slope 32.65 deg
 sector 180.0 deg: overall slope 32.65 deg
 sector 270.0 deg: overall slope 32.65 deg
+screening: straight wall 252,000 m3, 100 m radius 269,640 m3
+design ramp slices: 26,575 m3
+5 m blocks: 6 benches of 10 m, design 5,129,785 t
 pit surface: Mesh(4148 vertices, 8292 triangles), 1,900,275 m3
 road edge stations in the mesh: 607
 under topography: 5 benches, 627,263 m3 below the ground

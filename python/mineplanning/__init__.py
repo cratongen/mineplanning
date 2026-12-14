@@ -47,6 +47,8 @@ from mineplanning._mineplanning import (
     offset_polygon,
     offset_polyline,
     polygon_boolean,
+    ramp_volume_constant_radius,
+    ramp_volume_straight,
     simplify_polyline,
     snap_bench,
     solve_gle_surface,
@@ -58,9 +60,11 @@ from mineplanning._mineplanning import (
 from mineplanning._pit_design import (
     DesignedPit,
     PitReconciliation,
+    RampVolume,
     design_dump,
     design_pit,
     pit_panels,
+    ramp_volume_pappus,
     replay_pit_design,
 )
 from mineplanning._protocol import (
@@ -166,6 +170,7 @@ __all__ = [
     "PushbackResult",
     "PushbackRules",
     "RampRule",
+    "RampVolume",
     "RealisationPits",
     "SectionSlopeResult",
     "SlopeAcceptance",
@@ -204,6 +209,9 @@ __all__ = [
     "pit_panels",
     "polygon_boolean",
     "pseudoflow_max_closure",
+    "ramp_volume_constant_radius",
+    "ramp_volume_pappus",
+    "ramp_volume_straight",
     "replay_pit_design",
     "select_pushbacks",
     "select_stopes",

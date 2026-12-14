@@ -5,7 +5,9 @@ bench. `design_pit` turns it into toe and crest strings with a 20 m spiral
 ramp at 10 % gradient that ends on a flat exit road, the reconciliation splits
 the shell-to-design difference into discretization and ramp terms and reports
 the achieved overall slope per sector, and the recipe replays the design bit
-for bit. A sub-blocked copy of the model reconciles sub-block by sub-block. The same shell under an inclined topography stops where its walls
+for bit. A sub-blocked copy of the model reconciles sub-block by sub-block. Screening
+estimates give the ramp volume without a design, and the same shell on 5 m blocks
+gives the same 10 m benches and tonnes. The same shell under an inclined topography stops where its walls
 daylight, and the void below the ground is the mined volume. A waste dump on a
 flat 300 x 200 m footprint closes at its apex, and a second one drapes over an
 inclined slope with 5 m berms and gives a closed solid of its volume.
@@ -101,6 +103,34 @@ for az, osa in zip(rec.sectors["azimuth_deg"], rec.sectors["osa_deg"], strict=Tr
 # Bench-phase panels for scheduling: one phase here, so the panels sum to the design.
 panels = mp.pit_panels([pit], model, econ)
 assert np.isclose(np.sum(panels["tonnes"]), summary["design"][0], rtol=1e-12)
+
+# Ramp-volume screening needs no design: a 20 m road replacing a 6 m berm adds 14 m of wall.
+w_eff = 20.0 - 6.0
+straight = mp.ramp_volume_straight(w_eff, 60.0, 0.10)
+curved = mp.ramp_volume_constant_radius(w_eff, 60.0, 0.10, 100.0)
+print(f"screening: straight wall {straight:,.0f} m3, 100 m radius {curved:,.0f} m3")
+# The design's own ramp volume per bench is the section difference against the no-ramp
+# design. Here the shell footprints already reach past most of the road cut, so it is
+# smaller than the screening estimate; at 2.7 t/m3 it is the reconciled ramp tonnage.
+slices = pit.ramp_slice_volumes()
+print(f"design ramp slices: {np.sum(slices):,.0f} m3")
+assert np.isclose(2.7 * np.sum(slices), summary["delta_ramp"][0], rtol=1e-9)
+
+# The same shell on 5 m blocks: each 10 m bench spans two block layers, and the design
+# and its tonnes match the 10 m model.
+fine5 = {**model, "size": (10.0, 10.0, 5.0), "count": (nx, ny, 12)}
+fine5["columns"] = {
+    name: np.repeat(v.reshape(nz, -1), 2, axis=0).reshape(-1) for name, v in model["columns"].items()
+}
+shell5 = np.repeat(shell.reshape(nz, -1), 2, axis=0).reshape(-1)
+pit5 = mp.design_pit(fine5, shell5, slopes, ramps=[ramp], min_floor_width_m=30.0, smoothing_radius_m=20.0)
+assert all(np.array_equal(a.coords, b.coords) for a, b in zip(pit.strings, pit5.strings, strict=True))
+rec5 = pit5.reconcile(fine5, econ)
+assert np.allclose(rec5.summary["design"], summary["design"], rtol=1e-9)
+assert np.allclose(rec5.by_bench["tonnes_design"], by_bench["tonnes_design"], rtol=1e-9)
+print(
+    f"5 m blocks: {pit5.n_benches} benches of {pit5.bench_height_m:.0f} m, design {rec5.summary['design'][0]:,.0f} t"
+)
 
 again = mp.replay_pit_design(pit.recipe, model, slopes)
 assert all(np.array_equal(a.coords, b.coords) for a, b in zip(pit.strings, again.strings, strict=True))

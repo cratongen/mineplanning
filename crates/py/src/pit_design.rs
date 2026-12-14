@@ -4,9 +4,9 @@ use mineplanning_design::geom2d::{
 };
 use mineplanning_design::pit_design::{
     BenchString, DesignRecipe, PitDesign, PitDesignParams, RampRule, RampStation, SegmentOverride,
-    StringKind, VertexPin, design_pit, pit_surface, pit_void, replay_pit_design,
-    subblock_section_fractions,
+    StringKind, VertexPin, bench_shares, design_pit, pit_surface, pit_void, replay_pit_design,
 };
+use mineplanning_design::ramp_volume;
 use mineplanning_design::topo::Topography;
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
@@ -360,6 +360,121 @@ fn snap_bench(z: f64, z0: f64, bench_height_m: f64) -> PyResult<i64> {
     Ok(geom2d::snap_bench(z, z0, bench_height_m))
 }
 
+/// Straight-wall screening estimate of the rock a haul ramp adds.
+///
+/// A ramp of effective width `W_eff` that descends a straight wall of depth `D` at
+/// gradient `g` pushes the wall above it outward by `W_eff`, which adds
+/// `W_eff D^2 / (2 g)` cubic metres. Use it to screen pits before any bench is projected;
+/// `DesignedPit.reconcile` reports the exact ramp tonnage of a design.
+///
+/// Parameters
+/// ----------
+/// w_eff_m : float
+///     Effective ramp width: the road width less the berm the road replaces (the full
+///     road width when it is cut into a face without a berm).
+/// depth_m : float
+///     Wall height the ramp descends, crest to floor.
+/// gradient : float
+///     Ramp gradient as a ratio (0.10 for 10 %).
+///
+/// Returns
+/// -------
+/// float
+///     Added volume in cubic metres.
+///
+/// Raises
+/// ------
+/// InvalidInput
+///     For a width or gradient that is not positive, or a negative depth.
+///
+/// Examples
+/// --------
+/// >>> mp.ramp_volume_straight(20.0, 300.0, 0.10)
+/// 9000000.0
+#[pyfunction]
+fn ramp_volume_straight(w_eff_m: f64, depth_m: f64, gradient: f64) -> PyResult<f64> {
+    ramp_volume::straight_wall_ramp_volume(w_eff_m, depth_m, gradient).map_err(to_py)
+}
+
+/// Constant-radius screening estimate of the rock a spiral ramp adds on a vertical wall.
+///
+/// With the ramp's inside edge on a plan circle of radius `rho` (centre on the pit side)
+/// and a vertical wall, the Pappus integral has the closed form
+/// `W_eff D^2 / (2 g) (1 + W_eff / (2 rho))`: the straight-wall volume grown by the
+/// longer path of the section centroid.
+///
+/// Parameters
+/// ----------
+/// w_eff_m, depth_m, gradient : float
+///     As in :func:`ramp_volume_straight`; `gradient` holds along the inside edge.
+/// radius_m : float
+///     Plan radius of the inside edge.
+///
+/// Returns
+/// -------
+/// float
+///     Added volume in cubic metres.
+///
+/// Raises
+/// ------
+/// InvalidInput
+///     For a width, gradient or radius that is not positive, or a negative depth.
+///
+/// Examples
+/// --------
+/// >>> round(mp.ramp_volume_constant_radius(20.0, 100.0, 0.10, 220.0))
+/// 1045455
+#[pyfunction]
+fn ramp_volume_constant_radius(
+    w_eff_m: f64,
+    depth_m: f64,
+    gradient: f64,
+    radius_m: f64,
+) -> PyResult<f64> {
+    ramp_volume::constant_radius_ramp_volume(w_eff_m, depth_m, gradient, radius_m).map_err(to_py)
+}
+
+/// Pappus ramp-volume integral over stations; `ramp_volume_pappus` wraps it.
+#[pyfunction]
+#[pyo3(signature = (chainage, wall_height, curvature, w_eff, wall_angle_deg, switchback, bench = None, bench_slice_m3 = None))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn _ramp_volume_pappus<'py>(
+    py: Python<'py>,
+    chainage: PyReadonlyArray1<'py, f64>,
+    wall_height: PyReadonlyArray1<'py, f64>,
+    curvature: PyReadonlyArray1<'py, f64>,
+    w_eff: PyReadonlyArray1<'py, f64>,
+    wall_angle_deg: PyReadonlyArray1<'py, f64>,
+    switchback: PyReadonlyArray1<'py, bool>,
+    bench: Option<PyReadonlyArray1<'py, u32>>,
+    bench_slice_m3: Option<PyReadonlyArray1<'py, f64>>,
+) -> PyResult<(
+    f64,
+    f64,
+    f64,
+    Bound<'py, PyArray1<bool>>,
+    Bound<'py, PyArray1<u32>>,
+)> {
+    let r = ramp_volume::pappus_ramp_volume(
+        chainage.as_slice()?,
+        wall_height.as_slice()?,
+        curvature.as_slice()?,
+        w_eff.as_slice()?,
+        wall_angle_deg.as_slice()?,
+        switchback.as_slice()?,
+        bench.as_ref().map(|b| b.as_slice()).transpose()?,
+        bench_slice_m3.as_ref().map(|b| b.as_slice()).transpose()?,
+    )
+    .map_err(to_py)?;
+    Ok((
+        r.volume_m3,
+        r.pappus_m3,
+        r.slice_m3,
+        frozen(py, r.overlap)?,
+        frozen(py, r.slice_benches)?,
+    ))
+}
+
 /// Haul ramp rule for `design_pit`: one ramp from the pit floor to an exit.
 ///
 /// A design may carry several rules; each ramp spirals up the walls, may
@@ -688,6 +803,8 @@ struct CoreJson {
     clipped_strings: Vec<BenchString>,
     ramp: Vec<RampStation>,
     sections: Vec<Region>,
+    #[serde(default)]
+    sections_no_ramp: Vec<Region>,
     fractions: Vec<f64>,
     fractions_no_ramp: Vec<f64>,
     bench_of_block: Vec<i32>,
@@ -713,18 +830,37 @@ impl PyPitDesignCore {
         self.inner.floor_layer
     }
 
-    /// Fraction of each sub-block inside the design, from the bench sections.
-    fn subblock_fractions<'py>(
+    /// Pieces of every block (or sub-block) on the bench slabs it crosses: item, bench,
+    /// height share, and plan shares inside the design and no-ramp sections.
+    #[allow(clippy::type_complexity)]
+    #[pyo3(signature = (grid_args, sub_args = None))]
+    fn bench_shares<'py>(
         &self,
         py: Python<'py>,
         grid_args: GridArgs,
-        sub_args: SubArgs,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        sub_args: Option<SubArgs>,
+    ) -> PyResult<(
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+    )> {
         let g = grid(grid_args)?;
-        let subs = subblocks(&g, sub_args)?;
-        let f = subblock_section_fractions(&self.inner.sections, self.inner.floor_layer, &g, &subs)
-            .map_err(to_py)?;
-        frozen(py, f)
+        let subs = sub_args.map(|s| subblocks(&g, s)).transpose()?;
+        let shares = bench_shares(&self.inner, &g, subs.as_ref()).map_err(to_py)?;
+        Ok((
+            frozen(py, shares.iter().map(|s| s.item as i64).collect())?,
+            frozen(py, shares.iter().map(|s| s.bench).collect())?,
+            frozen(py, shares.iter().map(|s| s.height).collect())?,
+            frozen(py, shares.iter().map(|s| s.design).collect())?,
+            frozen(py, shares.iter().map(|s| s.no_ramp).collect())?,
+        ))
+    }
+
+    /// Per bench, the bench height times the section area less the no-ramp section area.
+    fn ramp_slice_volumes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.ramp_slice_volumes().map_err(to_py)?)
     }
 
     #[getter]
@@ -891,6 +1027,7 @@ impl PyPitDesignCore {
             clipped_strings: p.clipped_strings.clone(),
             ramp: p.ramp.clone(),
             sections: p.sections.clone(),
+            sections_no_ramp: p.sections_no_ramp.clone(),
             fractions: p.fractions.clone(),
             fractions_no_ramp: p.fractions_no_ramp.clone(),
             bench_of_block: p.bench_of_block.clone(),
@@ -915,6 +1052,7 @@ impl PyPitDesignCore {
                 clipped_strings: c.clipped_strings,
                 ramp: c.ramp,
                 sections: c.sections,
+                sections_no_ramp: c.sections_no_ramp,
                 fractions: c.fractions,
                 fractions_no_ramp: c.fractions_no_ramp,
                 bench_of_block: c.bench_of_block,
@@ -1229,6 +1367,9 @@ pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(simplify_polyline, m)?)?;
     m.add_function(wrap_pyfunction!(clean_string, m)?)?;
     m.add_function(wrap_pyfunction!(snap_bench, m)?)?;
+    m.add_function(wrap_pyfunction!(ramp_volume_straight, m)?)?;
+    m.add_function(wrap_pyfunction!(ramp_volume_constant_radius, m)?)?;
+    m.add_function(wrap_pyfunction!(_ramp_volume_pappus, m)?)?;
     m.add_function(wrap_pyfunction!(_design_pit, m)?)?;
     m.add_function(wrap_pyfunction!(_replay_pit_design, m)?)?;
     m.add_function(wrap_pyfunction!(_design_dump, m)?)?;
