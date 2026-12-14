@@ -98,7 +98,7 @@ The model here is a plain mapping of NumPy arrays. Any object whose `__minetypes
 | Pushbacks and pit reserves | `select_pushbacks`, `evaluate_pit_reserves` | [Pushbacks and pit reserves](guide/pushbacks-and-pit-reserves.md) |
 | Stope frameworks and candidates | `StopeFramework`, `StopeRules`, `generate_stope_candidates` | [Underground frameworks and stope candidates](guide/stope-candidates.md) |
 | Pillar conflicts and stope selection | `build_pillar_conflicts`, `select_stopes`, `select_stopes_cvar`, `solve_lp`, `solve_mip` | [Pillar conflicts and stope selection](guide/stope-selection.md) |
-| Underground development | `dubins_path_3d`, `design_underground_development`, `optimize_stopes_with_development` | [Underground development and graded Dubins paths](guide/underground-development.md) |
+| Underground development | `dubins_path_3d`, `design_underground_development`, `optimize_stopes_with_development`, `locate_shaft_and_orepass`, `npv_access_junction` | [Underground development and graded Dubins paths](guide/underground-development.md) |
 | Pit and dump design | `design_pit`, `DesignedPit.reconcile`, `pit_panels`, `design_dump` | [Parametric pit and dump design](guide/pit-design.md) |
 | Slope checks | `check_pit_slopes`, `check_section_2d` | [Limit-equilibrium slope checks](guide/slope-checks.md) |
 | Acceptance checks | the tests and the asserts in each example | [Acceptance checks](guide/acceptance-checks.md) |

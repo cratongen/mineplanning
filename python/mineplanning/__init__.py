@@ -2,6 +2,12 @@
 
 import copyreg
 
+from mineplanning._access import (
+    AccessJunction,
+    ShaftLocation,
+    locate_shaft_and_orepass,
+    npv_access_junction,
+)
 from mineplanning._mineplanning import (
     BenchString,
     BlockValuation,
@@ -141,6 +147,7 @@ for _cls in (
 del _cls
 
 __all__ = [
+    "AccessJunction",
     "BenchString",
     "BlockValuation",
     "ConflictGraph",
@@ -175,6 +182,7 @@ __all__ = [
     "RampVolume",
     "RealisationPits",
     "SectionSlopeResult",
+    "ShaftLocation",
     "SlopeAcceptance",
     "SlopeCheckParams",
     "SlopeCheckResult",
@@ -206,6 +214,8 @@ __all__ = [
     "evaluate_economics",
     "evaluate_pit_reserves",
     "generate_stope_candidates",
+    "locate_shaft_and_orepass",
+    "npv_access_junction",
     "offset_polygon",
     "offset_polyline",
     "optimize_stopes_with_development",

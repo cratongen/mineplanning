@@ -6,6 +6,10 @@ graded Dubins legs (minimum radius 25 m, gradient 1 in 7). Each opened level get
 crosscut to a junction outside the stope standoff and an ore drive along strike on the
 footwall side. The cost of the decline and access to each level then feeds back into stope
 selection as a level opening cost, until the selection repeats.
+
+The last part works at mine scale. It places a hoisting shaft and an orepass for a mine on
+two declines by trying every haul and tipping level, and finds the junction of a connector
+to two drawpoints that maximises NPV.
 """
 
 import collections
@@ -172,3 +176,76 @@ for c in sel.selected:
 tonnes = float((phi * cell * density).sum())
 assert abs(sel.by_level["diluted_tonnes"].sum() - tonnes) <= 1e-11 * tonnes
 print(f"balance holds: {tonnes:.1f} t in {len(sel.selected_ids)} stopes")
+
+
+# Shaft and orepass for a deeper mine on two declines (decline 1 stops at -100 RL). Every
+# haul level, top tipping level and intermediate tipping level is tried, with the orepass
+# and shaft drives solved as a weighted star on each tuple.
+levels = np.arange(300.0, -301.0, -100.0)
+upper = levels >= -100.0
+access_xy = np.vstack(
+    [
+        np.column_stack([0.9 * (300.0 - levels), np.zeros(7)]),
+        np.column_stack([0.6 * (300.0 - levels[upper]), 120.0 + 0.3 * (300.0 - levels[upper])]),
+    ]
+)
+access_rl = np.concatenate([levels, levels[upper]])
+ore_t = np.array([0.4, 0.8, 1.6, 2.2, 2.0, 1.4, 0.6, 0.2, 0.5, 0.9, 0.7, 0.3]) * 3e6
+loc = mp.locate_shaft_and_orepass(
+    access_xy,
+    access_rl,
+    ore_t,
+    decline=[0] * 7 + [1] * 5,
+    decline_gradient=[1 / 7, 1 / 6],
+    standoff_line=((900.0, -200.0), (950.0, 600.0)),
+    surface_rl=1000.0,
+    shaft_sump_m=120.0,
+    shaft_cost_per_m=25000.0,
+    orepass_cost_per_m=1210.0,
+    orepass_fixed_cost=1.0e6,
+    drive_cost_per_m=3265.0,
+    drive_haul_cost_per_tkm=0.75,
+    decline_up_cost_per_tkm=0.75,
+    decline_down_cost_per_tkm=0.85,
+)
+print(
+    f"haul level {loc.haul_level_rl:.0f} RL, tipping levels {loc.tipping_levels_rl}, "
+    f"orepass {np.round(loc.orepass_xy, 1).tolist()}, shaft {np.round(loc.shaft_xy, 1).tolist()}, "
+    f"cost {loc.total_cost:,.0f} over {len(loc.candidates)} level tuples"
+)
+
+# Check 6: every tonne reaches the shaft through one drive, the drives sum to the drive
+# cost, and no tuple is cheaper than the one returned.
+tun = loc.tunnels
+to_shaft = tun["access"] == -1
+assert abs(tun["tonnes"][~to_shaft].sum() - ore_t.sum()) <= 1e-9 * ore_t.sum()
+assert abs(tun["tonnes"][to_shaft][0] - ore_t.sum()) <= 1e-9 * ore_t.sum()
+assert abs(tun["cost"].sum() - loc.drive_cost) <= 1e-9 * loc.drive_cost
+assert loc.total_cost == loc.candidates["total_cost"].min()
+
+# A connector from a breakout point to two drawpoints worth 60 M and 40 M: the junction
+# that maximises NPV at 10% a year, with both branches driven at once from the junction.
+breakout, dp1, dp2 = (0.0, 0.0, 0.0), (900.0, 500.0, 0.0), (1000.0, -300.0, 0.0)
+j = mp.npv_access_junction(
+    breakout,
+    dp1,
+    dp2,
+    value_1=60e6,
+    value_2=40e6,
+    cost_per_m=6000.0,
+    advance_m_per_year=1560.0,
+    discount_rate=0.10,
+)
+print(
+    f"junction {j.case} at {np.round(j.junction, 1).tolist()} after {j.iterations} iterations, "
+    f"links {np.round(j.link_lengths_m, 1).tolist()} m, NPV {j.npv:,.0f}"
+)
+
+# Check 7: no point on a 1 m grid over the triangle's box earns more.
+gx, gy = np.meshgrid(np.arange(0.0, 1000.5, 1.0), np.arange(-300.0, 500.5, 1.0))
+grid = np.column_stack([gx.ravel(), gy.ravel()])
+r, vc = 1.10, 6000.0 * 1560.0 / math.log(1.10)
+l0, l1, l2 = (np.linalg.norm(grid - np.array(p[:2]), axis=1) for p in (breakout, dp1, dp2))
+npv = (60e6 + vc) * r ** (-(l0 + l1) / 1560.0) + (40e6 + vc) * r ** (-(l0 + l2) / 1560.0)
+npv -= vc * (r ** (-l0 / 1560.0) + 1.0)
+assert npv.max() <= j.npv

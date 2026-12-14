@@ -3,6 +3,7 @@ use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
+mod access;
 mod design;
 mod economics;
 mod pit;
@@ -119,6 +120,7 @@ fn _mineplanning(m: &Bound<PyModule>) -> PyResult<()> {
     pit::register(m)?;
     pushbacks::register(m)?;
     design::register(m)?;
+    access::register(m)?;
     pit_design::register(m)?;
     slope::register(m)?;
     Ok(())

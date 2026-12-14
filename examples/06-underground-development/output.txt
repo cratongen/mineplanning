@@ -9,3 +9,5 @@ ore_drive_m [52.0, 52.0]
 opening_cost [2354444.0, 2630537.9]
 10 headings, 921.7 m, tunnel volume 25,121 m3
 balance holds: 19892.4 t in 6 stopes
+haul level -100 RL, tipping levels (0.0, 100.0), orepass [360.0, 0.0], shaft [910.4, -34.4], cost 63,268,572 over 60 level tuples
+junction interior at [599.7, 94.8, 0.0] after 8 iterations, links [607.1, 504.3, 562.3] m, NPV 83,659,744

@@ -1,6 +1,6 @@
 # Underground development and graded Dubins paths
 
-Selected stopes need a way in. `dubins_path_2d` and `dubins_path_3d` find the shortest drive between two poses under a turning radius and a gradient limit, `design_underground_development` uses them to lay out a decline, level accesses and ore drives, and `optimize_stopes_with_development` feeds the cost of that development back into stope selection.
+Selected stopes need a way in. `dubins_path_2d` and `dubins_path_3d` find the shortest drive between two poses under a turning radius and a gradient limit, `design_underground_development` uses them to lay out a decline, level accesses and ore drives, and `optimize_stopes_with_development` feeds the cost of that development back into stope selection. `locate_shaft_and_orepass` and `npv_access_junction` site a shaft, an orepass and an access junction at mine scale.
 
 ## Planar Dubins paths
 
@@ -147,6 +147,51 @@ RSL high: plan 420.00 m, 1 loops
 
 The full script, with its checks and printed output, is on the [Underground development](../examples/06-underground-development.md) example page. It lays out the decline, accesses and drives for selected stopes and runs the cost feedback.
 
+## Shaft, orepass and access junction
+
+Two functions place strategic access before any graded design.
+
+`locate_shaft_and_orepass` sites a vertical hoisting shaft and an orepass for a mine on one
+or more declines, after Volz, Brazil and Thomas (AASMP ch. 34). You give the plan position,
+elevation, decline and life-of-mine tonnes of every decline access point, a standoff line the
+shaft must sit on, and cost rates. The function tries every haul level `L1`, every top
+tipping level `L3 > L1` and every intermediate tipping level `L1 < L2 < L3`. In each tuple,
+ore travels along its own decline to the cheapest tipping level that decline reaches, and the
+level drives form a star: each decline access on a tipping level joins the orepass `x` with
+weight `d + h t` per metre, and the orepass joins the shaft with weight `d + h sum(t)`. The
+shaft sits at the foot of the perpendicular from `x` on the standoff line, so the drive cost
+`sum_i w_i |x - p_i| + w_6 dist(x, l)` is convex in `x`. A Weiszfeld iteration minimises it,
+with a Newton step in place of a Weiszfeld step whenever the Newton step costs less, and an
+exact optimality test on the kinks at the access points and on the line. The shaft, orepass,
+decline haulage and drive costs add up per tuple, and the cheapest tuple wins.
+`candidates` keeps every tuple, and `tunnels` lists the drives of the winner with their
+tonnes, which sum to the ore mined.
+
+`npv_access_junction` places the junction of one access to two drawpoints that maximises NPV
+under continuous discounting, after Sirinanda et al. (AASMP ch. 35). The trunk from the
+breakout point goes first, then both branches at once. The vertex tests run first; otherwise
+a fixed-point iteration on two angles at the junction solves the discount equations. Each step
+puts the junction on the two circles that see the triangle's sides under those angles, which
+replaces the source's arcsine form. The function raises `SolverError` when the fixed point
+leaves the triangle or is worth less than a vertex.
+
+Neither method holds a gradient or curvature limit: drives and links are straight segments.
+The ch. 35 case-study coordinates do not reproduce its own Tables 1 and 3, so the tests check
+the junction against a grid search and the mining-kb check, not against the printed numbers.
+With the printed points at 10% a year the optimum is the drawpoint at (800, 800, 0).
+
+```python
+j = mp.npv_access_junction(
+    (0.0, 0.0, 0.0), (900.0, 500.0, 0.0), (1000.0, -300.0, 0.0),
+    value_1=60e6, value_2=40e6, cost_per_m=6000.0, advance_m_per_year=1560.0, discount_rate=0.10,
+)
+print(j.case, [round(float(v), 1) for v in j.junction], f"NPV {j.npv:,.0f}")
+```
+
+```text
+interior [599.7, 94.8, 0.0] NPV 83,659,744
+```
+
 ## References
 
 - Dubins, L. E. (1957). On curves of minimal length with a constraint on average
@@ -156,3 +201,8 @@ The full script, with its checks and printed output, is on the [Underground deve
   Autonomous Systems*, 34(4), 179-202.
 - Chitsaz, H., and LaValle, S. M. (2007). Time-optimal paths for a Dubins airplane.
   *Proceedings of the 46th IEEE Conference on Decision and Control*, 2379-2384.
+- Volz, R., Brazil, M., and Thomas, D. A. Strategic optimisation of a vertical hoisting shaft
+  in the Callie underground mine. AASMP ch. 34, 591-605.
+- Sirinanda, K. G., Brazil, M., Grossman, P. A., Rubinstein, J. H., and Thomas, D. A.
+  Strategic underground mine access design to maximise the net present value. AASMP ch. 35,
+  607-624.

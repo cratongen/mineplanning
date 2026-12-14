@@ -4,6 +4,7 @@ from typing import Any, Literal, TypeAlias
 import numpy as np
 from numpy.typing import NDArray
 
+from mineplanning._access import AccessJunction, ShaftLocation
 from mineplanning._pit_design import DesignedPit, RampVolume
 from mineplanning._protocol import DevelopmentFeedback, Mesh, Polylines, Table
 
@@ -1075,6 +1076,56 @@ def optimize_stopes_with_development(
 def _design_underground_development(
     framework: StopeFramework, selection: StopeSelectionResult, rules: DevelopmentRules
 ) -> DevelopmentLayout: ...
+
+# Shaft and orepass location and the NPV access junction (L13)
+
+def locate_shaft_and_orepass(
+    access_xy: Any,
+    access_rl: Any,
+    tonnes: Any,
+    *,
+    standoff_line: tuple[tuple[float, float], tuple[float, float]],
+    surface_rl: float,
+    shaft_cost_per_m: float,
+    orepass_cost_per_m: float,
+    drive_cost_per_m: float,
+    drive_haul_cost_per_tkm: float,
+    decline_up_cost_per_tkm: float,
+    decline_down_cost_per_tkm: float,
+    decline: Any = None,
+    decline_gradient: float | Sequence[float] = 1.0 / 7.0,
+    shaft_sump_m: float = 0.0,
+    orepass_fixed_cost: float = 0.0,
+) -> ShaftLocation: ...
+def npv_access_junction(
+    portal: Sequence[float],
+    drawpoint_1: Sequence[float],
+    drawpoint_2: Sequence[float],
+    *,
+    value_1: float,
+    value_2: float,
+    cost_per_m: float,
+    advance_m_per_year: float,
+    discount_rate: float,
+) -> AccessJunction: ...
+def _locate_shaft_and_orepass(
+    xy: NDArray[np.float64],
+    rl: NDArray[np.float64],
+    tonnes: NDArray[np.float64],
+    decline: NDArray[np.uint32],
+    decline_gradient: NDArray[np.float64],
+    standoff_line: tuple[tuple[float, float], tuple[float, float]],
+    rates: Sequence[float],
+) -> tuple[dict[str, NDArray[Any]], int, dict[str, NDArray[Any]]]: ...
+def _npv_access_junction(
+    portal: tuple[float, float, float],
+    drawpoint_1: tuple[float, float, float],
+    drawpoint_2: tuple[float, float, float],
+    values: tuple[float, float],
+    cost_per_m: float,
+    advance_m_per_year: float,
+    discount_rate: float,
+) -> tuple[str, NDArray[np.float64], tuple[float, float, float], float, int]: ...
 
 # Parametric pit and dump design (M7)
 
