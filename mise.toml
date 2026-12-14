@@ -46,6 +46,10 @@ run = [
 description = "actionlint (with shellcheck) over .github/workflows"
 run = "actionlint"
 
+[tasks.bench]
+description = "criterion scale benchmarks on seeded synthetic models, one per row of the README performance table; MP_BENCH_ROUNDS sets the interleaved rounds (default 3)"
+run = "cargo bench -p mineplanning-bench --bench scale"
+
 [tasks.verify]
 depends = ["lint", "lint-ci", "test"]
 

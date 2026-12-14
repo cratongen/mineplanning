@@ -367,21 +367,32 @@ may start from M1.
 
 ## Performance
 
-No performance numbers are reported before code and benchmarks exist. Every
-number in this table will come from a reproducible benchmark we run on the same
-machine and in the same session using `criterion` (Rust) and interleaved
-multi-round timings reporting medians with system load noted, comparing
-`mineplanning` against reference datasets (such as MineLib) and external baselines.
+`mise run bench` runs the `criterion` benches in `crates/bench` on seeded synthetic models,
+one per row below. Each workload is built and checked once (closure, nesting, mass and
+metal balance, solver status, standoffs), then timed in flat sampling mode, 10 samples per
+round. Rounds interleave the workloads, and `MP_BENCH_ROUNDS` sets their count (default
+3). The `mineplanning` column gives the median of the round medians and, in brackets,
+the lowest and highest round median.
+
+Test machine and run (2026-12-14): Intel Core Ultra 9 275HX (24 cores, hybrid
+performance and efficiency cores), 128 GB RAM, Windows 11 Business 10.0.26200, Rust
+1.97.1 (`x86_64-pc-windows-gnullvm`), `cargo bench` release profile, 3 rounds,
+`RAYON_NUM_THREADS` unset. CPU load, sampled every 60 s during the run
+(`Win32_Processor.LoadPercentage`), had a median of 19 % and ranged from 0 to 79 %;
+desktop applications and another build ran beside the benchmark. The single-threaded
+precedence build took 87.5 s in round 1 and 36.7 s to 39.4 s in rounds 2 and 3; the
+cause of that spread is not measured. No external baseline was run, and the MineLib
+instances are not measured.
 
 | Workload | Dataset | `mineplanning` | External baseline |
 | --- | --- | --- | --- |
-| Slope-cone transitive reduction (M1) | $400 \times 400 \times 60$ block model, 8 sectors | not measured | not measured |
-| Ultimate pit pseudoflow solve (M3) | MineLib `zuck_small` / `marvin` / $10^6$-block synthetic | not measured | not measured |
-| Warm-started nested shells, 48 factors (M3) | $10^6$-block synthetic model | not measured | not measured |
-| Section-DP stope generation + clique selection (M2/M4) | 20 levels $\times$ 50 sections | not measured | not measured |
-| 3D graded Dubins decline layout (M6) | 15 levels with stope keep-out solids | not measured | not measured |
-| Parametric pit design with spiral ramp (M7) | 30-bench shell, 2 switchbacks | not measured | not measured |
-| 2D limit-equilibrium search + Monte Carlo PoF (M8) | 8 wall sectors, 4,000 trial surfaces/sector | not measured | not measured |
+| Slope-cone transitive reduction (M1) | $400 \times 400 \times 60$ blocks ($9.6 \times 10^6$), 8 sectors, `max_bench_span` 8; 84,677,036 arcs | 39.4 s [36.7 s to 87.5 s] | not measured |
+| Ultimate pit pseudoflow solve (M3) | $200 \times 200 \times 25$ synthetic copper model ($10^6$ blocks, 8,582,496 arcs), `race` rule; MineLib `zuck_small` / `marvin` not measured | 0.76 s [0.71 s to 1.08 s] | not measured |
+| Warm-started nested shells, 48 factors (M3) | the same $10^6$-block model, revenue factors 0.300 to 1.475 | 16.0 s [11.3 s to 16.0 s] | not measured |
+| Section-DP stope generation + clique selection (M2/M4) | 20 levels $\times$ 50 sections, 30 cells across a vein dipping 76 degrees: 3,720 candidates, 263,624 pillar conflicts, exact MIP | 9.9 s [9.7 s to 24.2 s] | not measured |
+| 3D graded Dubins decline layout (M6) | 15-level vein, 86 selected stopes on 8 levels as keep-out solids | 0.43 s [0.42 s to 1.01 s] | not measured |
+| Parametric pit design with spiral ramp (M7) | 30-bench cone shell ($122 \times 122 \times 30$ blocks), 20 m ramp at 10 %, 2 switchbacks | 8.2 s [7.9 s to 8.5 s] | not measured |
+| 2D limit-equilibrium search + Monte Carlo PoF (M8) | 6-bench pit, 8 wall sectors, one section each, 4,000 trial surfaces per section, 1,000 to 4,000 Monte Carlo trials | 11.4 s [11.0 s to 11.6 s] | not measured |
 
 ## Agent plugin
 
