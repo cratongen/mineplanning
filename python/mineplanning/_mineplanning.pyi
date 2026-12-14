@@ -426,6 +426,14 @@ def _evaluate_economics(
     n_scenarios: int | None = None,
     probabilities: NDArray[np.float64] | None = None,
 ) -> BlockValuation: ...
+def _evaluate_subblock_economics(
+    grid_args: tuple[Any, ...],
+    econ: EconomicModel,
+    sub_args: tuple[NDArray[np.uint64], NDArray[np.float64], NDArray[np.float64]],
+    density: NDArray[np.float64],
+    grades: Mapping[str, NDArray[np.float64]],
+    revenue_factor: float | None = None,
+) -> BlockValuation: ...
 def _build_slope_precedence(
     grid_args: tuple[Any, ...],
     slopes: SlopeSectorTable,
@@ -856,6 +864,8 @@ def _select_stopes(
     mip: MipSettings | None,
     fractions: Mapping[int, tuple[NDArray[np.float64], NDArray[np.float64]]] | None,
     cure_lag_days: float,
+    subblocks: tuple[tuple[Any, ...], tuple[NDArray[np.uint64], NDArray[np.float64], NDArray[np.float64]]]
+    | None = None,
 ) -> StopeSelectionResult: ...
 def _select_stopes_cvar(
     framework: StopeFramework,
@@ -1193,6 +1203,11 @@ class _PitDesignCore:
     findings: list[tuple[str, str]]
     sections: list[Rings]
     ramp_columns: dict[str, NDArray[Any]]
+    def subblock_fractions(
+        self,
+        grid_args: tuple[Any, ...],
+        sub_args: tuple[NDArray[np.uint64], NDArray[np.float64], NDArray[np.float64]],
+    ) -> NDArray[np.float64]: ...
     def surface(self) -> tuple[NDArray[np.float64], NDArray[np.uint32]]: ...
     def void(self) -> tuple[NDArray[np.float64], NDArray[np.uint32], list[NDArray[np.float64]]]: ...
     def to_json(self) -> str: ...

@@ -5,6 +5,7 @@ ramp: 644 stations, 791 m plan length
    waste_tonnes: shell      3,337,200  discretization       -3,525  ramp      +71,752  design      3,405,427
 contained_metal: shell      3,456,000  discretization       -7,284  ramp           +0  design      3,448,716
           value: shell    128,109,600  discretization     -277,031  ramp     -143,503  design    127,689,065
+sub-blocked: design ore 1,737,858 t against 1,724,358 t on whole blocks
 sector   0.0 deg: overall slope 32.65 deg
 sector  90.0 deg: overall slope 32.65 deg
 sector 180.0 deg: overall slope 32.65 deg

@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::MineplanningError;
-use crate::grid::BlockGrid;
+use crate::grid::{BlockGrid, SubBlocks};
 use crate::table::{Column, ColumnValues, Table};
 
 /// Fixed chunk length. Parallel fills split on this size, not on the thread count.
@@ -352,7 +352,51 @@ pub fn evaluate_economics(
     grades: &BTreeMap<String, Vec<f64>>,
     revenue_factor: Option<f64>,
 ) -> Result<BlockValuation, MineplanningError> {
-    let n = grid.n_blocks();
+    let volume = grid.cell_volume();
+    value_blocks(
+        grid,
+        econ,
+        grid.n_blocks(),
+        density,
+        grades,
+        revenue_factor,
+        |i| (volume, grid.centroid_z(grid.ijk_of_node(i).2)),
+    )
+}
+
+/// Value the sub-blocks of `grid`, one density and grade per sub-block. Each sub-block is
+/// routed as a block of its own volume at its own centroid elevation; depth costs of a
+/// destination without `reference_z` measure from the top layer centroid of `grid`, as in
+/// [`evaluate_economics`].
+pub fn evaluate_subblock_economics(
+    grid: &BlockGrid,
+    subs: &SubBlocks,
+    econ: &EconomicModel,
+    density: &[f64],
+    grades: &BTreeMap<String, Vec<f64>>,
+    revenue_factor: Option<f64>,
+) -> Result<BlockValuation, MineplanningError> {
+    value_blocks(
+        grid,
+        econ,
+        subs.len(),
+        density,
+        grades,
+        revenue_factor,
+        |i| (subs.volume(grid, i), subs.centroid_z(grid, i)),
+    )
+}
+
+/// Routes `n` blocks; `place(i)` is the volume and centroid elevation of block `i`.
+fn value_blocks(
+    grid: &BlockGrid,
+    econ: &EconomicModel,
+    n: usize,
+    density: &[f64],
+    grades: &BTreeMap<String, Vec<f64>>,
+    revenue_factor: Option<f64>,
+    place: impl Fn(usize) -> (f64, f64) + Sync,
+) -> Result<BlockValuation, MineplanningError> {
     if density.len() != n {
         return Err(MineplanningError::InvalidInput(format!(
             "density length {} does not match the block count {n}",
@@ -369,7 +413,6 @@ pub fn evaluate_economics(
     }
     let lambda = econ.lambda(revenue_factor)?;
     let (eval_dests, grade_names) = routing(grid, econ, |name| grades.contains_key(name))?;
-    let volume = grid.cell_volume();
     let default_z = grid.top_centroid_z();
 
     let grade_cols: Vec<&[f64]> = grade_names
@@ -393,14 +436,14 @@ pub fn evaluate_economics(
             let base = chunk * CHUNK;
             for (k, row) in part.iter_mut().enumerate() {
                 let i = base + k;
+                let (volume, z) = place(i);
                 *row = route(
-                    grid,
-                    i,
                     density[i],
                     |slot| grade_cols[slot][i],
                     &eval_dests,
                     lambda,
                     volume,
+                    z,
                     default_z,
                 );
             }
@@ -503,12 +546,11 @@ pub fn evaluate_expected_economics(
             let mut mass = vec![0.0; n_dest];
             for (j, out) in part.iter_mut().enumerate() {
                 let i = base + j;
+                let z = grid.centroid_z(grid.ijk_of_node(i).2);
                 mass.iter_mut().for_each(|m| *m = 0.0);
                 let mut acc = Row::default();
                 for k in 0..s {
                     let row = route(
-                        grid,
-                        i,
                         attrs.density[at(rho_stride, i, k)],
                         |slot| {
                             let (col, st) = grade_cols[slot];
@@ -517,6 +559,7 @@ pub fn evaluate_expected_economics(
                         &eval_dests,
                         lambda,
                         volume,
+                        z,
                         default_z,
                     );
                     let p = probs[k];
@@ -663,15 +706,15 @@ fn routing(
     Ok((eval_dests, grade_names))
 }
 
-/// Route block `i` of density `rho` whose grade in slot `k` is `grade(k)`.
+/// Route a block of density `rho` and `volume` at centroid elevation `z` whose grade in
+/// slot `k` is `grade(k)`.
 fn route(
-    grid: &BlockGrid,
-    i: usize,
     rho: f64,
     grade: impl Fn(usize) -> f64,
     dests: &[EvalDest],
     lambda: f64,
     volume: f64,
+    z: f64,
     default_z: f64,
 ) -> Row {
     if is_air(rho) {
@@ -681,8 +724,6 @@ fn route(
         };
     }
     let tonnes = rho * volume;
-    let (_ix, _iy, iz) = grid.ijk_of_node(i);
-    let z = grid.centroid_z(iz);
     let mut best_f = f64::NEG_INFINITY;
     let mut best: Option<&EvalDest> = None;
     let mut best_grade = 0.0;
@@ -751,6 +792,49 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn sub_blocks_route_at_their_own_volume_and_elevation() {
+        let grid = BlockGrid::regular(
+            [0.0, 0.0, 0.0],
+            [10.0, 10.0, 10.0],
+            [1, 1, 2],
+            [0.0, 0.0, 0.0],
+            None,
+            None,
+        )
+        .unwrap();
+        let mut deep = dest(DestinationKind::Process, "mill", Some("cu"), 4.0, 4.0);
+        deep.depth_cost_per_t_m = 0.1;
+        let econ = EconomicModel::new(vec![
+            dest(DestinationKind::Waste, "waste", None, 4.0, 0.0),
+            deep,
+        ])
+        .unwrap();
+        // Cell 0 split into a lower and an upper half; cell 1 whole.
+        let subs = SubBlocks::new(
+            &grid,
+            vec![0, 0, 1],
+            vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.5], [0.0; 3]],
+            vec![[1.0, 1.0, 0.5], [1.0, 1.0, 1.0], [1.0; 3]],
+        )
+        .unwrap();
+        let mut grades = BTreeMap::new();
+        grades.insert("cu".into(), vec![3.0, 3.0, 3.0]);
+        let sub =
+            evaluate_subblock_economics(&grid, &subs, &econ, &[2.0; 3], &grades, None).unwrap();
+        grades.insert("cu".into(), vec![3.0, 3.0]);
+        let whole = evaluate_economics(&grid, &econ, &[2.0; 2], &grades, None).unwrap();
+        assert_eq!(sub.tonnes, vec![1000.0, 1000.0, 2000.0]);
+        // Depth cost is linear in elevation, so the halves add up to the whole cell.
+        assert!((sub.value[0] + sub.value[1] - whole.value[0]).abs() < 1e-9);
+        assert!((sub.value[1] - sub.value[0] - 1000.0 * 0.1 * 5.0).abs() < 1e-9);
+        assert_eq!(sub.value[2], whole.value[1]);
+        assert_eq!(
+            sub.contained_metal[0] + sub.contained_metal[1],
+            whole.contained_metal[0]
+        );
     }
 
     #[test]

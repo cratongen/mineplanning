@@ -101,7 +101,7 @@ Kind-specific keys used here:
 | `polylines` | `coords`, `part_offsets`, `feature_offsets`, `closed` |
 | `table` | `columns` (1D arrays), `units`, `categories` |
 
-Shared keys on every dict: `columns`, `units`, `categories`, `crs`, `length_unit`. Tables also implement `__arrow_c_stream__`. Open-pit precedence, ultimate pit, nested shells, and pushbacks (M1, M3, M5) accept `layout` of `regular` or `masked`. A `subblocked` model raises `InvalidInput` there; the caller regularizes to SMU support first. The design planned for stope reserves (M4) and pit-design reconciliation (M7) to accept `subblocked` models directly; in 0.1.0, `read_model` rejects `subblocked` across all entry points, so callers regularize sub-blocked models first.
+Shared keys on every dict: `columns`, `units`, `categories`, `crs`, `length_unit`. Tables also implement `__arrow_c_stream__`. Open-pit precedence, ultimate pit, nested shells, and pushbacks (M1, M3, M5) accept `layout` of `regular` or `masked`. A `subblocked` model raises `InvalidInput` there; the caller regularizes to SMU support first. Stope reserves (M4, `select_stopes`) and pit-design reconciliation (M7, `DesignedPit.reconcile`) read `subblocked` models on the parent grid of the framework or design; every other entry point rejects them.
 
 ### 3.1 Canonical Block Grid (protocol rule)
 

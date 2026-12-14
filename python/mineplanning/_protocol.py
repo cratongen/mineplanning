@@ -22,6 +22,8 @@ class Model(NamedTuple):
     columns: Mapping[str, Any]
     units: Mapping[str, Any]
     length_unit: str | None
+    # Sub-blocked layout: parent cell and (N, 3) low and high corners in fractions of it.
+    sub: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 
 
 def _triple(d: Mapping[str, Any], key: str, default: Any = None) -> np.ndarray:
@@ -35,8 +37,42 @@ def _triple(d: Mapping[str, Any], key: str, default: Any = None) -> np.ndarray:
     return value
 
 
-def read_model(model: Any) -> Model:
-    """Geometry and columns of a protocol block model or grid, or of a mapping of arrays."""
+def _subblocks(d: Mapping[str, Any], count: tuple[int, int, int]) -> tuple[np.ndarray, ...]:
+    """Parent cells and low and high corners, in fractions of the cell, of sub-blocks."""
+    for key in ("parent", "offset", "scale"):
+        if d.get(key) is None:
+            raise InvalidInput(f"a sub-blocked block model needs {key!r}")
+    parent = np.asarray(d["parent"])
+    if parent.ndim != 1 or parent.dtype.kind not in "iu" or (parent.size and parent.min() < 0):
+        raise InvalidInput("sub-block 'parent' must be a 1D array of non-negative integers")
+    if parent.size and parent.max() >= count[0] * count[1] * count[2]:
+        raise InvalidInput("sub-block 'parent' names a cell outside the parent grid")
+    if np.any(np.diff(parent.astype(np.int64)) < 0):
+        raise InvalidInput("sub-block 'parent' must be sorted non-decreasing")
+    offset, scale = (np.asarray(d[key]) for key in ("offset", "scale"))
+    for key, arr in (("offset", offset), ("scale", scale)):
+        if arr.shape != (len(parent), 3) or arr.dtype.kind not in "iuf" or not np.all(np.isfinite(arr)):
+            raise InvalidInput(f"sub-block {key!r} must be finite numbers of shape ({len(parent)}, 3)")
+    offset, scale = offset.astype(np.float64), scale.astype(np.float64)
+    if np.any((offset <= 0) | (offset >= 1)) or np.any((scale <= 0) | (scale > 1)):
+        raise InvalidInput("sub-block 'offset' must lie in (0, 1) and 'scale' in (0, 1]")
+    lo, hi = offset - 0.5 * scale, offset + 0.5 * scale
+    # float32 offsets and scales put a corner on the cell face to within about 1e-7.
+    if np.any(lo < -1e-6) or np.any(hi > 1 + 1e-6):
+        raise InvalidInput("sub-block 'offset' and 'scale' put a sub-block outside its parent cell")
+    return (
+        np.ascontiguousarray(parent, dtype=np.uint64),
+        np.ascontiguousarray(np.clip(lo, 0.0, 1.0)),
+        np.ascontiguousarray(np.clip(hi, 0.0, 1.0)),
+    )
+
+
+def read_model(model: Any, *, subblocked: bool = False) -> Model:
+    """Geometry and columns of a protocol block model or grid, or of a mapping of arrays.
+
+    Only callers that read sub-blocks (stope reserves and pit-design reconciliation) pass
+    ``subblocked=True``; everywhere else a sub-blocked model raises ``InvalidInput``.
+    """
     if hasattr(type(model), "__minetypes__"):
         d = model.__minetypes__()
         if not isinstance(d, Mapping):
@@ -61,10 +97,13 @@ def read_model(model: Any) -> Model:
             f"{type(model).__name__} is not a block model: pass an object with __minetypes__ "
             "or a mapping with origin, size, and count"
         )
-    if layout == "subblocked":
-        raise InvalidInput("M1 reads regular and masked block models; regularise a sub-blocked model first")
-    if layout not in ("regular", "masked"):
-        raise InvalidInput(f"block model layout {layout!r} is not 'regular' or 'masked'")
+    if layout == "subblocked" and not subblocked:
+        raise InvalidInput(
+            "this function reads regular and masked block models; regularise a sub-blocked model "
+            "first (select_stopes and DesignedPit.reconcile read sub-blocks)"
+        )
+    if layout not in ("regular", "masked", "subblocked"):
+        raise InvalidInput(f"block model layout {layout!r} is not 'regular', 'masked' or 'subblocked'")
 
     origin = _triple(d, "origin").astype(np.float64)
     size = _triple(d, "size").astype(np.float64)
@@ -77,8 +116,11 @@ def read_model(model: Any) -> Model:
     count_t = tuple(int(c) for c in count)
     nx, ny, nz = count_t
 
-    index = None
-    if layout == "masked":
+    index = sub = None
+    if layout == "subblocked":
+        sub = _subblocks(d, count_t)
+        n, shape = len(sub[0]), None
+    elif layout == "masked":
         raw = d.get("index")
         if raw is None:
             raise InvalidInput("a masked block model needs 'index'")
@@ -91,7 +133,7 @@ def read_model(model: Any) -> Model:
         n, shape = nx * ny * nz, (nz, ny, nx)
 
     grid = (tuple(origin.tolist()), tuple(size.tolist()), count_t, tuple(rotation.tolist()), index)
-    return Model(grid, n, shape, d.get("columns") or {}, d.get("units") or {}, d.get("length_unit"))
+    return Model(grid, n, shape, d.get("columns") or {}, d.get("units") or {}, d.get("length_unit"), sub)
 
 
 def column(m: Model, value: Any, what: str) -> np.ndarray:
@@ -246,7 +288,16 @@ def _model_economics_inputs(
     grades: Mapping[str, Any] | None,
     caller: str,
 ) -> tuple[tuple[Any, ...], np.ndarray, dict[str, np.ndarray]]:
-    m = read_model(model)
+    return _economics_inputs(read_model(model), econ, density, grades, caller)
+
+
+def _economics_inputs(
+    m: Model,
+    econ: _ext.EconomicModel,
+    density: Any,
+    grades: Mapping[str, Any] | None,
+    caller: str,
+) -> tuple[tuple[Any, ...], np.ndarray, dict[str, np.ndarray]]:
     if m.length_unit not in (None, "m"):
         raise InvalidInput(f"{caller} needs lengths in metres; the model's length_unit is {m.length_unit!r}")
     if isinstance(density, str) and m.units.get(density) not in _TONNES_PER_M3:
@@ -815,13 +866,18 @@ def _stope_inputs(
     domain: Any,
     *,
     model_domain: bool = False,
-) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray | None]:
-    """Density, grade, and domain arrays of a stope call from a block model or arrays."""
+    subblocked: bool = False,
+) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray | None, tuple[Any, ...] | None]:
+    """Density, grade, and domain arrays of a stope call from a block model or arrays, and
+    the parent grid and sub-blocks of a sub-blocked model (None otherwise)."""
     given = dict(grades or {})
     attr = rules.grade_attr
+    sub = None
 
     if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
-        m = read_model(model_or_density)
+        m = read_model(model_or_density, subblocked=subblocked)
+        if m.sub is not None:
+            sub = (m.grid, m.sub)
         if m.length_unit not in (None, "m"):
             raise InvalidInput(
                 f"{fname} needs lengths in metres; the model's length_unit is {m.length_unit!r}"
@@ -860,7 +916,7 @@ def _stope_inputs(
         else:
             dom = None
 
-    return rho, cols, dom
+    return rho, cols, dom, sub
 
 
 def generate_stope_candidates(
@@ -918,7 +974,7 @@ def generate_stope_candidates(
     if not isinstance(econ, _ext.EconomicModel):
         raise InvalidInput(f"econ must be an EconomicModel; got {type(econ).__name__}")
 
-    rho, cols, dom = _stope_inputs("generate_stope_candidates", rules, model_or_density, grades, domain)
+    rho, cols, dom, _ = _stope_inputs("generate_stope_candidates", rules, model_or_density, grades, domain)
     excl = None
     if exclusion is not None:
         if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
@@ -1107,7 +1163,12 @@ def select_stopes(
         metal with the process destination of ``rules.grade_attr``.
     model_or_density
         A ``__minetypes__`` ``block_model`` or ``grid``, a mapping with ``origin``, ``size``,
-        ``count`` and ``columns``, or a density array in t/m3 matching ``framework``.
+        ``count`` and ``columns``, or a density array in t/m3 matching ``framework``. A
+        sub-blocked model (layout ``subblocked`` with ``parent``, ``offset`` and ``scale``)
+        on the framework's parent grid gives reserves from the exact volume of each solid
+        inside each sub-block; the selection itself uses the candidate values of ``pool``.
+        Sub-blocks that carry their parent cell's density and grade give the parent model's
+        tonnes and metal to a relative 1e-9.
     grades
         Grade arrays keyed by attribute name; missing keys are read from the model columns.
     domain
@@ -1121,6 +1182,7 @@ def select_stopes(
         Precomputed dense block fractions ``{stope_id: (core, diluted)}``, for example from a
         mesh block-fraction routine applied to :meth:`StopeSelectionResult.to_solids`. Every
         selected stope needs an entry. By default the fractions are computed exactly here.
+        Not taken with a sub-blocked model.
     cure_lag_days
         Backfill cure time copied into ``by_stope`` for a scheduler.
 
@@ -1135,7 +1197,8 @@ def select_stopes(
     ------
     InvalidInput
         On a graph built from another pool, a negative opening cost, a missing or invalid
-        fraction entry, or block arrays that do not match the framework.
+        fraction entry, block arrays that do not match the framework, or a sub-blocked model
+        on another parent grid or with overlapping sub-blocks.
 
     Examples
     --------
@@ -1153,8 +1216,8 @@ def select_stopes(
             raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
     if mip is not None and not isinstance(mip, _ext.MipSettings):
         raise InvalidInput(f"mip must be a MipSettings; got {type(mip).__name__}")
-    rho, cols, dom = _stope_inputs(
-        "select_stopes", rules, model_or_density, grades, domain, model_domain=True
+    rho, cols, dom, sub = _stope_inputs(
+        "select_stopes", rules, model_or_density, grades, domain, model_domain=True, subblocked=True
     )
     costs = {int(k): float(v) for k, v in (level_opening_costs or {}).items()}
     fr = None
@@ -1179,6 +1242,7 @@ def select_stopes(
         mip,
         fr,
         float(cure_lag_days),
+        sub,
     )
 
 
@@ -1226,7 +1290,7 @@ def _realisation_inputs(
     if not isinstance(domain, str) and np.ndim(domain) == 2:
         dom_real = codes(_block_major(np.asarray(domain), n, "domain realisations", n_s), "domain")
         domain = None
-    rho, _, dom = _stope_inputs(
+    rho, _, dom, _ = _stope_inputs(
         fname, rules, model_or_density, {**given, attr: np.zeros(n)}, domain, model_domain=True
     )
     if rho_real is not None:

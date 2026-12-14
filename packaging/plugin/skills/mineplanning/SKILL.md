@@ -179,8 +179,11 @@ assert dev.min_stope_clearance_m >= 10.0 - 1e-6
   declared units raise `mp.InvalidInput`. Set `grade_scale` on `mp.Destination` to match your grade
   column (`0.01` for percent, `1e-6` for g/t with a price per tonne of metal, or `1.0` for g/t with a
   price per gram).
-- **Sub-blocked models in 0.1.0.** Every block-model entry point accepts `"regular"` and `"masked"`
-  layouts. A `"subblocked"` layout raises `mp.InvalidInput`; regularise sub-blocks first.
+- **Sub-blocked models.** `mp.select_stopes` (stope reserves) and `DesignedPit.reconcile` read a
+  `"subblocked"` layout (`parent`, `offset`, `scale`) on the parent grid of the framework or
+  design, and `mp.StopeFramework.planar` takes the parent grid from one. Every other block-model
+  entry point accepts `"regular"` and `"masked"` only and raises `mp.InvalidInput` on
+  sub-blocks; regularise first, for example to generate stope candidates.
 - **No stored EBV column.** Pass `mp.EconomicModel` with grades and density. `mp.evaluate_economics`,
   `mp.solve_ultimate_pit`, and `mp.solve_nested_shells` compute block values on the fly. Use
   `mp.pseudoflow_max_closure` only when you already hold raw node weights.
@@ -210,7 +213,8 @@ assert dev.min_stope_clearance_m >= 10.0 - 1e-6
 
 All library exceptions inherit from `mp.MineplanningError` and from a matching Python builtin:
 
-- `mp.InvalidInput` (`ValueError`): bad shapes, wrong protocol version or kind, `"subblocked"` layout,
+- `mp.InvalidInput` (`ValueError`): bad shapes, wrong protocol version or kind, `"subblocked"` layout
+  outside stope reserves and pit reconciliation,
   non-metre units, negative densities, invalid slope rows, missing domains, or out-of-range options.
 - `mp.PrecedenceCycle` (`mp.InvalidInput`): a cycle in `mp.PrecedenceGraph`; the message lists the
   cycle's node ids.

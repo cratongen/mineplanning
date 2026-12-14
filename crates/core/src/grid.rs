@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::error::MineplanningError;
 
 /// `regular` is one node per parent cell. `masked` keeps a strictly increasing
-/// subset of those cells. Sub-blocked models are rejected by M1 entry points.
+/// subset of those cells. Sub-blocked models are [`SubBlocks`] of a regular parent grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
     Regular,
@@ -238,9 +238,110 @@ fn n_parent(count: [u32; 3]) -> Result<u64, MineplanningError> {
     Ok(n)
 }
 
+/// Sub-blocks of a parent grid, the protocol's `subblocked` layout. Sub-block `i` lies in
+/// parent cell `parent[i]`, a linear index over the whole parent grid, and spans
+/// `lo[i]..hi[i]` along the grid axes in fractions of that cell.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubBlocks {
+    parent: Vec<u64>,
+    lo: Vec<[f64; 3]>,
+    hi: Vec<[f64; 3]>,
+}
+
+impl SubBlocks {
+    /// Checks that `parent` is non-decreasing and inside `grid`, that each extent lies in
+    /// its cell, and that the sub-blocks of a cell hold at most its volume (more means they
+    /// overlap).
+    pub fn new(
+        grid: &BlockGrid,
+        parent: Vec<u64>,
+        lo: Vec<[f64; 3]>,
+        hi: Vec<[f64; 3]>,
+    ) -> Result<Self, MineplanningError> {
+        let n = parent.len();
+        if lo.len() != n || hi.len() != n {
+            return Err(MineplanningError::InvalidInput(format!(
+                "parent, lo and hi need one row per sub-block; got {n}, {} and {}",
+                lo.len(),
+                hi.len()
+            )));
+        }
+        let n_cells = n_parent(grid.count)?;
+        let mut held = 0.0;
+        for i in 0..n {
+            let p = parent[i];
+            if p >= n_cells {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "sub-block {i} has parent {p} outside the parent grid of {n_cells} cells"
+                )));
+            }
+            if i > 0 && p < parent[i - 1] {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "sub-block parents must be non-decreasing; row {i} breaks the order"
+                )));
+            }
+            if i == 0 || p != parent[i - 1] {
+                held = 0.0;
+            }
+            let (a, b) = (lo[i], hi[i]);
+            if (0..3).any(|k| !(a[k] >= 0.0 && a[k] < b[k] && b[k] <= 1.0)) {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "sub-block {i} must satisfy 0 <= lo < hi <= 1 on every axis; got {a:?} and {b:?}"
+                )));
+            }
+            held += (0..3).map(|k| b[k] - a[k]).product::<f64>();
+            // Extents read from float32 offsets and scales add up to 1 within about 1e-7.
+            if held > 1.0 + 1e-6 {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "the sub-blocks of parent cell {p} hold more than its volume, so they overlap"
+                )));
+            }
+        }
+        Ok(Self { parent, lo, hi })
+    }
+
+    pub fn len(&self) -> usize {
+        self.parent.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parent.is_empty()
+    }
+
+    pub fn parent(&self) -> &[u64] {
+        &self.parent
+    }
+
+    pub fn lo(&self) -> &[[f64; 3]] {
+        &self.lo
+    }
+
+    pub fn hi(&self) -> &[[f64; 3]] {
+        &self.hi
+    }
+
+    /// Rows of the sub-blocks in parent cell `p`.
+    pub fn of_parent(&self, p: u64) -> std::ops::Range<usize> {
+        self.parent.partition_point(|&q| q < p)..self.parent.partition_point(|&q| q <= p)
+    }
+
+    /// Volume of sub-block `i` on `grid`.
+    pub fn volume(&self, grid: &BlockGrid, i: usize) -> f64 {
+        (0..3)
+            .map(|k| (self.hi[i][k] - self.lo[i][k]) * grid.size[k])
+            .product()
+    }
+
+    /// Centroid elevation of sub-block `i` on `grid` (a turn about the vertical leaves it).
+    pub fn centroid_z(&self, grid: &BlockGrid, i: usize) -> f64 {
+        let iz = grid.ijk(self.parent[i]).2;
+        grid.origin[2] + (f64::from(iz) + 0.5 * (self.lo[i][2] + self.hi[i][2])) * grid.size[2]
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::BlockGrid;
+    use super::{BlockGrid, SubBlocks};
 
     #[test]
     fn x_is_fastest_and_origin_is_the_minimum_corner() {
@@ -281,5 +382,39 @@ mod tests {
         assert_eq!(grid.node_at(0, 0, 0), Some(0));
         assert_eq!(grid.node_at(1, 0, 0), None);
         assert_eq!(grid.node_at(1, 1, 0), Some(1));
+    }
+
+    #[test]
+    fn sub_blocks_check_order_extents_and_overlap() {
+        let grid = BlockGrid::regular(
+            [0.0, 0.0, 100.0],
+            [10.0, 10.0, 5.0],
+            [2, 1, 2],
+            [0.0, 0.0, 0.0],
+            None,
+            None,
+        )
+        .unwrap();
+        let halves = |p: u64| {
+            (
+                vec![p, p],
+                vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.5]],
+                vec![[1.0, 1.0, 0.5], [1.0, 1.0, 1.0]],
+            )
+        };
+        let (p, lo, hi) = halves(3);
+        let subs = SubBlocks::new(&grid, p, lo, hi).unwrap();
+        assert_eq!(subs.of_parent(3), 0..2);
+        assert_eq!(subs.of_parent(1), 0..0);
+        assert_eq!(subs.volume(&grid, 1), 250.0);
+        // Parent 3 is (1, 0, 1): its upper half is centred at 100 + 1.75 * 5.
+        assert_eq!(subs.centroid_z(&grid, 1), 108.75);
+        let (_, lo, hi) = halves(0);
+        assert!(SubBlocks::new(&grid, vec![1, 0], lo.clone(), hi.clone()).is_err());
+        assert!(SubBlocks::new(&grid, vec![4, 4], lo.clone(), hi.clone()).is_err());
+        assert!(SubBlocks::new(&grid, vec![0, 0], vec![[0.0; 3]; 2], vec![[1.0; 3]; 2]).is_err());
+        assert!(
+            SubBlocks::new(&grid, vec![0], vec![[0.5, 0.0, 0.0]], vec![[0.5, 1.0, 1.0]]).is_err()
+        );
     }
 }

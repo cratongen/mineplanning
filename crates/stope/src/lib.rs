@@ -16,8 +16,9 @@ pub use dilution::{SectionEvaluator, true_thickness};
 pub use framework::{FrameworkKind, GridSpec, StopeFramework};
 pub use reserves::{
     BlockAttributes, BlockFractions, CvarOptions, PrecomputedFractions, Realisations,
-    StopeSelectionResult, cvar_frontier_and_evaluate, exact_block_fractions, select_and_evaluate,
-    select_and_evaluate_cvar,
+    StopeSelectionResult, cvar_frontier_and_evaluate, exact_block_fractions,
+    exact_subblock_fractions, select_and_evaluate, select_and_evaluate_cvar,
+    select_and_evaluate_subblocked,
 };
 pub use rules::{ObjectiveMode, RejectReason, StopeRules};
 pub use section_dp::{

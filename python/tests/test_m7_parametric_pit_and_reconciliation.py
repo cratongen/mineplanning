@@ -44,6 +44,7 @@ import pickle
 import mineplanning as mp
 import numpy as np
 import pytest
+from conftest import split_cells, subblock_boxes
 
 DX = 10.0
 NX = NY = 40
@@ -664,6 +665,57 @@ def test_two_ramps_each_reach_their_exit():
     again = mp.replay_pit_design(mp.DesignRecipe.from_json(pit.recipe.to_json()), model, CONE_SLOPES)
     assert again.ramp_passes == 0
     np.testing.assert_array_equal(again.ramp["y"], r["y"])
+
+
+@pytest.mark.parametrize("fixture", ["box", "cone"])
+def test_subblocked_model_reconciles_to_its_parents_and_clips_each_footprint(fixture, request):
+    model, _, pit = request.getfixturevalue(fixture)
+    base = pit.reconcile(model, ECON)
+    # Halves are exact in float32 and agree to 1e-9; thirds carry float32 extents, 1e-6.
+    halves = [((0, 0, 0), (0.5, 1, 1)), ((0.5, 0, 0), (1, 0.5, 1)), ((0.5, 0.5, 0), (1, 1, 1))]
+    thirds = [((0, 0, 0), (1 / 3, 1, 1)), ((1 / 3, 0, 0), (1, 2 / 3, 0.5)), ((1 / 3, 0, 0.5), (1, 2 / 3, 1))]
+    thirds.append(((1 / 3, 2 / 3, 0), (1, 1, 1)))
+    for parts, rtol in ((halves, 1e-9), (thirds, 1e-6)):
+        rec = pit.reconcile({**model, **split_cells(model["count"], model["columns"], parts)}, ECON)
+        np.testing.assert_array_equal(rec.by_bench["bench"], base.by_bench["bench"])
+        for name in ("shell", "no_ramp", "design"):
+            np.testing.assert_allclose(rec.summary[name], base.summary[name], rtol=rtol)
+            for q in ("tonnes", "contained_metal"):
+                np.testing.assert_allclose(
+                    rec.by_bench[f"{q}_{name}"], base.by_bench[f"{q}_{name}"], rtol=rtol
+                )
+
+    # Sub-blocks with their own grades: design tonnes and metal against a Sutherland-Hodgman
+    # clip of each footprint cut by a wall, and routing by the closed-form break-even grade.
+    keys = split_cells(model["count"], model["columns"], thirds)
+    rng = np.random.default_rng(3)
+    g = keys["columns"]["au"] * rng.uniform(0.5, 1.5, len(keys["parent"]))
+    keys["columns"]["au"] = g
+    rec = pit.reconcile({**model, **keys}, ECON)
+    lo, hi = subblock_boxes(model["origin"], model["size"], model["count"], keys)
+    parent = keys["parent"].astype(np.int64)
+    f = np.asarray(pit.block_fractions)[parent]
+    partial = np.where((f > 0) & (f < 1))[0]
+    assert len(partial) > 0
+    for i in partial:
+        k = int(parent[i] // (NX * NY)) - pit.floor_layer
+        area = sum(sh_clip_area(r, lo[i, 0], lo[i, 1], hi[i, 0], hi[i, 1]) for r in pit.sections[k])
+        f[i] = area / ((hi[i, 0] - lo[i, 0]) * (hi[i, 1] - lo[i, 1]))
+    t = keys["columns"]["density"] * np.prod(hi - lo, axis=1)
+    ore = 45.0 * g - 12.0 > -2.0
+    design = dict(zip(rec.summary["quantity"], rec.summary["design"]))
+    assert design["tonnes"] == pytest.approx(float(np.sum(f * t)), rel=1e-7)
+    assert design["ore_tonnes"] == pytest.approx(float(np.sum((f * t)[ore])), rel=1e-7)
+    assert design["contained_metal"] == pytest.approx(float(np.sum((f * t * g)[ore])), rel=1e-7)
+
+    with pytest.raises(mp.InvalidInput, match="designed on"):
+        pit.reconcile({**model, **keys, "origin": (5.0, 0.0, 0.0)}, ECON)
+    for call in (
+        lambda: mp.design_pit({**model, **keys}, np.ones(len(g), bool), SLOPES),
+        lambda: mp.pit_panels([pit], {**model, **keys}, ECON),
+    ):
+        with pytest.raises(mp.InvalidInput, match="sub-blocked"):
+            call()
 
 
 def test_box_sector_osa_matches_the_bench_geometry():

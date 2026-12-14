@@ -5,6 +5,7 @@ use mineplanning_design::geom2d::{
 use mineplanning_design::pit_design::{
     BenchString, DesignRecipe, PitDesign, PitDesignParams, RampRule, RampStation, SegmentOverride,
     StringKind, VertexPin, design_pit, pit_surface, pit_void, replay_pit_design,
+    subblock_section_fractions,
 };
 use mineplanning_design::topo::Topography;
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
@@ -13,7 +14,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 use serde::{Deserialize, Serialize};
 
 use crate::slope_table::PySlopeSectorTable;
-use crate::{GridArgs, frozen, grid, invalid, to_py};
+use crate::{GridArgs, SubArgs, frozen, grid, invalid, subblocks, to_py};
 
 fn solver_err(message: String) -> PyErr {
     to_py(mineplanning_core::MineplanningError::SolverError {
@@ -710,6 +711,20 @@ impl PyPitDesignCore {
     #[getter]
     fn floor_layer(&self) -> u32 {
         self.inner.floor_layer
+    }
+
+    /// Fraction of each sub-block inside the design, from the bench sections.
+    fn subblock_fractions<'py>(
+        &self,
+        py: Python<'py>,
+        grid_args: GridArgs,
+        sub_args: SubArgs,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let g = grid(grid_args)?;
+        let subs = subblocks(&g, sub_args)?;
+        let f = subblock_section_fractions(&self.inner.sections, self.inner.floor_layer, &g, &subs)
+            .map_err(to_py)?;
+        frozen(py, f)
     }
 
     #[getter]

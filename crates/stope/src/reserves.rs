@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use mineplanning_core::{
-    Column, ColumnValues, EconomicModel, MineplanningError, Table, ValidationReport,
+    Column, ColumnValues, EconomicModel, MineplanningError, SubBlocks, Table, ValidationReport,
 };
 use mineplanning_solver::MipSettings;
 use rayon::prelude::*;
@@ -18,7 +18,9 @@ use crate::select::{
     CvarMethod, CvarProblem, CvarSelection, NO_WINNER, Selection, cvar_frontier, select_stopes,
     solve_cvar_selection,
 };
-use crate::solid::{Part, TriMesh, stope_block_volumes, stope_parts, to_world, union_mesh};
+use crate::solid::{
+    Part, TriMesh, stope_block_volumes, stope_parts, stope_subblock_volumes, to_world, union_mesh,
+};
 
 /// Per-block attributes of the block model the framework grid describes.
 #[derive(Clone, Copy)]
@@ -50,6 +52,23 @@ pub fn exact_block_fractions(
         nodes: vols.iter().map(|v| v.0).collect(),
         core: vols.iter().map(|v| v.1 / cell).collect(),
         diluted: vols.iter().map(|v| v.2 / cell).collect(),
+    })
+}
+
+/// Exact fractions of each sub-block's own volume inside a candidate's core and diluted
+/// solids; `nodes` holds rows of `subs`, sub-blocks of the framework's parent grid.
+pub fn exact_subblock_fractions(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    candidate: &StopeCandidate,
+    subs: &SubBlocks,
+) -> Result<BlockFractions, MineplanningError> {
+    let grid = framework.grid.to_block_grid()?;
+    let (vols, _, _) = stope_subblock_volumes(framework, &grid, subs, rules, candidate)?;
+    Ok(BlockFractions {
+        nodes: vols.iter().map(|v| v.0).collect(),
+        core: vols.iter().map(|v| v.1 / subs.volume(&grid, v.0)).collect(),
+        diluted: vols.iter().map(|v| v.2 / subs.volume(&grid, v.0)).collect(),
     })
 }
 
@@ -220,8 +239,78 @@ pub fn select_and_evaluate(
     fractions: Option<&PrecomputedFractions>,
     cure_lag_days: f64,
 ) -> Result<StopeSelectionResult, MineplanningError> {
+    select_and_evaluate_on(
+        framework,
+        rules,
+        pool,
+        graph,
+        econ,
+        blocks,
+        None,
+        level_opening_costs,
+        settings,
+        fractions,
+        cure_lag_days,
+    )
+}
+
+/// As [`select_and_evaluate`], with reserves read from the sub-blocks `subs` of the
+/// framework's parent grid: `blocks` holds one density, grade and domain per sub-block, and
+/// each sub-block counts with the exact volume of each stope solid inside it.
+pub fn select_and_evaluate_subblocked(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    pool: &StopeCandidatePool,
+    graph: &ConflictGraph,
+    econ: &EconomicModel,
+    blocks: &BlockAttributes<'_>,
+    subs: &SubBlocks,
+    level_opening_costs: &BTreeMap<i32, f64>,
+    settings: &MipSettings,
+    cure_lag_days: f64,
+) -> Result<StopeSelectionResult, MineplanningError> {
+    select_and_evaluate_on(
+        framework,
+        rules,
+        pool,
+        graph,
+        econ,
+        blocks,
+        Some(subs),
+        level_opening_costs,
+        settings,
+        None,
+        cure_lag_days,
+    )
+}
+
+fn select_and_evaluate_on(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    pool: &StopeCandidatePool,
+    graph: &ConflictGraph,
+    econ: &EconomicModel,
+    blocks: &BlockAttributes<'_>,
+    subs: Option<&SubBlocks>,
+    level_opening_costs: &BTreeMap<i32, f64>,
+    settings: &MipSettings,
+    fractions: Option<&PrecomputedFractions>,
+    cure_lag_days: f64,
+) -> Result<StopeSelectionResult, MineplanningError> {
     check_cure_lag(cure_lag_days)?;
-    let n = framework.grid.to_block_grid()?.n_blocks();
+    let grid = framework.grid.to_block_grid()?;
+    let n = match subs {
+        Some(s) => {
+            let cells = grid.count.iter().map(|&c| u64::from(c)).product::<u64>();
+            if s.parent().last().is_some_and(|&p| p >= cells) {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "sub-block parents must be cells of the framework grid ({cells} cells)"
+                )));
+            }
+            s.len()
+        }
+        None => grid.n_blocks(),
+    };
     validate_blocks(blocks, n)?;
     let econ_params = extract_econ_params(econ, &rules.grade_attr)?;
     let selection = select_stopes(pool, graph, level_opening_costs, settings)?;
@@ -229,8 +318,16 @@ pub fn select_and_evaluate(
     let fracs: BTreeMap<u32, BlockFractions> = selection
         .selected_ids
         .par_iter()
-        .map(|id| candidate_fractions(framework, rules, by_id[id], fractions, n).map(|f| (*id, f)))
+        .map(|id| {
+            match subs {
+                Some(s) => exact_subblock_fractions(framework, rules, by_id[id], s),
+                None => candidate_fractions(framework, rules, by_id[id], fractions, n),
+            }
+            .map(|f| (*id, f))
+        })
         .collect::<Result<_, _>>()?;
+    let volumes: Option<Vec<f64>> =
+        subs.map(|s| (0..s.len()).map(|i| s.volume(&grid, i)).collect());
     let risk = Risk {
         expected_value: selection.report.incumbent.unwrap_or(0.0),
         cvar: None,
@@ -252,6 +349,7 @@ pub fn select_and_evaluate(
         cure_lag_days,
         risk,
         None,
+        volumes.as_deref(),
     )
 }
 
@@ -610,6 +708,7 @@ fn cvar_result(
         cure_lag_days,
         risk,
         split,
+        None,
     )
 }
 
@@ -745,6 +844,7 @@ fn evaluate(
     cure_lag_days: f64,
     risk: Risk,
     split: Option<&Realisations<'_>>,
+    volumes: Option<&[f64]>,
 ) -> Result<StopeSelectionResult, MineplanningError> {
     let grid = framework.grid.to_block_grid()?;
     let n = grid.n_blocks();
@@ -805,7 +905,8 @@ fn evaluate(
                 continue;
             }
             let g = blocks.grade[b];
-            let (t_core, t_dil) = (f.core[k] * cell * rho, f.diluted[k] * cell * rho);
+            let vol = volumes.map_or(cell, |v| v[b]);
+            let (t_core, t_dil) = (f.core[k] * vol * rho, f.diluted[k] * vol * rho);
             tc += t_core;
             td += t_dil;
             mc += t_core * g;
@@ -831,7 +932,7 @@ fn evaluate(
                         if !(rho_j > 0.0) {
                             continue;
                         }
-                        let w = cell * rho_j / s as f64;
+                        let w = vol * rho_j / s as f64;
                         add(
                             pick(doms, n, s, b, j),
                             f.core[k] * w,
@@ -1300,6 +1401,111 @@ mod tests {
         }
         let back = StopeSelectionResult::from_json(&res.to_json().unwrap()).unwrap();
         assert_eq!(back, res);
+    }
+
+    #[test]
+    fn sub_block_fractions_match_a_refined_grid_and_reserves_match_the_parents() {
+        let fw = framework(65.0, 12, 3, 20);
+        let r = rules((0.5, 0.75, 1.0, 0.5));
+        let grid = fw.grid.to_block_grid().unwrap();
+        let n = grid.n_blocks();
+        // Every parent cell cut into 2 x 2 x 2 sub-blocks, row = 8 parent + x + 2 y + 4 z.
+        let (mut parent, mut lo, mut hi) = (Vec::new(), Vec::new(), Vec::new());
+        for p in 0..n as u64 {
+            for c in 0..8u32 {
+                let o = [c & 1, (c >> 1) & 1, (c >> 2) & 1].map(|v| f64::from(v) * 0.5);
+                parent.push(p);
+                lo.push(o);
+                hi.push(o.map(|v| v + 0.5));
+            }
+        }
+        let subs = SubBlocks::new(&grid, parent, lo, hi).unwrap();
+        let fine = mineplanning_core::BlockGrid::regular(
+            grid.origin,
+            grid.size.map(|s| s / 2.0),
+            grid.count.map(|c| c * 2),
+            grid.rotation,
+            None,
+            None,
+        )
+        .unwrap();
+        let fine_fw = StopeFramework {
+            grid: crate::framework::GridSpec::from_block_grid(&fine, None),
+            ..fw.clone()
+        };
+        let c = cand(0, 1, 1, 4, 30.0, 34.0, 5.0);
+        let f = exact_subblock_fractions(&fw, &r, &c, &subs).unwrap();
+        let g = exact_block_fractions(&fine_fw, &r, &c).unwrap();
+        let mut by_row = BTreeMap::new();
+        for (k, &b) in g.nodes.iter().enumerate() {
+            let (x, y, z) = fine.ijk_of_node(b);
+            let p = grid.parent_linear(x / 2, y / 2, z / 2) as usize;
+            by_row.insert(8 * p + (x % 2 + 2 * (y % 2) + 4 * (z % 2)) as usize, k);
+        }
+        assert_eq!(f.nodes, by_row.keys().copied().collect::<Vec<_>>());
+        for (k, row) in f.nodes.iter().enumerate() {
+            let j = by_row[row];
+            assert!((f.core[k] - g.core[j]).abs() < 1e-9, "{row}");
+            assert!((f.diluted[k] - g.diluted[j]).abs() < 1e-9, "{row}");
+        }
+
+        // Sub-blocks that carry their parent's attributes give the parents' reserves.
+        let density: Vec<f64> = (0..n).map(|b| 2.5 + 0.001 * (b % 97) as f64).collect();
+        let grade: Vec<f64> = (0..n).map(|b| (b % 13) as f64 * 0.3).collect();
+        let domain: Vec<i32> = (0..n).map(|b| (b % 3) as i32).collect();
+        let spread = |v: &[f64]| v.iter().flat_map(|&x| [x; 8]).collect::<Vec<_>>();
+        let (sub_rho, sub_g) = (spread(&density), spread(&grade));
+        let sub_dom: Vec<i32> = domain.iter().flat_map(|&d| [d; 8]).collect();
+        let pool = StopeCandidatePool {
+            candidates: vec![c, cand(1, 1, 6, 10, 30.0, 33.0, 4.0)],
+        };
+        let p = PillarRules::new(PillarMode::Pillar, 3.0, 3.0, 0.0).unwrap();
+        let graph = build_pillar_conflicts(&fw, &r, &pool, &p).unwrap();
+        let attrs = |rho, g, d| BlockAttributes {
+            density: rho,
+            grade: g,
+            domain: Some(d),
+        };
+        let costs = BTreeMap::new();
+        let settings = MipSettings::default();
+        let whole = select_and_evaluate(
+            &fw,
+            &r,
+            &pool,
+            &graph,
+            &econ(),
+            &attrs(&density, &grade, &domain),
+            &costs,
+            &settings,
+            None,
+            0.0,
+        )
+        .unwrap();
+        let split = select_and_evaluate_subblocked(
+            &fw,
+            &r,
+            &pool,
+            &graph,
+            &econ(),
+            &attrs(&sub_rho, &sub_g, &sub_dom),
+            &subs,
+            &costs,
+            &settings,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(split.selection.selected_ids, whole.selection.selected_ids);
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+        for (a, b) in split.by_stope.iter().zip(&whole.by_stope) {
+            assert!(close(a.designed_tonnes, b.designed_tonnes));
+            assert!(close(a.diluted_tonnes, b.diluted_tonnes));
+            assert!(close(a.diluted_metal, b.diluted_metal));
+            assert!(close(a.value, b.value));
+        }
+        for (a, b) in split.by_domain.iter().zip(&whole.by_domain) {
+            assert!(close(a.diluted_tonnes, b.diluted_tonnes));
+            assert!(close(a.diluted_metal, b.diluted_metal));
+        }
     }
 
     fn assert_odd_cycle(cycle: &[u32], faces: &[(u32, u32)]) {

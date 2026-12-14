@@ -12,7 +12,7 @@ import pickle
 import mineplanning as mp
 import numpy as np
 import pytest
-from conftest import Blocks
+from conftest import Blocks, split_cells, subblock_boxes
 
 DU, LEVEL, CELL = 2.0, 20.0, 1.0
 
@@ -753,6 +753,70 @@ def test_exact_block_fraction_stope_reserves_mass_metal_balance():
     back = pickle.loads(pickle.dumps(sel))
     assert back == sel and mp.StopeSelectionResult.from_json(sel.to_json()) == sel
     assert pickle.loads(pickle.dumps(graph)) == graph
+
+
+def test_subblocked_model_reserves_match_the_parents_and_balance_per_sub_block():
+    nu, nv, nw = 10, 3, 16
+    skins = (0.5, 0.75, 1.0, 0.0)
+    du = 4.0
+    model, cols = _model(nu, nv, nw, du=du, extra_z=1, seed=11, vein=(5.0, 10.0))
+    fw = _framework(model, nu, nv, nw, du=du)
+    rules = mp.StopeRules(
+        length_m=(8.0, 16.0), true_width_m=(2.0, 7.0), skins_m=skins, cutoff_grade=1.0, grade_attr="au"
+    )
+    pool = mp.generate_stope_candidates(fw, rules, _econ(), model)
+    graph = mp.build_pillar_conflicts(
+        fw, rules, pool, mp.PillarRules(mode="pillar", rib_pillar_m=4.0, sill_pillar_m=3.0)
+    )
+    sel = mp.select_stopes(fw, rules, pool, graph, _econ(), model)
+    assert len(sel.selected) >= 3
+    quantities = ("designed_tonnes", "diluted_tonnes", "designed_metal", "diluted_metal", "value")
+
+    # Halves are exact in float32 and agree to 1e-9; thirds carry float32 extents, 1e-6.
+    halves = [((0, 0, 0), (0.5, 1, 1)), ((0.5, 0, 0), (1, 1, 0.5)), ((0.5, 0, 0.5), (1, 1, 1))]
+    thirds = [((0, 0, 0), (1 / 3, 1, 1)), ((1 / 3, 0, 0), (1, 2 / 3, 1)), ((1 / 3, 2 / 3, 0), (1, 1, 1))]
+    for parts, rtol in ((halves, 1e-9), (thirds, 1e-6)):
+        sub = Blocks(model.count, size=model.size, **split_cells(model.count, cols, parts))
+        assert _framework(sub, nu, nv, nw, du=du) == fw
+        got = mp.select_stopes(fw, rules, pool, graph, _econ(), sub)
+        np.testing.assert_array_equal(got.selected_ids, sel.selected_ids)
+        for table in ("by_stope", "by_level", "by_domain"):
+            for q in quantities:
+                if q in getattr(sel, table).column_names:
+                    np.testing.assert_allclose(getattr(got, table)[q], getattr(sel, table)[q], rtol=rtol)
+
+    # Sub-blocks with their own grades: metal balances against a closed-form box overlap of
+    # every stope part with every sub-block.
+    keys = split_cells(model.count, cols, thirds)
+    rng = np.random.default_rng(5)
+    keys["columns"]["au"] = keys["columns"]["au"] * rng.uniform(0.5, 1.5, len(keys["parent"]))
+    sub = Blocks(model.count, size=model.size, **keys)
+    got = mp.select_stopes(fw, rules, pool, graph, _econ(), sub)
+    lo, hi = subblock_boxes((0.0, 0.0, 0.0), model.size, model.count, keys)
+    vol = np.prod(hi - lo, axis=1)
+    phi = np.zeros(len(vol))
+    rho, au = keys["columns"]["density"], keys["columns"]["au"]
+    for row, c in enumerate(got.selected):
+        dil = np.zeros(len(vol))
+        for _, blo, bhi in _boxes(c, skins, du):
+            dil += np.prod(np.clip(np.minimum(hi, bhi) - np.maximum(lo, blo), 0, None), axis=1)
+        assert got.by_stope["diluted_tonnes"][row] == pytest.approx(float((dil * rho).sum()), rel=1e-6)
+        assert got.by_stope["diluted_metal"][row] == pytest.approx(float((dil * rho * au).sum()), rel=1e-6)
+        phi += dil / vol
+    assert phi.max() <= 1.0 + 1e-6
+    assert got.by_level["diluted_metal"].sum() == pytest.approx(float((phi * vol * rho * au).sum()), rel=1e-6)
+
+    with pytest.raises(mp.InvalidInput, match="fractions"):
+        mp.select_stopes(fw, rules, pool, graph, _econ(), sub, fractions={})
+    moved = Blocks(model.count, size=model.size, origin=(1.0, 0.0, 0.0), **keys)
+    with pytest.raises(mp.InvalidInput, match="framework's grid"):
+        mp.select_stopes(fw, rules, pool, graph, _econ(), moved)
+    for call in (
+        lambda: mp.generate_stope_candidates(fw, rules, _econ(), sub),
+        lambda: mp.select_stopes_cvar(fw, rules, pool, graph, _econ(), sub, {"au": np.ones((len(vol), 2))}),
+    ):
+        with pytest.raises(mp.InvalidInput, match="sub-blocked"):
+            call()
 
 
 def test_wireframes_block_fractions_match_the_exact_stope_fractions():

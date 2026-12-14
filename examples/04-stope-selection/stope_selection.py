@@ -4,7 +4,8 @@ The vein and lattice are those of the stope candidate example: strike 0 runs u a
 and the vein dips 76 degrees. Every viable candidate gets its mined envelope (core plus
 dilution skins), pairs closer than the rib or sill pillar conflict, and the in-house
 branch-and-bound solver picks the most valuable compatible set, one MIP per connected
-component. Reserves come from the exact volume of each stope solid inside each block.
+component. Reserves come from the exact volume of each stope solid inside each block, or
+inside each sub-block of a sub-blocked model.
 """
 
 import itertools
@@ -23,8 +24,15 @@ cy = origin[1] + (iy.ravel() + 0.5) * size[1]
 cz = origin[2] + (iz.ravel() + 0.5) * size[2]
 w = cx + cz / np.tan(np.radians(dip_deg))  # lattice coordinate across the vein
 density = np.full(cx.size, 2.85)
-# The grade varies along strike, so some windows pay and some do not.
-au_gpt = np.where(np.abs(w - 12.0) <= 2.5, 4.0 + 3.0 * np.sin(cy / 7.0) ** 2, 0.4)
+
+
+def au_at(x, y, z):
+    """Vein grade at a point. The grade varies along strike, so some windows pay and some do not."""
+    across = x + z / np.tan(np.radians(dip_deg))
+    return np.where(np.abs(across - 12.0) <= 2.5, 4.0 + 3.0 * np.sin(y / 7.0) ** 2, 0.4)
+
+
+au_gpt = au_at(cx, cy, cz)
 domain = np.where(cz < 30.0, 1, 2).astype(np.int32)
 
 
@@ -127,6 +135,60 @@ print(f"balance holds: {tonnes:.1f} t, {metal:.1f} g")
 solids = sel.to_solids()
 assert all(abs(m.volume - v) <= 1e-9 * v for m, v in zip(solids, sel.by_stope["backfill_volume_m3"]))
 print(f"{len(solids)} solids, {sum(len(m.triangles) for m in solids)} triangles")
+
+# Sub-blocked reserves. Cells within 1.2 m of a vein contact split into x halves; the rest
+# stay whole. The selection keeps the pool's candidate values, and the reserves read the
+# exact volume of each stope solid inside each sub-block.
+cut = np.abs(np.abs(w - 12.0) - 2.5) < 1.2
+parent = np.repeat(np.arange(cx.size), np.where(cut, 2, 1))
+second = np.concatenate([[False], parent[1:] == parent[:-1]])
+x_len = np.where(cut[parent], 0.5, 1.0)
+x_mid = np.where(second, 0.75, 0.5 * x_len)
+offset = np.column_stack([x_mid, np.full(parent.size, 0.5), np.full(parent.size, 0.5)]).astype(np.float32)
+scale = np.column_stack([x_len, np.ones(parent.size), np.ones(parent.size)]).astype(np.float32)
+
+
+def sub_blocked(au):
+    return {
+        "origin": origin,
+        "size": size,
+        "count": count,
+        "layout": "subblocked",
+        "parent": parent.astype(np.uint64),
+        "offset": offset,
+        "scale": scale,
+        "columns": {"density": density[parent], "au": au, "domain": domain[parent]},
+        "units": {"density": "t/m3", "au": "g/t"},
+    }
+
+
+costs = {0: 2.0e4, 1: 2.0e4, 2: 2.0e4, 3: 2.0e4}
+exact = mp.MipSettings(rel_gap=0.0, abs_gap=1e-6, time_limit_s=60.0)
+copied = mp.select_stopes(
+    fw, rules, pool, graph, econ, sub_blocked(au_gpt[parent]), level_opening_costs=costs, mip=exact
+)
+sx = cx[parent] + (x_mid - 0.5) * size[0]
+resolved = mp.select_stopes(
+    fw,
+    rules,
+    pool,
+    graph,
+    econ,
+    sub_blocked(au_at(sx, cy[parent], cz[parent])),
+    level_opening_costs=costs,
+    mip=exact,
+)
+
+# Check 2b: halves that copy their cell's grade give the block-model tonnes and metal. The
+# density is 2.85 everywhere, so halves graded at their own centre keep the tonnes and move
+# only the metal.
+for q in ("diluted_tonnes", "diluted_metal"):
+    assert np.allclose(copied.by_stope[q], sel.by_stope[q], rtol=1e-9)
+assert np.allclose(resolved.by_stope["diluted_tonnes"], sel.by_stope["diluted_tonnes"], rtol=1e-9)
+print(
+    f"sub-blocked: {int(cut.sum())} contact cells halved, diluted metal "
+    f"{resolved.by_stope['diluted_metal'].sum():.1f} g against {sel.by_stope['diluted_metal'].sum():.1f} g"
+)
 
 # Risk-aware selection over seeded grade realisations: each strike section of the vein gets
 # a lognormal grade factor per realisation, so windows differ in risk as well as in mean.

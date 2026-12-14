@@ -21,8 +21,15 @@ The rules for a block model:
 
 - `origin`, `size` and `count` are three numbers each. `count` must be whole numbers from 1 up.
 - A masked model lists its cells in `index`, a 1D array of non-negative linear indices; every
-  column then has one value per listed cell. A `"subblocked"` layout raises `InvalidInput`:
-  regularise it first.
+  column then has one value per listed cell.
+- A `"subblocked"` layout lists sub-blocks: `parent` (linear index of the parent cell, sorted),
+  and `offset` and `scale` (centre and size as fractions of the cell, shape `(N, 3)`); every
+  column then has one value per sub-block. `select_stopes` and `DesignedPit.reconcile` read
+  sub-blocks on the parent grid of the framework or design, and `StopeFramework.planar` and
+  `model_derived` take the parent grid from one. Every other function raises `InvalidInput`:
+  regularise first. Sub-blocks that carry their cell's density and grade give that cell's tonnes
+  and metal to a relative 1e-6, the precision of float32 offsets and scales; halves, quarters and
+  other power-of-two splits agree to 1e-9.
 - `rotation` defaults to `(0, 0, 0)`. A turn about the vertical adds its azimuth to the wall
   azimuths of the slope tables, so the tables stay in world azimuths. A dip or rake raises
   `InvalidInput`.

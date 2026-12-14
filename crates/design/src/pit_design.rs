@@ -11,7 +11,8 @@
 //! bottom `z_k` and its crest string at `z_k + H`, where `H` is the block height.
 
 use mineplanning_core::{
-    BlockGrid, MineplanningError, Severity, SlopeSectorTable, ValidationFinding, ValidationReport,
+    BlockGrid, MineplanningError, Severity, SlopeSectorTable, SubBlocks, ValidationFinding,
+    ValidationReport,
 };
 use serde::{Deserialize, Serialize};
 
@@ -2222,6 +2223,45 @@ fn fractions(ctx: &Ctx, secs: &[Region]) -> (Vec<f64>, Vec<i32>) {
     (f, bench)
 }
 
+/// Fractions of the sub-blocks `subs` of `grid` inside the bench sections `sections`
+/// (bench `k` on block layer `floor_layer + k`), one per sub-block. A bench is the vertical
+/// prism of its section, as for [`PitDesign::fractions`], so each sub-block's fraction is
+/// the share of its plan footprint inside its bench's section.
+pub fn subblock_section_fractions(
+    sections: &[Region],
+    floor_layer: u32,
+    grid: &BlockGrid,
+    subs: &SubBlocks,
+) -> Result<Vec<f64>, MineplanningError> {
+    if grid.rotation.iter().any(|&r| r != 0.0) {
+        return Err(invalid("sub-block fractions need an unrotated block model"));
+    }
+    let boxes: Vec<Option<[f64; 4]>> = sections.iter().map(|s| bbox(s)).collect();
+    let (lo, hi) = (subs.lo(), subs.hi());
+    Ok(subs
+        .parent()
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let (ix, iy, iz) = grid.ijk(p);
+            if iz < floor_layer || iz >= floor_layer + sections.len() as u32 {
+                return 0.0;
+            }
+            let k = (iz - floor_layer) as usize;
+            let Some(bb) = boxes[k] else { return 0.0 };
+            let x = |t: f64| grid.origin[0] + (f64::from(ix) + t) * grid.size[0];
+            let y = |t: f64| grid.origin[1] + (f64::from(iy) + t) * grid.size[1];
+            let (x0, y0, x1, y1) = (x(lo[i][0]), y(lo[i][1]), x(hi[i][0]), y(hi[i][1]));
+            if x1 <= bb[0] || x0 >= bb[2] || y1 <= bb[1] || y0 >= bb[3] {
+                return 0.0;
+            }
+            // Round-off can push a fully covered footprint a few ulps past one.
+            (box_overlap_area(&sections[k], x0, y0, x1, y1) / ((x1 - x0) * (y1 - y0)))
+                .clamp(0.0, 1.0)
+        })
+        .collect())
+}
+
 /// Toe and crest regions cut to the ground standing above their elevation.
 fn clipped_strings(ctx: &Ctx, built: &Built) -> Vec<BenchString> {
     let mut out = Vec::new();
@@ -2706,5 +2746,34 @@ mod tests {
                 }
             }
         }
+
+        // Plan quarters of every cell, the two upper ones split in height: the
+        // volume-weighted sub-block fractions of a cell add up to its own fraction.
+        let mut parts: Vec<([f64; 3], [f64; 3])> = Vec::new();
+        for q in 0..4u32 {
+            let (a, b) = (f64::from(q & 1) * 0.5, f64::from(q >> 1) * 0.5);
+            if q < 2 {
+                parts.push(([a, b, 0.0], [a + 0.5, b + 0.5, 1.0]));
+            } else {
+                parts.push(([a, b, 0.0], [a + 0.5, b + 0.5, 0.3]));
+                parts.push(([a, b, 0.3], [a + 0.5, b + 0.5, 1.0]));
+            }
+        }
+        let parent: Vec<u64> = (0..n as u64)
+            .flat_map(|p| std::iter::repeat_n(p, parts.len()))
+            .collect();
+        let lo = (0..n).flat_map(|_| parts.iter().map(|p| p.0)).collect();
+        let hi = (0..n).flat_map(|_| parts.iter().map(|p| p.1)).collect();
+        let subs = SubBlocks::new(&grid, parent, lo, hi).unwrap();
+        let f = subblock_section_fractions(&pit.sections, pit.floor_layer, &grid, &subs).unwrap();
+        let cell = grid.cell_volume();
+        let mut sums = vec![0.0; n];
+        for (i, &p) in subs.parent().iter().enumerate() {
+            sums[p as usize] += f[i] * subs.volume(&grid, i) / cell;
+        }
+        for (node, (&got, &want)) in sums.iter().zip(&pit.fractions).enumerate() {
+            assert!((got - want).abs() < 1e-12, "block {node}: {got} vs {want}");
+        }
+        assert!(sums.iter().any(|&s| s > 0.0 && s < 1.0));
     }
 }

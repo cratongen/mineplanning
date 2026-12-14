@@ -1,5 +1,5 @@
-use mineplanning_core::{BlockGrid, MineplanningError};
-use numpy::{PyArray1, PyReadonlyArray1};
+use mineplanning_core::{BlockGrid, MineplanningError, SubBlocks};
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
@@ -77,6 +77,34 @@ pub(crate) fn grid(args: GridArgs) -> PyResult<BlockGrid> {
             None,
         ),
     }
+    .map_err(to_py)
+}
+
+/// Sub-blocks as `mineplanning._protocol` passes them: parent cell per sub-block and the
+/// `(N, 3)` low and high corners in fractions of that cell.
+pub(crate) type SubArgs<'py> = (
+    PyReadonlyArray1<'py, u64>,
+    PyReadonlyArray2<'py, f64>,
+    PyReadonlyArray2<'py, f64>,
+);
+
+pub(crate) fn subblocks(grid: &BlockGrid, args: SubArgs) -> PyResult<SubBlocks> {
+    let (parent, lo, hi) = args;
+    let corners = |a: &PyReadonlyArray2<f64>, what: &str| -> PyResult<Vec<[f64; 3]>> {
+        if a.as_array().ncols() != 3 {
+            return Err(invalid(format!("sub-block {what} must have shape (N, 3)")));
+        }
+        Ok(a.as_slice()?
+            .chunks_exact(3)
+            .map(|c| [c[0], c[1], c[2]])
+            .collect())
+    };
+    SubBlocks::new(
+        grid,
+        parent.as_slice()?.to_vec(),
+        corners(&lo, "lo")?,
+        corners(&hi, "hi")?,
+    )
     .map_err(to_py)
 }
 

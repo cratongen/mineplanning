@@ -13,10 +13,13 @@ use crate::economics::PyEconomicModel;
 use crate::{GridArgs, frozen, grid, invalid, to_py};
 
 fn extract_grid_spec(py: Python, model: &Bound<PyAny>) -> PyResult<GridSpec> {
+    // A sub-blocked model gives its parent grid; candidates still read regular blocks.
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("subblocked", true)?;
     let m = py
         .import("mineplanning._protocol")?
         .getattr("read_model")?
-        .call1((model,))?;
+        .call((model,), Some(&kwargs))?;
     let length_unit: Option<String> = m.getattr("length_unit")?.extract()?;
     if let Some(ref u) = length_unit
         && u != "m"
@@ -126,7 +129,8 @@ impl PyStopeFramework {
     /// ----------
     /// model
     ///     The block model the candidates read, a `__minetypes__` `block_model` or `grid`
-    ///     in metres, rotated about the vertical axis at most.
+    ///     in metres, rotated about the vertical axis at most. Only its geometry is read, so
+    ///     a sub-blocked model gives its parent grid.
     /// origin
     ///     World point of the footwall corner of the bottom level at `u = 0`.
     /// strike_deg

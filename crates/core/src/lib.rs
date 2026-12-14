@@ -14,10 +14,10 @@ pub mod table;
 
 pub use economics::{
     BlockValuation, Destination, DestinationKind, EconomicModel, ScenarioAttributes,
-    evaluate_economics, evaluate_expected_economics,
+    evaluate_economics, evaluate_expected_economics, evaluate_subblock_economics,
 };
 pub use error::{MineplanningError, Severity, ValidationFinding, ValidationReport};
-pub use grid::{BlockGrid, Layout};
+pub use grid::{BlockGrid, Layout, SubBlocks};
 pub use memory::{MemoryBudget, NeumaierSum};
 pub use slope_table::{AzimuthInterp, SlopeSectorRow, SlopeSectorTable};
 pub use table::{Column, ColumnValues, Table};

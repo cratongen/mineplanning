@@ -5,7 +5,7 @@ bench. `design_pit` turns it into toe and crest strings with a 20 m spiral
 ramp at 10 % gradient that ends on a flat exit road, the reconciliation splits
 the shell-to-design difference into discretization and ramp terms and reports
 the achieved overall slope per sector, and the recipe replays the design bit
-for bit. The same shell under an inclined topography stops where its walls
+for bit. A sub-blocked copy of the model reconciles sub-block by sub-block. The same shell under an inclined topography stops where its walls
 daylight, and the void below the ground is the mined volume. A waste dump on a
 flat 300 x 200 m footprint closes at its apex, and a second one drapes over an
 inclined slope with 5 m berms and gives a closed solid of its volume.
@@ -69,6 +69,31 @@ tonnes = mp.evaluate_economics(model, econ).tonnes
 assert np.isclose(summary["design"][0], np.sum(pit.block_fractions * tonnes), rtol=1e-12)
 balance = by_bench["tonnes_shell"] + by_bench["tonnes_delta_discretization"] + by_bench["tonnes_delta_ramp"]
 assert np.allclose(balance, by_bench["tonnes_design"], rtol=1e-12)
+
+# The same reconciliation on a sub-blocked model with every cell cut into 8 x 8 columns.
+# Sub-blocks that copy their cell's grade reconcile to the block model. Sub-blocks graded at
+# their own centre resolve the 60 m ore contact: same tonnes, more ore.
+t = (np.arange(8) + 0.5) / 8
+corner = np.array([[a, b] for b in t for a in t])
+parent = np.repeat(idx, len(corner))
+offset = np.column_stack([np.tile(corner, (idx.size, 1)), np.full(parent.size, 0.5)]).astype(np.float32)
+fine = {
+    **model,
+    "layout": "subblocked",
+    "parent": parent.astype(np.uint64),
+    "offset": offset,
+    "scale": np.tile(np.float32([0.125, 0.125, 1.0]), (parent.size, 1)),
+    "columns": {name: v[parent] for name, v in model["columns"].items()},
+}
+copied = pit.reconcile(fine, econ).summary
+assert np.allclose(copied["design"], summary["design"], rtol=1e-9)
+sr = np.hypot((ix[parent] + offset[:, 0]) * 10.0 - 200.0, (iy[parent] + offset[:, 1]) * 10.0 - 200.0)
+fine["columns"] = {**fine["columns"], "au": np.where(sr < 60.0, 2.0, 0.2)}
+resolved = pit.reconcile(fine, econ).summary
+assert np.isclose(resolved["design"][0], summary["design"][0], rtol=1e-9)
+print(
+    f"sub-blocked: design ore {resolved['design'][1]:,.0f} t against {summary['design'][1]:,.0f} t on whole blocks"
+)
 
 for az, osa in zip(rec.sectors["azimuth_deg"], rec.sectors["osa_deg"], strict=True):
     print(f"sector {az:5.1f} deg: overall slope {osa:.2f} deg")

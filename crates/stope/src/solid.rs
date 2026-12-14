@@ -7,7 +7,7 @@
 //! same parts the M2 section evaluator integrates. Within one section frame the map to
 //! world space is affine, so each box is a parallelepiped in world space.
 
-use mineplanning_core::{BlockGrid, MineplanningError};
+use mineplanning_core::{BlockGrid, MineplanningError, SubBlocks};
 
 use crate::dilution::transverse_skin_widths;
 use crate::framework::{FrameworkKind, StopeFramework};
@@ -551,79 +551,137 @@ fn poly_volume(poly: &Poly) -> f64 {
     v / 6.0
 }
 
+/// A world parallelepiped in grid-local coordinates, ready to clip against boxes.
+struct LocalSolid {
+    local: Parallelepiped,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    axis_aligned: bool,
+    poly: Option<Poly>,
+    inv: Option<[[f64; 3]; 3]>,
+}
+
+impl LocalSolid {
+    fn new(grid: &BlockGrid, pp: &Parallelepiped) -> Self {
+        let corners = pp.corners().map(|p| to_local(grid, p));
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for p in &corners {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let local = Parallelepiped {
+            origin: corners[0],
+            edges: [
+                sub(corners[1], corners[0]),
+                sub(corners[2], corners[0]),
+                sub(corners[4], corners[0]),
+            ],
+        };
+        let len: Vec<f64> = local.edges.iter().map(|e| dot(*e, *e).sqrt()).collect();
+        // Edges along the block axes: the intersection with each block is a box.
+        let axis_aligned = local
+            .edges
+            .iter()
+            .zip(&len)
+            .all(|(e, &l)| e.iter().filter(|v| v.abs() > 1e-12 * l).count() <= 1);
+        let poly = (!axis_aligned).then(|| parallelepiped_poly(&local));
+        let inv = invert3(local.edges);
+        Self {
+            local,
+            lo,
+            hi,
+            axis_aligned,
+            poly,
+            inv,
+        }
+    }
+
+    /// Parent cells `[ix, iy, iz]` whose boxes the solid's bounding box reaches.
+    fn cells(&self, grid: &BlockGrid) -> impl Iterator<Item = [i64; 3]> {
+        let range = |k: usize| {
+            let s = grid.size[k];
+            let a = ((self.lo[k] / s).floor() as i64).max(0);
+            let b = ((self.hi[k] / s).ceil() as i64).min(i64::from(grid.count[k]));
+            a..b
+        };
+        let (rx, ry, rz) = (range(0), range(1), range(2));
+        rz.flat_map(move |iz| {
+            let rx = rx.clone();
+            ry.clone()
+                .flat_map(move |iy| rx.clone().map(move |ix| [ix, iy, iz]))
+        })
+    }
+
+    /// Exact volume inside the local box `blo..bhi`, whose own volume is `full`.
+    fn volume_in(&self, blo: [f64; 3], bhi: [f64; 3], full: f64) -> f64 {
+        if self.axis_aligned {
+            return (0..3)
+                .map(|k| (bhi[k].min(self.hi[k]) - blo[k].max(self.lo[k])).max(0.0))
+                .product::<f64>();
+        }
+        let inside = self.inv.is_some_and(|m| {
+            box_poly(blo, bhi).iter().flatten().all(|p| {
+                let d = sub(*p, self.local.origin);
+                (0..3).all(|r| {
+                    let t = dot(m[r], d);
+                    (-1e-12..=1.0 + 1e-12).contains(&t)
+                })
+            })
+        });
+        if inside {
+            full
+        } else {
+            let mut p = self.poly.clone().expect("general case");
+            for k in 0..3 {
+                p = clip(&p, k, bhi[k], true);
+                p = clip(&p, k, blo[k], false);
+            }
+            poly_volume(&p).max(0.0)
+        }
+    }
+}
+
 /// Exact volume of a world parallelepiped inside each block, as `(node, volume)` with
 /// nodes ascending. Volume outside the grid or on blocks a masked model omits is left out.
 pub fn parallelepiped_block_volumes(grid: &BlockGrid, pp: &Parallelepiped) -> Vec<(usize, f64)> {
-    let corners = pp.corners().map(|p| to_local(grid, p));
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
-    for p in &corners {
-        for k in 0..3 {
-            lo[k] = lo[k].min(p[k]);
-            hi[k] = hi[k].max(p[k]);
+    let solid = LocalSolid::new(grid, pp);
+    let mut out = Vec::new();
+    for idx in solid.cells(grid) {
+        let Some(node) = grid.node_at(idx[0] as i32, idx[1] as i32, idx[2] as i32) else {
+            continue;
+        };
+        let blo: [f64; 3] = std::array::from_fn(|k| idx[k] as f64 * grid.size[k]);
+        let bhi: [f64; 3] = std::array::from_fn(|k| (idx[k] + 1) as f64 * grid.size[k]);
+        let vol = solid.volume_in(blo, bhi, grid.cell_volume());
+        if vol > 0.0 {
+            out.push((node as usize, vol));
         }
     }
-    let local = Parallelepiped {
-        origin: corners[0],
-        edges: [
-            sub(corners[1], corners[0]),
-            sub(corners[2], corners[0]),
-            sub(corners[4], corners[0]),
-        ],
-    };
-    let len: Vec<f64> = local.edges.iter().map(|e| dot(*e, *e).sqrt()).collect();
-    // Edges along the block axes: the intersection with each block is a box.
-    let axis_aligned = local
-        .edges
-        .iter()
-        .zip(&len)
-        .all(|(e, &l)| e.iter().filter(|v| v.abs() > 1e-12 * l).count() <= 1);
-    let range = |k: usize| {
-        let s = grid.size[k];
-        let a = ((lo[k] / s).floor() as i64).max(0);
-        let b = ((hi[k] / s).ceil() as i64).min(i64::from(grid.count[k]));
-        a..b
-    };
+    out.sort_by_key(|&(n, _)| n);
+    out
+}
+
+/// Exact volume of a world parallelepiped inside each sub-block of `grid`'s parent cells,
+/// as `(sub-block row, volume)` with rows ascending.
+pub fn parallelepiped_subblock_volumes(
+    grid: &BlockGrid,
+    subs: &SubBlocks,
+    pp: &Parallelepiped,
+) -> Vec<(usize, f64)> {
+    let solid = LocalSolid::new(grid, pp);
     let mut out = Vec::new();
-    let poly = (!axis_aligned).then(|| parallelepiped_poly(&local));
-    let inv = invert3(local.edges);
-    for iz in range(2) {
-        for iy in range(1) {
-            for ix in range(0) {
-                let Some(node) = grid.node_at(ix as i32, iy as i32, iz as i32) else {
-                    continue;
-                };
-                let idx = [ix, iy, iz];
-                let blo: [f64; 3] = std::array::from_fn(|k| idx[k] as f64 * grid.size[k]);
-                let bhi: [f64; 3] = std::array::from_fn(|k| (idx[k] + 1) as f64 * grid.size[k]);
-                let vol = if axis_aligned {
-                    (0..3)
-                        .map(|k| (bhi[k].min(hi[k]) - blo[k].max(lo[k])).max(0.0))
-                        .product::<f64>()
-                } else {
-                    let inside = inv.is_some_and(|m| {
-                        box_poly(blo, bhi).iter().flatten().all(|p| {
-                            let d = sub(*p, local.origin);
-                            (0..3).all(|r| {
-                                let t = dot(m[r], d);
-                                (-1e-12..=1.0 + 1e-12).contains(&t)
-                            })
-                        })
-                    });
-                    if inside {
-                        grid.cell_volume()
-                    } else {
-                        let mut p = poly.clone().expect("general case");
-                        for k in 0..3 {
-                            p = clip(&p, k, bhi[k], true);
-                            p = clip(&p, k, blo[k], false);
-                        }
-                        poly_volume(&p).max(0.0)
-                    }
-                };
-                if vol > 0.0 {
-                    out.push((node as usize, vol));
-                }
+    for idx in solid.cells(grid) {
+        let parent = grid.parent_linear(idx[0] as u32, idx[1] as u32, idx[2] as u32);
+        for i in subs.of_parent(parent) {
+            let (a, b) = (subs.lo()[i], subs.hi()[i]);
+            let blo: [f64; 3] = std::array::from_fn(|k| (idx[k] as f64 + a[k]) * grid.size[k]);
+            let bhi: [f64; 3] = std::array::from_fn(|k| (idx[k] as f64 + b[k]) * grid.size[k]);
+            let vol = solid.volume_in(blo, bhi, subs.volume(grid, i));
+            if vol > 0.0 {
+                out.push((i, vol));
             }
         }
     }
@@ -656,6 +714,31 @@ pub fn stope_block_volumes(
     rules: &StopeRules,
     c: &StopeCandidate,
 ) -> Result<(Vec<(usize, f64, f64)>, f64, f64), MineplanningError> {
+    solid_volumes(framework, rules, c, |pp| {
+        parallelepiped_block_volumes(grid, pp)
+    })
+}
+
+/// As [`stope_block_volumes`], over the sub-blocks of `grid`'s parent cells: rows of
+/// `subs` in place of nodes.
+pub fn stope_subblock_volumes(
+    framework: &StopeFramework,
+    grid: &BlockGrid,
+    subs: &SubBlocks,
+    rules: &StopeRules,
+    c: &StopeCandidate,
+) -> Result<(Vec<(usize, f64, f64)>, f64, f64), MineplanningError> {
+    solid_volumes(framework, rules, c, |pp| {
+        parallelepiped_subblock_volumes(grid, subs, pp)
+    })
+}
+
+fn solid_volumes(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    c: &StopeCandidate,
+    volumes: impl Fn(&Parallelepiped) -> Vec<(usize, f64)>,
+) -> Result<(Vec<(usize, f64, f64)>, f64, f64), MineplanningError> {
     let mut acc: std::collections::BTreeMap<usize, (f64, f64)> = std::collections::BTreeMap::new();
     let mut core_vol = 0.0;
     let mut dil_vol = 0.0;
@@ -666,7 +749,7 @@ pub fn stope_block_volumes(
         if part == Part::Core {
             core_vol += v;
         }
-        for (node, vol) in parallelepiped_block_volumes(grid, &pp) {
+        for (node, vol) in volumes(&pp) {
             let e = acc.entry(node).or_insert((0.0, 0.0));
             e.1 += vol;
             if part == Part::Core {

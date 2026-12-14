@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 
 use mineplanning_core::{
     BlockValuation, Destination, DestinationKind, EconomicModel, ScenarioAttributes,
-    evaluate_economics, evaluate_expected_economics,
+    evaluate_economics, evaluate_expected_economics, evaluate_subblock_economics,
 };
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
-use crate::{GridArgs, frozen, grid, invalid, to_py};
+use crate::{GridArgs, SubArgs, frozen, grid, invalid, subblocks, to_py};
 
 /// A place a block can go: a process destination that earns revenue from one grade, or waste.
 ///
@@ -445,10 +445,40 @@ fn _evaluate_economics(
     PyBlockValuation::new(py, val, names)
 }
 
+#[pyfunction]
+#[pyo3(signature = (grid_args, econ, sub_args, density, grades, revenue_factor=None))]
+fn _evaluate_subblock_economics(
+    py: Python,
+    grid_args: GridArgs,
+    econ: PyRef<PyEconomicModel>,
+    sub_args: SubArgs,
+    density: PyReadonlyArray1<f64>,
+    grades: BTreeMap<String, PyReadonlyArray1<f64>>,
+    revenue_factor: Option<f64>,
+) -> PyResult<PyBlockValuation> {
+    let grid = grid(grid_args)?;
+    let subs = subblocks(&grid, sub_args)?;
+    let density = density.as_slice()?;
+    let owned = owned_grades(&grades)?;
+    let model = econ.inner.clone();
+    let val = py
+        .detach(|| {
+            evaluate_subblock_economics(&grid, &subs, &model, density, &owned, revenue_factor)
+        })
+        .map_err(to_py)?;
+    let names = model
+        .destinations()
+        .iter()
+        .map(|d| d.name.clone())
+        .collect();
+    PyBlockValuation::new(py, val, names)
+}
+
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyDestination>()?;
     m.add_class::<PyEconomicModel>()?;
     m.add_class::<PyBlockValuation>()?;
     m.add_function(wrap_pyfunction!(_evaluate_economics, m)?)?;
+    m.add_function(wrap_pyfunction!(_evaluate_subblock_economics, m)?)?;
     Ok(())
 }

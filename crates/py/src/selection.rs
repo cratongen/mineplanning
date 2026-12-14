@@ -9,6 +9,7 @@ use mineplanning_stope::{
     BlockAttributes, ConflictGraph, CvarMethod, CvarOptions, PillarMode, PillarRules,
     PrecomputedFractions, Realisations, StopeSelectionResult, build_pillar_conflicts,
     cvar_frontier_and_evaluate, select_and_evaluate, select_and_evaluate_cvar,
+    select_and_evaluate_subblocked,
 };
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
@@ -18,7 +19,7 @@ use crate::economics::PyEconomicModel;
 use crate::stope::{
     PyStopeCandidate, PyStopeCandidatePool, PyStopeFramework, PyStopeRules, core_table_to_py,
 };
-use crate::{frozen, invalid, to_py};
+use crate::{GridArgs, SubArgs, frozen, grid, invalid, to_py};
 
 fn pairs<'py>(py: Python<'py>, p: &[(u32, u32)]) -> PyResult<Bound<'py, PyArray2<u32>>> {
     let flat: Vec<u32> = p.iter().flat_map(|&(a, b)| [a, b]).collect();
@@ -721,7 +722,7 @@ fn _build_pillar_conflicts(
 }
 
 #[pyfunction]
-#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, grade, domain, level_opening_costs, mip, fractions, cure_lag_days))]
+#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, grade, domain, level_opening_costs, mip, fractions, cure_lag_days, subblocks = None))]
 fn _select_stopes(
     py: Python,
     framework: PyRef<PyStopeFramework>,
@@ -736,9 +737,32 @@ fn _select_stopes(
     mip: Option<PyRef<PyMipSettings>>,
     fractions: Option<BTreeMap<u32, (PyReadonlyArray1<f64>, PyReadonlyArray1<f64>)>>,
     cure_lag_days: f64,
+    subblocks: Option<(GridArgs, SubArgs)>,
 ) -> PyResult<PyStopeSelectionResult> {
     let settings = mip.map(|m| m.inner).unwrap_or_default();
     let owned = owned_fractions(&fractions)?;
+    let subs = match subblocks {
+        None => None,
+        Some((grid_args, sub_args)) => {
+            if owned.is_some() {
+                return Err(invalid(
+                    "fractions are per parent block; a sub-blocked model takes no fractions",
+                ));
+            }
+            let g = grid(grid_args)?;
+            let spec = &framework.inner.grid;
+            if g.origin != spec.origin
+                || g.size != spec.size
+                || g.count != spec.count
+                || g.rotation != spec.rotation
+            {
+                return Err(invalid(
+                    "the sub-blocked model's parent grid is not the framework's grid",
+                ));
+            }
+            Some(crate::subblocks(&g, sub_args)?)
+        }
+    };
     let blocks = BlockAttributes {
         density: density.as_slice()?,
         grade: grade.as_slice()?,
@@ -754,8 +778,20 @@ fn _select_stopes(
         &conflicts.inner,
         &econ.inner,
     );
-    py.detach(|| {
-        select_and_evaluate(
+    py.detach(|| match &subs {
+        Some(s) => select_and_evaluate_subblocked(
+            fw,
+            rl,
+            pl,
+            cg,
+            ec,
+            &blocks,
+            s,
+            &level_opening_costs,
+            &settings,
+            cure_lag_days,
+        ),
+        None => select_and_evaluate(
             fw,
             rl,
             pl,
@@ -766,7 +802,7 @@ fn _select_stopes(
             &settings,
             owned.as_ref(),
             cure_lag_days,
-        )
+        ),
     })
     .map(|inner| PyStopeSelectionResult { inner })
     .map_err(to_py)

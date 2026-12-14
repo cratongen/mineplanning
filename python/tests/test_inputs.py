@@ -5,7 +5,7 @@ import pickle
 import mineplanning as mp
 import numpy as np
 import pytest
-from conftest import Blocks, row
+from conftest import Blocks, row, split_cells
 
 SLOPES = mp.SlopeSectorTable([row(1, 0.0, 45.0)])
 
@@ -128,6 +128,30 @@ def test_bad_protocol_dicts_name_the_key(change, message):
     model.extra.update(change)
     with pytest.raises(mp.InvalidInput, match=message):
         mp.build_slope_precedence(model, SLOPES, density=None)
+
+
+def test_open_pit_entry_points_reject_subblocked_models():
+    count = (2, 2, 2)
+    cols = {"domain": np.ones(8, np.int32), "density": np.full(8, 2.7), "au": np.ones(8)}
+    sub = Blocks(count, **split_cells(count, cols, [((0, 0, 0), (1, 1, 0.5)), ((0, 0, 0.5), (1, 1, 1))]))
+    econ = mp.EconomicModel(
+        [
+            mp.Destination("waste", kind="waste", mining_cost_per_t=1.0),
+            mp.Destination("mill", grade_attr="au", price=10.0, processing_cost_per_t=2.0),
+        ]
+    )
+    graph = mp.build_slope_precedence(Blocks(count, columns=cols), SLOPES)
+    for call in (
+        lambda: mp.evaluate_economics(sub, econ),
+        lambda: mp.build_slope_precedence(sub, SLOPES),
+        lambda: mp.solve_ultimate_pit(sub, graph, econ),
+        lambda: mp.solve_nested_shells(sub, graph, econ),
+        lambda: mp.solve_realisation_pits(sub, graph, econ, grades={"au": np.ones((16, 2))}),
+        lambda: mp.select_pushbacks(sub, graph, econ, None, extraction_time=np.ones(16)),
+        lambda: mp.evaluate_pit_reserves(sub, econ, np.zeros(16, np.int32)),
+    ):
+        with pytest.raises(mp.InvalidInput, match="sub-blocked"):
+            call()
 
 
 def test_input_errors():

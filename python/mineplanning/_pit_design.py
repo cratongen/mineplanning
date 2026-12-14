@@ -13,6 +13,7 @@ from mineplanning._protocol import (
     Mesh,
     Polylines,
     Table,
+    _economics_inputs,
     codes,
     column,
     read_model,
@@ -354,10 +355,18 @@ class DesignedPit:
         ``delta_ramp = design - no_ramp``, so ``shell + delta_discretization + delta_ramp``
         equals ``design`` on every row.
 
+        A sub-blocked model on the same parent grid (layout ``subblocked`` with ``parent``,
+        ``offset`` and ``scale``) is read sub-block by sub-block. A sub-block counts in the
+        shell when its parent cell does, and in each design with the share of its plan
+        footprint inside its bench's section, since a bench is the vertical prism of its
+        mid-height section as for :attr:`block_fractions`. It is routed and valued at its own
+        volume and centroid elevation. Sub-blocks that carry their parent cell's density and
+        grade give the parent model's tonnes and metal to a relative 1e-9.
+
         Parameters
         ----------
         model
-            The block model the pit was designed on.
+            The block model the pit was designed on, or a sub-blocked model on its grid.
         econ
             Economic model that routes and values the blocks.
         density, grades, revenue_factor
@@ -374,10 +383,21 @@ class DesignedPit:
         """
         if self._inputs is None:
             raise InvalidInput("reconcile needs the design inputs; rebuild it with replay_pit_design")
-        m = read_model(model)
-        if m.n != len(self._core.fractions):
-            raise InvalidInput(f"the design covers {len(self._core.fractions)} blocks; the model has {m.n}")
-        bv = _ext_eval(model, econ, density, grades, revenue_factor)
+        m = read_model(model, subblocked=True)
+        if m.sub is not None:
+            bv, weights, layer = self._subblock_terms(m, econ, density, grades, revenue_factor)
+        else:
+            if m.n != len(self._core.fractions):
+                raise InvalidInput(
+                    f"the design covers {len(self._core.fractions)} blocks; the model has {m.n}"
+                )
+            bv = _ext_eval(model, econ, density, grades, revenue_factor)
+            weights = {
+                "shell": self._inputs["shell"].astype(np.float64),
+                "no_ramp": np.asarray(self._core.fractions_no_ramp),
+                "design": np.asarray(self._core.fractions),
+            }
+            layer = _layer_of_block(m.grid, m.n)
         tonnes = np.asarray(bv.tonnes)
         ore = np.asarray(bv.ore_tonnes)
         per = {
@@ -387,12 +407,7 @@ class DesignedPit:
             "contained_metal": np.asarray(bv.contained_metal),
             "value": np.asarray(bv.value),
         }
-        weights = {
-            "shell": self._inputs["shell"].astype(np.float64),
-            "no_ramp": np.asarray(self._core.fractions_no_ramp),
-            "design": np.asarray(self._core.fractions),
-        }
-        layer = _layer_of_block(m.grid, m.n) - self.floor_layer
+        layer = layer - self.floor_layer
         held = (weights["shell"] > 0) | (weights["design"] > 0) | (weights["no_ramp"] > 0)
         benches = np.unique(layer[held])
         pos = np.searchsorted(benches, layer[held])
@@ -421,6 +436,36 @@ class DesignedPit:
         return PitReconciliation(
             Table(cols, units={"elevation": "m"}), summary_table, self.sector_osa(sector_azimuths_deg)
         )
+
+    def _subblock_terms(
+        self, m: Any, econ: Any, density: Any, grades: Any, revenue_factor: Any
+    ) -> tuple[Any, dict[str, np.ndarray], np.ndarray]:
+        """Valuation, shell and design weights, and block layer of each sub-block of ``m``."""
+        inp = self._inputs
+        grid = inp["grid"]
+        if tuple(m.grid[:4]) != tuple(grid[:4]):
+            raise InvalidInput("the sub-blocked model's parent grid is not the grid the pit was designed on")
+        parent = m.sub[0].astype(np.int64)
+        node = parent
+        if grid[4] is not None:
+            index = np.asarray(grid[4], dtype=np.int64)
+            node = np.minimum(np.searchsorted(index, parent), max(len(index) - 1, 0))
+            if len(parent) and not np.array_equal(index[node], parent):
+                raise InvalidInput(
+                    "every sub-block's parent cell must be a block of the model the pit was designed on"
+                )
+        # The no-ramp walls are the design rebuilt without ramps, pins or overrides.
+        no_ramp = (
+            _run({**inp, "ramps": [], "pins": [], "overrides": []}, None) if inp["ramps"] else self._core
+        )
+        _, rho, cols = _economics_inputs(m, econ, density, grades, "reconcile")
+        bv = _ext._evaluate_subblock_economics(m.grid, econ, m.sub, rho, cols, revenue_factor)
+        weights = {
+            "shell": inp["shell"][node].astype(np.float64),
+            "no_ramp": np.asarray(no_ramp.subblock_fractions(m.grid, m.sub)),
+            "design": np.asarray(self._core.subblock_fractions(m.grid, m.sub)),
+        }
+        return bv, weights, parent // (int(m.grid[2][0]) * int(m.grid[2][1]))
 
     def _rebuild(self, pins: list[Any], overrides: list[Any]) -> DesignedPit:
         if self._inputs is None:

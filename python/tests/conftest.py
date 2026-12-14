@@ -40,6 +40,31 @@ class Blocks:
         return d
 
 
+def split_cells(count, columns, parts):
+    """Protocol keys of a sub-blocked model: every cell of a regular `count` grid cut into
+    `parts`, (lo, hi) corners in fractions of the cell, each carrying its cell's columns."""
+    n = int(np.prod(count))
+    lo, hi = (np.array([p[i] for p in parts], dtype=np.float64) for i in (0, 1))
+    k = len(parts)
+    return {
+        "layout": "subblocked",
+        "parent": np.repeat(np.arange(n, dtype=np.uint64), k),
+        "offset": np.tile((0.5 * (lo + hi)).astype(np.float32), (n, 1)),
+        "scale": np.tile((hi - lo).astype(np.float32), (n, 1)),
+        "columns": {name: np.repeat(np.asarray(v).reshape(-1), k) for name, v in columns.items()},
+    }
+
+
+def subblock_boxes(origin, size, count, sub):
+    """World (lo, hi) corners, shape (N, 3), of the sub-blocks in protocol keys `sub`."""
+    nx, ny, _ = count
+    p = sub["parent"].astype(np.int64)
+    ijk = np.column_stack([p % nx, (p // nx) % ny, p // (nx * ny)]).astype(np.float64)
+    off, sc = sub["offset"].astype(np.float64), sub["scale"].astype(np.float64)
+    o, s = np.asarray(origin, dtype=np.float64), np.asarray(size, dtype=np.float64)
+    return o + (ijk + off - 0.5 * sc) * s, o + (ijk + off + 0.5 * sc) * s
+
+
 @pytest.fixture
 def blocks():
     return Blocks
