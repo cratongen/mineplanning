@@ -6,6 +6,7 @@
 //! work as a closure. The tests below run every builder on a small model.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use mineplanning_core::rng::Xoshiro256PlusPlus;
 use mineplanning_core::{
@@ -24,9 +25,10 @@ use mineplanning_slope::{
 use mineplanning_solver::{MipSettings, MipStatus, PrecedenceGraph, SelectionRule};
 use mineplanning_stope::reserves::exact_block_fractions;
 use mineplanning_stope::{
-    BlockAttributes, GridSpec, ObjectiveMode, PillarMode, PillarRules, StopeFramework, StopeRules,
-    StopeSelectionResult, build_pillar_conflicts, generate_stope_candidates, select_and_evaluate,
-    select_stopes,
+    BlockAttributes, CvarMethod, CvarProblem, GridSpec, ObjectiveMode, PillarMode, PillarRules,
+    StopeFramework, StopeRules, StopeSelectionResult, build_pillar_conflicts,
+    generate_stope_candidates, lower_tail_cvar, select_and_evaluate, select_stopes,
+    solve_cvar_selection,
 };
 
 type Res<T> = Result<T, MineplanningError>;
@@ -497,6 +499,140 @@ pub fn selected_stopes(v: &Vein) -> Res<StopeSelectionResult> {
     Ok(sel)
 }
 
+/// Viable candidates of the vein's pool and their pillar conflicts, valued in
+/// `n_scenarios` seeded scenarios: each value times a lognormal factor (log-sigma 0.3,
+/// mean 1) shared by the candidates that start in the same 10-section window.
+pub struct CvarCase {
+    pub ids: Vec<u32>,
+    pub levels: Vec<i32>,
+    pub values: Vec<f64>,
+    pub n_scenarios: usize,
+    pub edges: Vec<(u32, u32)>,
+    pub cliques: Vec<Vec<u32>>,
+    pub dataset: String,
+}
+
+pub fn cvar_case(v: &Vein, n_scenarios: usize) -> Res<Rc<CvarCase>> {
+    let pool = generate_stope_candidates(
+        &v.framework,
+        &v.rules,
+        &v.econ,
+        &v.density,
+        &v.grades,
+        None,
+        None,
+    )?;
+    let graph = build_pillar_conflicts(&v.framework, &v.rules, &pool, &v.pillars)?;
+    let viable: BTreeMap<u32, (i32, u32, f64)> = pool
+        .candidates
+        .iter()
+        .filter(|c| c.is_viable())
+        .map(|c| (c.id, (c.level, c.u_start_idx / 10, c.value)))
+        .collect();
+    let windows = viable.values().map(|t| t.1).max().unwrap_or(0) as usize + 1;
+    let u = uniforms(20261215, 2 * windows * n_scenarios);
+    let factor = |w: usize, k: usize| {
+        let i = 2 * (w * n_scenarios + k);
+        let normal = (-2.0 * (1.0 - u[i]).ln()).sqrt() * (std::f64::consts::TAU * u[i + 1]).cos();
+        (0.3 * normal - 0.045).exp()
+    };
+    let ids: Vec<u32> = graph.candidate_ids.clone();
+    let mut levels = Vec::with_capacity(ids.len());
+    let mut values = Vec::with_capacity(ids.len() * n_scenarios);
+    for id in &ids {
+        let &(level, w, value) = &viable[id];
+        levels.push(level);
+        values.extend((0..n_scenarios).map(|k| value * factor(w as usize, k)));
+    }
+    Ok(Rc::new(CvarCase {
+        dataset: format!(
+            "{} levels x {} sections: {} candidates x {} scenarios, {} conflicts",
+            v.framework.v_count,
+            v.framework.u_count,
+            ids.len(),
+            n_scenarios,
+            graph.edges.len()
+        ),
+        ids,
+        levels,
+        values,
+        n_scenarios,
+        edges: graph.edges,
+        cliques: graph.cliques,
+    }))
+}
+
+/// Coupled and Benders CVaR selections (`lambda_ev` 0.5, `alpha` 0.1, exact MIP) of one
+/// case, checked against each other, in that order.
+pub fn cvar_selection(case: &Rc<CvarCase>, names: [&'static str; 2]) -> Res<[Workload; 2]> {
+    let solve = |case: &CvarCase, method| {
+        let p = CvarProblem {
+            ids: &case.ids,
+            levels: &case.levels,
+            values: &case.values,
+            n_scenarios: case.n_scenarios,
+            edges: &case.edges,
+            cliques: &case.cliques,
+            level_opening_costs: &BTreeMap::new(),
+        };
+        solve_cvar_selection(&p, 0.5, 0.1, None, method, &exact_mip())
+    };
+    let methods = [CvarMethod::Coupled, CvarMethod::Benders];
+    let mut out = Vec::new();
+    let mut objective = None;
+    for (method, name) in methods.into_iter().zip(names) {
+        let Some(point) = solve(case, method)? else {
+            return fail(format!("{name}: no selection"));
+        };
+        let r = point.selection.report;
+        let cv = lower_tail_cvar(&point.scenario_values, 0.1)?;
+        let chosen: std::collections::BTreeSet<u32> =
+            point.selection.selected_ids.iter().copied().collect();
+        if r.status != MipStatus::Optimal
+            || !close(cv, point.cvar, 1e-12)
+            || case
+                .edges
+                .iter()
+                .any(|(a, b)| chosen.contains(a) && chosen.contains(b))
+        {
+            return fail(format!(
+                "{name}: status {:?}, CVaR {cv} vs {}",
+                r.status, point.cvar
+            ));
+        }
+        let inc = r.incumbent.unwrap_or(f64::NAN);
+        if let Some(o) = objective
+            && !close(inc, o, 1e-9)
+        {
+            return fail(format!("{name}: objective {inc}, coupled {o}"));
+        }
+        objective = Some(inc);
+        let case = Rc::clone(case);
+        out.push(Workload {
+            name,
+            dataset: case.dataset.clone(),
+            summary: format!(
+                "{} selected, objective {inc:.1}, {} nodes, {} LP iterations",
+                chosen.len(),
+                r.nodes_explored,
+                r.lp_iterations
+            ),
+            run: Box::new(move || {
+                solve(&case, method)
+                    .unwrap()
+                    .unwrap()
+                    .selection
+                    .selected_ids
+                    .len()
+            }),
+        });
+    }
+    let [a, b]: [Workload; 2] = out
+        .try_into()
+        .map_err(|_| MineplanningError::InvalidInput("two methods give two workloads".into()))?;
+    Ok([a, b])
+}
+
 /// Graded Dubins decline, level accesses, and ore drives for a stope selection.
 pub fn decline_layout(sel: StopeSelectionResult) -> Res<Workload> {
     let top = 15.0 * f64::from(sel.framework.v_count);
@@ -791,7 +927,10 @@ mod tests {
             pit_design(12).unwrap(),
             slope_check(3, [6, 6, 3], [100, 100]).unwrap(),
         ];
-        for w in &all {
+        let cvar =
+            cvar_selection(&cvar_case(&vein(20, 4).unwrap(), 20).unwrap(), ["c", "b"]).unwrap();
+        let all: Vec<&Workload> = all.iter().chain(&cvar).collect();
+        for w in all {
             assert!((w.run)() > 0, "{}: {}", w.name, w.summary);
         }
     }

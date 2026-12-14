@@ -10,6 +10,7 @@ balance holds: 19625.6 t, 81710.4 g
 lambda_ev=1.0: 6 stopes, E=3100467.4, CVaR=2669483.2
 lambda_ev=0.0: 6 stopes, E=3064053.7, CVaR=2819696.3
 frontier (CVaR, E): [(2669483.2, 3100467.4), (2772634.8, 3082666.9), (2792905.5, 3064536.6), (2819641.1, 3064083.7), (2819696.3, 3064053.7)]
+benders, lambda_ev=0.0: 6 stopes, CVaR=2819696.3, optimal
 union pool: 534 viable shapes from [264, 218, 264] (E-type, P10, P90)
 union pool, lambda_ev=0.0: 6 stopes, E=3070393.2, CVaR=2838150.9
 C7: LP bound 3.50, root bound after cuts 3.00, optimal

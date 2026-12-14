@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import numpy as np
 
@@ -1280,6 +1280,7 @@ def select_stopes_cvar(
     mip: _ext.MipSettings | None = None,
     fractions: Mapping[int, tuple[Any, Any]] | None = None,
     cure_lag_days: float = 0.0,
+    method: Literal["coupled", "benders"] = "coupled",
 ) -> _ext.StopeSelectionResult:
     """Risk-aware stope selection over grade realisations with a CVaR mixed-integer programme.
 
@@ -1325,6 +1326,14 @@ def select_stopes_cvar(
     level_opening_costs, mip, fractions, cure_lag_days
         As in :func:`select_stopes`; with ``fractions`` every viable candidate needs an
         entry, since every candidate is valued in every realisation.
+    method
+        ``"coupled"`` solves one MIP with a value-at-risk column, a shortfall column and a
+        dense row per realisation. ``"benders"`` solves the same problem by L-shaped
+        scenario cuts: a master MIP with one CVaR column and one cut per round, each cut
+        built from the worst ``alpha`` fraction of the realisations at the last master
+        selection, until the master's CVaR equals the true CVaR of its selection or the gap
+        closes. Both return the exact portfolio CVaR optimum within the gaps of ``mip``;
+        the Benders report sums nodes and LP iterations over its master solves.
 
     Returns
     -------
@@ -1338,8 +1347,8 @@ def select_stopes_cvar(
     ------
     InvalidInput
         On a shape mismatch, a negative or non-finite grade at a rock block, ``lambda_ev``,
-        ``alpha`` or ``probability_target`` out of range, or the errors of
-        :func:`select_stopes`.
+        ``alpha`` or ``probability_target`` out of range, an unknown ``method``, or the
+        errors of :func:`select_stopes`.
 
     Examples
     --------
@@ -1368,6 +1377,7 @@ def select_stopes_cvar(
         float(alpha),
         float(probability_target),
         domain is not None or rules.allowed_domains is not None,
+        method,
     )
 
 
@@ -1388,6 +1398,7 @@ def stope_cvar_frontier(
     mip: _ext.MipSettings | None = None,
     fractions: Mapping[int, tuple[Any, Any]] | None = None,
     cure_lag_days: float = 0.0,
+    method: Literal["coupled", "benders"] = "coupled",
 ) -> tuple[_ext.StopeSelectionResult, ...]:
     """Expected value versus CVaR Pareto frontier of stope selections by the epsilon-constraint method.
 
@@ -1413,6 +1424,9 @@ def stope_cvar_frontier(
     domain, level_opening_costs, mip, fractions, cure_lag_days
         As in :func:`select_stopes_cvar`. Each point is one MIP solve under ``mip``; pass
         ``rel_gap=0`` for exactly non-dominated points.
+    method
+        As in :func:`select_stopes_cvar`; with ``"benders"`` the CVaR floor of each point
+        is the lower bound of the master's CVaR column.
 
     Returns
     -------
@@ -1454,6 +1468,7 @@ def stope_cvar_frontier(
         float(probability_target),
         int(max_points),
         domain is not None or rules.allowed_domains is not None,
+        method,
     )
 
 

@@ -189,9 +189,11 @@ assert dev.min_stope_clearance_m >= 10.0 - 1e-6
   `econ.with_revenue_factor(0.8)` or `pit_design.with_pinned_string(...)`) to create modified copies.
 - **Determinism.** Results do not depend on thread count. Set an integer `seed` on stochastic routines
   (`mp.SlopeCheckParams`, `mp.MipSettings`). Only `time_limit_s` in `mp.MipSettings` can change a run.
-- **CVaR stope selection.** In 0.1.0, `mp.select_stopes_cvar` solves one coupled MIP across all
-  candidates and realisations (exact portfolio CVaR) and honours `mip.time_limit_s`. The practical size
-  limit in candidates times realisations is not measured.
+- **CVaR stope selection.** `mp.select_stopes_cvar` and `mp.stope_cvar_frontier` solve the exact
+  portfolio CVaR and honour `mip.time_limit_s`. `method="coupled"` (default) builds one MIP with a dense
+  row per realisation; `method="benders"` adds L-shaped scenario cuts to a master MIP instead. On the
+  README's seeded vein benchmark Benders was faster from 1,488 candidates x 100 realisations up; other
+  models are not measured.
 
 ## Missing values
 
@@ -266,8 +268,8 @@ and `mp.generate_stope_candidates`. Avoid evaluating blocks or cutoffs one block
 
 ### Bound coupled CVaR solves with `MipSettings`
 
-`mp.select_stopes_cvar` solves one coupled MIP over all candidates and realisations. Pass
-`mip=mp.MipSettings(time_limit_s=...)` and `rel_gap=...` so large scenario sets stop within your time
+`mp.select_stopes_cvar` solves one MIP over all candidates and realisations, or a sequence of master MIPs with
+`method="benders"`. Pass `mip=mp.MipSettings(time_limit_s=...)` and `rel_gap=...` so large scenario sets stop within your time
 budget and inspect `sel.report.status` and `sel.report.gap_rel`.
 
 ### Do not promise a speed

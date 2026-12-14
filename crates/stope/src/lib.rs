@@ -24,7 +24,7 @@ pub use section_dp::{
     StopeCandidate, StopeCandidatePool, generate_stope_candidates, union_stope_pools,
 };
 pub use select::{
-    CvarProblem, CvarSelection, MAX_FRONTIER_POINTS, Selection, cvar_frontier, lower_tail_cvar,
-    select_stopes, solve_cvar_selection,
+    CvarMethod, CvarProblem, CvarSelection, MAX_FRONTIER_POINTS, Selection, cvar_frontier,
+    lower_tail_cvar, select_stopes, solve_cvar_selection,
 };
 pub use solid::TriMesh;

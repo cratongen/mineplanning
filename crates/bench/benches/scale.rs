@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use criterion::{Criterion, SamplingMode};
 use mineplanning_bench::{
-    Workload, decline_layout, nested_shells, pit_design, pit_model, precedence, selected_stopes,
-    slope_check, stope_selection, ultimate_pit, vein,
+    Workload, cvar_case, cvar_selection, decline_layout, nested_shells, pit_design, pit_model,
+    precedence, selected_stopes, slope_check, stope_selection, ultimate_pit, vein,
 };
 
 const SAMPLES: usize = 10;
@@ -92,6 +92,44 @@ fn main() {
             w.summary
         );
         workloads.push(w);
+    }
+    // Coupled and Benders CVaR selection on growing candidates x scenarios, side by side.
+    let cvar_sizes = [
+        (
+            30,
+            6,
+            50,
+            ["cvar_coupled_6x30_s50", "cvar_benders_6x30_s50"],
+        ),
+        (
+            50,
+            8,
+            100,
+            ["cvar_coupled_8x50_s100", "cvar_benders_8x50_s100"],
+        ),
+        (
+            50,
+            20,
+            200,
+            ["cvar_coupled_20x50_s200", "cvar_benders_20x50_s200"],
+        ),
+    ];
+    for (sections, levels, s, names) in cvar_sizes {
+        let t = Instant::now();
+        let pair = vein(sections, levels)
+            .and_then(|v| cvar_case(&v, s))
+            .and_then(|case| cvar_selection(&case, names))
+            .unwrap_or_else(|e| panic!("{}: {e}", names[0]));
+        for w in pair {
+            println!(
+                "built and checked {} in {}: {}; {}",
+                w.name,
+                secs(t.elapsed().as_secs_f64()),
+                w.dataset,
+                w.summary
+            );
+            workloads.push(w);
+        }
     }
 
     let mut c = Criterion::default()

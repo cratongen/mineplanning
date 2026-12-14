@@ -536,6 +536,22 @@ def _check_cvar_selection_and_frontier():
     assert (
         len(mp.stope_cvar_frontier(fw, rules, pool, graph, econ, model, real, max_points=2, mip=exact)) == 2
     )
+    # Benders scenario cuts solve the same problem: the same selections, objectives, bounds,
+    # reserves, and frontier as the coupled MIP.
+    for lam, kw in ((0.0, {}), (0.5, {"level_opening_costs": {0: 0.7}}), (1.0, {})):
+        a, b = run(lam, **kw), run(lam, method="benders", **kw)
+        assert b.selected_ids.tolist() == a.selected_ids.tolist()
+        assert b.report.status == "optimal"
+        assert b.report.incumbent == pytest.approx(a.report.incumbent, abs=1e-7)
+        assert b.report.bound == pytest.approx(a.report.bound, abs=1e-7)
+        assert b.cvar == pytest.approx(a.cvar, abs=1e-12)
+        assert b.expected_value == pytest.approx(a.expected_value, abs=1e-12)
+        for col in ("diluted_tonnes", "diluted_metal"):
+            assert b.by_stope[col].sum() == pytest.approx(a.by_stope[col].sum(), rel=1e-12)
+    bfront = mp.stope_cvar_frontier(fw, rules, pool, graph, econ, model, real, mip=exact, method="benders")
+    assert [p.selected_ids.tolist() for p in bfront] == [p.selected_ids.tolist() for p in front]
+    with pytest.raises(mp.InvalidInput):
+        run(0.5, method="lshaped")
     with pytest.raises(mp.InvalidInput):
         mp.stope_cvar_frontier(fw, rules, pool, graph, econ, model, real, max_points=26)
     with pytest.raises(mp.InvalidInput):

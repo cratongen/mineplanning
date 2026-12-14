@@ -15,7 +15,7 @@ use crate::framework::StopeFramework;
 use crate::rules::{ObjectiveMode, StopeRules};
 use crate::section_dp::{EconParams, StopeCandidate, StopeCandidatePool, extract_econ_params};
 use crate::select::{
-    CvarProblem, CvarSelection, NO_WINNER, Selection, cvar_frontier, select_stopes,
+    CvarMethod, CvarProblem, CvarSelection, NO_WINNER, Selection, cvar_frontier, select_stopes,
     solve_cvar_selection,
 };
 use crate::solid::{Part, TriMesh, stope_block_volumes, stope_parts, to_world, union_mesh};
@@ -323,6 +323,8 @@ pub struct CvarOptions {
     /// Candidates whose value is positive in fewer than this fraction of the realisations
     /// are rejected with `ProbabilityTargetFailed`.
     pub probability_target: f64,
+    /// Coupled MIP or Benders scenario cuts; both solve the same exact problem.
+    pub method: CvarMethod,
 }
 
 impl Default for CvarOptions {
@@ -331,6 +333,7 @@ impl Default for CvarOptions {
             lambda_ev: 0.5,
             alpha: 0.10,
             probability_target: 0.0,
+            method: CvarMethod::Coupled,
         }
     }
 }
@@ -645,10 +648,15 @@ pub fn select_and_evaluate_cvar(
         cliques: &graph.cliques,
         level_opening_costs,
     };
-    let point = solve_cvar_selection(&problem, options.lambda_ev, options.alpha, None, settings)?
-        .ok_or_else(|| {
-        MineplanningError::InvalidInput("set packing is always feasible".into())
-    })?;
+    let point = solve_cvar_selection(
+        &problem,
+        options.lambda_ev,
+        options.alpha,
+        None,
+        options.method,
+        settings,
+    )?
+    .ok_or_else(|| MineplanningError::InvalidInput("set packing is always feasible".into()))?;
     cvar_result(
         framework,
         rules,
@@ -677,6 +685,7 @@ pub fn cvar_frontier_and_evaluate(
     alpha: f64,
     probability_target: f64,
     max_points: usize,
+    method: CvarMethod,
     settings: &MipSettings,
     fractions: Option<&PrecomputedFractions>,
     cure_lag_days: f64,
@@ -701,7 +710,7 @@ pub fn cvar_frontier_and_evaluate(
         cliques: &graph.cliques,
         level_opening_costs,
     };
-    cvar_frontier(&problem, alpha, max_points, settings)?
+    cvar_frontier(&problem, alpha, max_points, method, settings)?
         .into_iter()
         .map(|point| {
             cvar_result(
@@ -1435,6 +1444,7 @@ mod tests {
                 lambda_ev: 1.0,
                 alpha: 0.5,
                 probability_target: target,
+                ..CvarOptions::default()
             };
             select_and_evaluate_cvar(
                 &fw,

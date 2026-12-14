@@ -394,6 +394,27 @@ instances are not measured.
 | Parametric pit design with spiral ramp (M7) | 30-bench cone shell ($122 \times 122 \times 30$ blocks), 20 m ramp at 10 %, 2 switchbacks | 8.2 s [7.9 s to 8.5 s] | not measured |
 | 2D limit-equilibrium search + Monte Carlo PoF (M8) | 6-bench pit, 8 wall sectors, one section each, 4,000 trial surfaces per section, 1,000 to 4,000 Monte Carlo trials | 11.4 s [11.0 s to 11.6 s] | not measured |
 
+CVaR stope selection with `method="coupled"` against `method="benders"` (M4): the same
+bench, filtered with `mise run bench cvar`. Each case takes the viable candidates and
+pillar conflicts of the vein above and values them in $S$ seeded scenarios, the candidate
+value times a lognormal factor (log-sigma 0.3) shared by the candidates that start in the
+same 10-section window. Both methods solve `lambda_ev` 0.5 and `alpha` 0.1 to an exact MIP
+(`rel_gap` 0, `abs_gap` $10^{-6}$), and the build step checks that both reach status
+`optimal` and the same objective. Run on 2026-12-14 on the machine above, 5 rounds
+(`MP_BENCH_ROUNDS=5`), the two methods side by side in every round. CPU load, sampled every
+15 s, had a median of 10 % and ranged from 0 to 88 %; other processes were not stopped.
+
+| Candidates $\times$ scenarios ($M S$) | Coupled MIP | Benders cuts |
+| --- | --- | --- |
+| 636 $\times$ 50 (31,800), 6 levels $\times$ 30 sections | 46.8 ms [44.3 ms to 82.6 ms] | 138.8 ms [135.6 ms to 266.3 ms] |
+| 1,488 $\times$ 100 (148,800), 8 levels $\times$ 50 sections | 356.6 ms [355.1 ms to 433.2 ms] | 123.0 ms [121.1 ms to 145.5 ms] |
+| 3,720 $\times$ 200 (744,000), 20 levels $\times$ 50 sections | 10.66 s [9.88 s to 11.07 s] | 2.87 s [2.58 s to 3.12 s] |
+
+On this workload the switch-over lies between 31,800 and 148,800 candidate-scenario pairs:
+the coupled MIP wins the smallest case and Benders the two larger ones. The limiter of each
+method is not profiled, and other deposits and risk weights are not measured, so the
+default stays `"coupled"`.
+
 ## Agent plugin
 
 Without help, a coding agent guesses at `mineplanning` calls. The plugin gives it the library's rules

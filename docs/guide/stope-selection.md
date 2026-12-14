@@ -73,11 +73,25 @@ $$\max_{z, \eta, u} \; \lambda \frac{1}{S} \sum_s V_s(z) + (1 - \lambda) \Bigl(\
 
 At the optimum the bracket is the lower-tail $\mathrm{CVaR}_\alpha$: the mean of the worst
 $\alpha$ fraction of the realisations, the boundary realisation counted fractionally.
-`lambda_ev=1` is expected-value selection and `lambda_ev=0` maximizes the CVaR alone. In
-0.1.0, `select_stopes_cvar` solves one coupled MIP over all viable candidates and all
-realisations (the exact portfolio CVaR) and honours `mip.time_limit_s`. Candidates with a
-negative mean stay in the MIP because they can lift the tail. The practical size limit in
-candidates times realisations is not measured. `probability_target` rejects,
+`lambda_ev=1` is expected-value selection and `lambda_ev=0` maximizes the CVaR alone.
+Candidates with a negative mean stay in the MIP because they can lift the tail.
+
+`method` picks how the solver carries the realisations; both methods return the exact
+portfolio CVaR optimum within the gaps of `mip` and honour `mip.time_limit_s`. The default
+`method="coupled"` solves the programme above as one MIP over all viable candidates, with a
+dense row per realisation. `method="benders"` keeps those rows out. Its master MIP holds the
+clique and level rows, one column $\theta$ for the CVaR, and the cuts
+
+$$\theta \le \sum_s q_s V_s(z),$$
+
+where $q$ puts $1 / (\alpha S)$ on the worst $\lfloor \alpha S \rfloor$ realisations of an earlier
+master selection and the remainder on the next one. Each round solves the master, computes
+the true CVaR of its selection, and adds the cut at that selection. The loop stops when the
+master's $\theta$ equals that CVaR or the gap between the best true objective and the
+smallest master bound closes. The report sums nodes and LP iterations over the master
+solves. On the seeded vein benchmark in the README, the coupled MIP was faster at 636
+candidates $\times$ 50 realisations and Benders at 1,488 $\times$ 100 and above; other models
+are not measured. `probability_target` rejects,
 before the MIP, every candidate that passes in fewer than that fraction of the realisations.
 A realisation passes when the stope value is positive, its diluted grade is at or above
 `cutoff_grade`, and, when `max_waste_fraction` is set, its waste fraction is within that

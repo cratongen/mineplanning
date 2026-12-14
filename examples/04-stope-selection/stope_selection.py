@@ -167,6 +167,30 @@ assert all(a.cvar < b.cvar and a.expected_value > b.expected_value for a, b in i
 assert abs(front[0].expected_value - risk[1.0].expected_value) <= 1e-6 * abs(risk[1.0].expected_value)
 assert front[-1].cvar >= risk[0.0].cvar - 1e-6 * abs(risk[0.0].cvar)
 
+# Check 4: Benders scenario cuts keep the 20 dense realisation rows out of the MIP and add one
+# cut per round instead. They reach the same selection, objective, and bound.
+cuts = mp.select_stopes_cvar(
+    fw,
+    rules,
+    pool,
+    graph,
+    econ,
+    model,
+    {"au": sims},
+    lambda_ev=0.0,
+    alpha=0.10,
+    mip=mp.MipSettings(rel_gap=0.0, abs_gap=1e-6, time_limit_s=60.0),
+    method="benders",
+)
+assert cuts.report.status == "optimal"
+assert cuts.selected_ids.tolist() == risk[0.0].selected_ids.tolist()
+for a, b in (
+    (cuts.report.incumbent, risk[0.0].report.incumbent),
+    (cuts.report.bound, risk[0.0].report.bound),
+):
+    assert abs(a - b) <= 1e-6 * (1.0 + abs(b))
+print(f"benders, lambda_ev=0.0: {len(cuts.selected_ids)} stopes, CVaR={cuts.cvar:.1f}, {cuts.report.status}")
+
 # Per-realisation density and the union of candidate pools. Shapes generated on the P10 and
 # P90 grade fields (the 10th and 90th percentiles of the realisations) join the E-type pool;
 # density varies by realisation with the grade, by up to 2 percent.
@@ -196,7 +220,7 @@ print(
     f"E={robust.expected_value:.1f}, CVaR={robust.cvar:.1f}"
 )
 
-# Check 4: the union holds each shape once, and its reserves are the realisation means of
+# Check 5: the union holds each shape once, and its reserves are the realisation means of
 # the exact tonnes and metal.
 keys = [(c.level, c.u_start_idx, c.u_end_idx, c.walls.tobytes()) for c in union.candidates]
 assert len(set(keys)) == len(keys)
@@ -210,7 +234,7 @@ for table in (robust.by_stope, robust.by_level, robust.by_domain):
     assert abs(table["diluted_tonnes"].sum() - tonnes) <= 1e-11 * tonnes
     assert abs(table["diluted_metal"].sum() - metal) <= 1e-11 * metal
 
-# Check 5: root cuts. On the odd hole C7 (seven stopes in a ring, each conflicting with its
+# Check 6: root cuts. On the odd hole C7 (seven stopes in a ring, each conflicting with its
 # two neighbours) the LP relaxation puts every stope at 0.5 for a bound of 3.5. The root
 # odd-cycle cut, a Chvatal-Gomory combination of the seven conflict rows rounded by MIR,
 # proves the integer optimum 3 without branching.

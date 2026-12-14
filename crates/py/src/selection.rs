@@ -6,9 +6,9 @@ use mineplanning_solver::{
 };
 use mineplanning_stope::reserves::exact_block_fractions;
 use mineplanning_stope::{
-    BlockAttributes, ConflictGraph, CvarOptions, PillarMode, PillarRules, PrecomputedFractions,
-    Realisations, StopeSelectionResult, build_pillar_conflicts, cvar_frontier_and_evaluate,
-    select_and_evaluate, select_and_evaluate_cvar,
+    BlockAttributes, ConflictGraph, CvarMethod, CvarOptions, PillarMode, PillarRules,
+    PrecomputedFractions, Realisations, StopeSelectionResult, build_pillar_conflicts,
+    cvar_frontier_and_evaluate, select_and_evaluate, select_and_evaluate_cvar,
 };
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
@@ -788,7 +788,7 @@ fn owned_fractions(
 }
 
 #[pyfunction]
-#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, lambda_ev, alpha, probability_target, test_domains = false))]
+#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, lambda_ev, alpha, probability_target, test_domains = false, method = "coupled"))]
 fn _select_stopes_cvar(
     py: Python,
     framework: PyRef<PyStopeFramework>,
@@ -807,7 +807,9 @@ fn _select_stopes_cvar(
     alpha: f64,
     probability_target: f64,
     test_domains: bool,
+    method: &str,
 ) -> PyResult<PyStopeSelectionResult> {
+    let method = CvarMethod::parse(method).map_err(to_py)?;
     let settings = mip.map(|m| m.inner).unwrap_or_default();
     let owned = owned_fractions(&fractions)?;
     let real = Realisations {
@@ -824,6 +826,7 @@ fn _select_stopes_cvar(
         lambda_ev,
         alpha,
         probability_target,
+        method,
     };
     let (fw, rl, pl, cg, ec) = (
         &framework.inner,
@@ -852,7 +855,7 @@ fn _select_stopes_cvar(
 }
 
 #[pyfunction]
-#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, alpha, probability_target, max_points, test_domains = false))]
+#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, alpha, probability_target, max_points, test_domains = false, method = "coupled"))]
 fn _stope_cvar_frontier<'py>(
     py: Python<'py>,
     framework: PyRef<PyStopeFramework>,
@@ -871,7 +874,9 @@ fn _stope_cvar_frontier<'py>(
     probability_target: f64,
     max_points: usize,
     test_domains: bool,
+    method: &str,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let method = CvarMethod::parse(method).map_err(to_py)?;
     let settings = mip.map(|m| m.inner).unwrap_or_default();
     let owned = owned_fractions(&fractions)?;
     let real = Realisations {
@@ -904,6 +909,7 @@ fn _stope_cvar_frontier<'py>(
                 alpha,
                 probability_target,
                 max_points,
+                method,
                 &settings,
                 owned.as_ref(),
                 cure_lag_days,

@@ -533,16 +533,51 @@ fn prepare_cvar(p: &CvarProblem<'_>) -> Result<CvarPrepared, MineplanningError> 
     })
 }
 
+/// How [`solve_cvar_selection`] carries the scenarios.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CvarMethod {
+    /// One MIP with the value-at-risk column and a shortfall column and a dense row per
+    /// scenario (Rockafellar and Uryasev).
+    #[default]
+    Coupled,
+    /// L-shaped scenario cuts: a master MIP bounds the CVaR by one column and a cut per
+    /// round, each round adds the cut of the tail weights at the master's selection, and
+    /// the loop stops when the master's CVaR column equals the true CVaR of its selection or
+    /// the gap closes.
+    Benders,
+}
+
+impl CvarMethod {
+    pub fn parse(s: &str) -> Result<Self, MineplanningError> {
+        match s {
+            "coupled" => Ok(Self::Coupled),
+            "benders" => Ok(Self::Benders),
+            _ => Err(MineplanningError::InvalidInput(format!(
+                "method must be 'coupled' or 'benders'; got {s:?}"
+            ))),
+        }
+    }
+}
+
 /// Rockafellar-Uryasev CVaR selection: maximize
 /// `lambda_ev * mean_s V_s(z) + (1 - lambda_ev) * CVaR_alpha(V(z))` over conflict-free
 /// selections, where `V_s(z)` is the selection's value in scenario `s` net of level
 /// opening costs. With `min_cvar`, also require `CVaR_alpha(V(z)) >= min_cvar` (the
 /// epsilon-constraint of [`cvar_frontier`]); None is returned when no selection meets it.
+///
+/// [`CvarMethod::Coupled`] solves one MIP with the `S` dense scenario rows.
+/// [`CvarMethod::Benders`] keeps them out: its master MIP holds the clique and level rows,
+/// one CVaR column, and the cuts `theta <= sum_s q_s V_s(z)`, each `q` the tail weights
+/// of an earlier master selection. Both return the exact portfolio CVaR optimum within the
+/// gap of `settings`; the Benders report sums nodes and LP iterations over the master
+/// solves and its bound is the smallest master bound.
 pub fn solve_cvar_selection(
     p: &CvarProblem<'_>,
     lambda_ev: f64,
     alpha: f64,
     min_cvar: Option<f64>,
+    method: CvarMethod,
     settings: &MipSettings,
 ) -> Result<Option<CvarSelection>, MineplanningError> {
     settings.validate()?;
@@ -596,43 +631,6 @@ pub fn solve_cvar_selection(
             mip.add_row(f64::NEG_INFINITY, 0.0, &[(z[m], 1.0), (yl, -1.0)])?;
         }
     }
-    // eta is the value at risk; any optimal eta lies between the smallest and largest
-    // scenario value a selection can reach, so this box never cuts an optimum.
-    let tail = lambda_ev < 1.0 || min_cvar.is_some();
-    let mut eta_col = None;
-    let mut u_cols = Vec::new();
-    let (mut eta_lo, mut eta_hi) = (0.0_f64, 0.0_f64);
-    if tail {
-        eta_lo = f64::INFINITY;
-        eta_hi = f64::NEG_INFINITY;
-        for k in 0..s {
-            let neg: f64 = (0..n).map(|m| v(m, k).min(0.0)).sum();
-            let pos: f64 = (0..n).map(|m| v(m, k).max(0.0)).sum();
-            eta_lo = eta_lo.min(neg - cost_total);
-            eta_hi = eta_hi.max(pos);
-        }
-        let eta = mip.add_col(1.0 - lambda_ev, eta_lo, eta_hi, false)?;
-        let w = 1.0 / (alpha * sf);
-        for k in 0..s {
-            let u = mip.add_col(-(1.0 - lambda_ev) * w, 0.0, eta_hi - eta_lo, false)?;
-            let mut row: Vec<(usize, f64)> = (0..n)
-                .filter(|&m| v(m, k) != 0.0)
-                .map(|m| (z[m], v(m, k)))
-                .collect();
-            row.extend(y.iter().map(|(l, &yl)| (yl, -cost_of(l))));
-            row.push((eta, -1.0));
-            row.push((u, 1.0));
-            mip.add_row(0.0, f64::INFINITY, &row)?;
-            u_cols.push(u);
-        }
-        if let Some(e) = min_cvar {
-            let mut row = vec![(eta, 1.0)];
-            row.extend(u_cols.iter().map(|&u| (u, -w)));
-            mip.add_row(e / unit, f64::INFINITY, &row)?;
-        }
-        eta_col = Some(eta);
-    }
-
     // Greedy start by expected value; the tail columns take their exact values.
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| mean[b].total_cmp(&mean[a]).then(p.ids[a].cmp(&p.ids[b])));
@@ -647,7 +645,6 @@ pub fn solve_cvar_selection(
             taken[m] = true;
         }
     }
-    let mut x = vec![0.0; mip.num_cols()];
     let net = |taken: &[bool], yv: &dyn Fn(i32) -> bool| -> Vec<f64> {
         (0..s)
             .map(|k| {
@@ -657,47 +654,233 @@ pub fn solve_cvar_selection(
             })
             .collect()
     };
-    for m in 0..n {
-        if taken[m] {
-            x[z[m]] = 1.0;
+    let start_open: BTreeSet<i32> = y
+        .keys()
+        .copied()
+        .filter(|&l| (0..n).any(|m| taken[m] && p.levels[m] == l))
+        .collect();
+    let start_vals = net(&taken, &|l| start_open.contains(&l));
+    let start = |cols: usize| -> Vec<f64> {
+        let mut x = vec![0.0; cols];
+        for m in 0..n {
+            if taken[m] {
+                x[z[m]] = 1.0;
+            }
         }
-    }
-    for (&l, &yl) in &y {
-        if (0..n).any(|m| taken[m] && p.levels[m] == l) {
-            x[yl] = 1.0;
+        for l in &start_open {
+            x[y[l]] = 1.0;
         }
-    }
-    if let Some(eta) = eta_col {
-        let opened = |l: i32| x[y[&l]] > 0.5;
-        let vals = net(&taken, &opened);
-        let var = {
-            let mut sorted = vals.clone();
-            sorted.sort_by(f64::total_cmp);
-            let j = ((alpha * sf).floor() as usize).min(s - 1);
-            sorted[j]
-        };
-        x[eta] = var.clamp(eta_lo, eta_hi);
-        for k in 0..s {
-            x[u_cols[k]] = (x[eta] - vals[k]).max(0.0);
-        }
-    }
+        x
+    };
 
+    // eta is the value at risk; any optimal eta lies between the smallest and largest
+    // scenario value a selection can reach, so this box never cuts an optimum. The CVaR
+    // lies in the same box.
+    let tail = lambda_ev < 1.0 || min_cvar.is_some();
+    let (mut eta_lo, mut eta_hi) = (0.0_f64, 0.0_f64);
+    if tail {
+        eta_lo = f64::INFINITY;
+        eta_hi = f64::NEG_INFINITY;
+        for k in 0..s {
+            let neg: f64 = (0..n).map(|m| v(m, k).min(0.0)).sum();
+            let pos: f64 = (0..n).map(|m| v(m, k).max(0.0)).sum();
+            eta_lo = eta_lo.min(neg - cost_total);
+            eta_hi = eta_hi.max(pos);
+        }
+    }
+    let w = 1.0 / (alpha * sf);
     let mut scaled = *settings;
     scaled.abs_gap = settings.abs_gap / unit;
-    let mut sol = BranchAndBoundSolver::new(scaled).solve_with_start(&mip, Some(&x))?;
-    sol.report.incumbent = sol.report.incumbent.map(|o| o * unit);
-    sol.report.bound *= unit;
-    sol.report.gap_abs *= unit;
-    let xs = match (&sol.x, sol.report.status) {
+
+    let (mut report, best_x) = match (method, tail) {
+        (CvarMethod::Benders, true) => {
+            let floor = min_cvar.map_or(eta_lo, |e| eta_lo.max(e / unit));
+            if floor > eta_hi {
+                return Ok(None);
+            }
+            let need = min_cvar.map(|e| e / unit);
+            let theta = mip.add_col(1.0 - lambda_ev, floor, eta_hi, false)?;
+            // Tail weights at scenario values, as lower_tail_cvar counts them: 1 / (alpha S)
+            // on the worst floor(alpha S), the remainder on the next, ties by index. They lie
+            // in the CVaR risk envelope, so sum_s q_s V_s(z) >= CVaR(V(z)) for every z, with
+            // equality at the values they came from: each cut supports the concave CVaR.
+            let weights = |vals: &[f64]| -> Vec<f64> {
+                let mut order: Vec<usize> = (0..s).collect();
+                order.sort_by(|&a, &b| vals[a].total_cmp(&vals[b]).then(a.cmp(&b)));
+                let k = alpha * sf;
+                let j = (k.floor() as usize).min(s - 1);
+                let mut q = vec![0.0; s];
+                for &i in &order[..j] {
+                    q[i] = 1.0 / k;
+                }
+                q[order[j]] = (k - j as f64) / k;
+                q
+            };
+            let cut_row = |q: &[f64]| -> Vec<(usize, f64)> {
+                let mut row = vec![(theta, 1.0)];
+                for m in 0..n {
+                    let c: f64 = (0..s).map(|k| q[k] * v(m, k)).sum();
+                    if c != 0.0 {
+                        row.push((z[m], -c));
+                    }
+                }
+                let qs: f64 = q.iter().sum();
+                row.extend(y.iter().map(|(l, &yl)| (yl, qs * cost_of(l))));
+                row
+            };
+            let eval = |xs: &[f64]| -> Result<(Vec<f64>, f64, f64), MineplanningError> {
+                let chosen: Vec<bool> = (0..n).map(|m| xs[z[m]] > 0.5).collect();
+                let vals = net(&chosen, &|l| xs[y[&l]] > 0.5);
+                let cv = lower_tail_cvar(&vals, alpha)?;
+                let ev = vals.iter().sum::<f64>() / sf;
+                Ok((vals, cv, lambda_ev * ev + (1.0 - lambda_ev) * cv))
+            };
+            // Cut violations and the CVaR floor are judged at this tolerance in units of
+            // the largest value magnitude.
+            const TOL: f64 = 1e-9;
+            let mut cuts: Vec<Vec<f64>> = vec![vec![1.0 / sf; s], weights(&start_vals)];
+            cuts.dedup();
+            for q in &cuts {
+                mip.add_row(f64::NEG_INFINITY, 0.0, &cut_row(q))?;
+            }
+            let mut x0 = start(mip.num_cols());
+            let (_, cv0, obj0) = eval(&x0)?;
+            x0[theta] = cv0.clamp(floor, eta_hi);
+            let mut best = need
+                .is_none_or(|e| cv0 >= e - TOL)
+                .then(|| (obj0, x0.clone()));
+            let mut bound = f64::INFINITY;
+            let (mut nodes, mut iters) = (0u64, 0u64);
+            let mut status = MipStatus::Optimal;
+            loop {
+                let left = settings.time_limit_s - clock.elapsed().as_secs_f64();
+                if left <= 0.0 {
+                    status = MipStatus::TimeLimit;
+                    break;
+                }
+                let mut st = scaled;
+                st.time_limit_s = left;
+                let hint = best.as_ref().map_or(&x0, |b| &b.1);
+                let sol = BranchAndBoundSolver::new(st).solve_with_start(&mip, Some(hint))?;
+                nodes += sol.report.nodes_explored;
+                iters += sol.report.lp_iterations;
+                match sol.report.status {
+                    MipStatus::Infeasible if best.is_none() => {
+                        status = MipStatus::Infeasible;
+                        break;
+                    }
+                    MipStatus::Infeasible => break,
+                    MipStatus::Unbounded => {
+                        return Err(MineplanningError::InvalidInput(
+                            "the CVaR master MIP is unbounded; scenario values must be finite"
+                                .into(),
+                        ));
+                    }
+                    MipStatus::Optimal => bound = bound.min(sol.report.bound),
+                    other => {
+                        bound = bound.min(sol.report.bound);
+                        status = other;
+                    }
+                }
+                let Some(xs) = sol.x else { break };
+                let (vals, cv, obj) = eval(&xs)?;
+                if need.is_none_or(|e| cv >= e - TOL) && best.as_ref().is_none_or(|b| obj > b.0) {
+                    let mut xb = xs.clone();
+                    xb[theta] = cv.clamp(floor, eta_hi);
+                    best = Some((obj, xb));
+                }
+                if status != MipStatus::Optimal {
+                    break;
+                }
+                if let Some((inc, _)) = &best {
+                    let gap = bound - inc;
+                    if gap <= scaled.abs_gap.max(TOL)
+                        || gap <= scaled.rel_gap * bound.abs().max(1e-12)
+                    {
+                        break;
+                    }
+                }
+                // The master's CVaR column matches the true CVaR of its selection, so the
+                // master optimum is exact; a repeated cut means the same.
+                if xs[theta] - cv <= TOL {
+                    break;
+                }
+                let q = weights(&vals);
+                if cuts.contains(&q) {
+                    break;
+                }
+                mip.add_row(f64::NEG_INFINITY, 0.0, &cut_row(&q))?;
+                cuts.push(q);
+            }
+            let inc = best.as_ref().map(|b| b.0);
+            let bound = inc.map_or(bound, |i| bound.max(i));
+            let gap_abs = inc.map_or(f64::INFINITY, |i| (bound - i).max(0.0));
+            let report = MipReport {
+                status,
+                incumbent: inc,
+                bound,
+                gap_abs,
+                gap_rel: gap_abs / bound.abs().max(1e-12),
+                nodes_explored: nodes,
+                lp_iterations: iters,
+                solve_time_s: 0.0,
+            };
+            (report, best.map(|b| b.1))
+        }
+        _ => {
+            let mut eta_col = None;
+            let mut u_cols = Vec::new();
+            if tail {
+                let eta = mip.add_col(1.0 - lambda_ev, eta_lo, eta_hi, false)?;
+                for k in 0..s {
+                    let u = mip.add_col(-(1.0 - lambda_ev) * w, 0.0, eta_hi - eta_lo, false)?;
+                    let mut row: Vec<(usize, f64)> = (0..n)
+                        .filter(|&m| v(m, k) != 0.0)
+                        .map(|m| (z[m], v(m, k)))
+                        .collect();
+                    row.extend(y.iter().map(|(l, &yl)| (yl, -cost_of(l))));
+                    row.push((eta, -1.0));
+                    row.push((u, 1.0));
+                    mip.add_row(0.0, f64::INFINITY, &row)?;
+                    u_cols.push(u);
+                }
+                if let Some(e) = min_cvar {
+                    let mut row = vec![(eta, 1.0)];
+                    row.extend(u_cols.iter().map(|&u| (u, -w)));
+                    mip.add_row(e / unit, f64::INFINITY, &row)?;
+                }
+                eta_col = Some(eta);
+            }
+            let mut x = start(mip.num_cols());
+            if let Some(eta) = eta_col {
+                let var = {
+                    let mut sorted = start_vals.clone();
+                    sorted.sort_by(f64::total_cmp);
+                    let j = ((alpha * sf).floor() as usize).min(s - 1);
+                    sorted[j]
+                };
+                x[eta] = var.clamp(eta_lo, eta_hi);
+                for k in 0..s {
+                    x[u_cols[k]] = (x[eta] - start_vals[k]).max(0.0);
+                }
+            }
+            let sol = BranchAndBoundSolver::new(scaled).solve_with_start(&mip, Some(&x))?;
+            (sol.report, sol.x)
+        }
+    };
+    report.incumbent = report.incumbent.map(|o| o * unit);
+    report.bound *= unit;
+    report.gap_abs *= unit;
+    let xs = match (best_x, report.status) {
         (_, MipStatus::Infeasible) => return Ok(None),
-        (Some(xs), _) => xs.clone(),
+        (Some(xs), _) => xs,
         (None, MipStatus::Unbounded) => {
             return Err(MineplanningError::InvalidInput(
                 "the CVaR selection LP is unbounded; scenario values must be finite".into(),
             ));
         }
         (None, _) if min_cvar.is_some() => return Ok(None),
-        (None, _) => x,
+        (None, _) => start(mip.num_cols()),
     };
     let chosen: Vec<bool> = (0..n).map(|m| xs[z[m]] > 0.5).collect();
     let opened_levels: Vec<i32> = y
@@ -746,7 +929,6 @@ pub fn solve_cvar_selection(
     let mut levels: Vec<i32> = p.levels.to_vec();
     levels.sort_unstable();
     levels.dedup();
-    let mut report = sol.report;
     report.solve_time_s = clock.elapsed().as_secs_f64();
     let mut ids_sorted = p.ids.to_vec();
     ids_sorted.sort_unstable();
@@ -777,11 +959,12 @@ pub const MAX_FRONTIER_POINTS: usize = 25;
 /// selections off the convex hull (which no weighted sum finds) are recovered. Stops at
 /// the largest CVaR, when no selection meets the constraint, or after `max_points`
 /// (at most [`MAX_FRONTIER_POINTS`]). Dominated points are dropped; the rest come back by
-/// ascending CVaR.
+/// ascending CVaR. Every point is solved with `method`.
 pub fn cvar_frontier(
     p: &CvarProblem<'_>,
     alpha: f64,
     max_points: usize,
+    method: CvarMethod,
     settings: &MipSettings,
 ) -> Result<Vec<CvarSelection>, MineplanningError> {
     if !(1..=MAX_FRONTIER_POINTS).contains(&max_points) {
@@ -791,7 +974,7 @@ pub fn cvar_frontier(
     }
     let solve =
         |lambda: f64, eps: Option<f64>| -> Result<Option<CvarSelection>, MineplanningError> {
-            solve_cvar_selection(p, lambda, alpha, eps, settings)
+            solve_cvar_selection(p, lambda, alpha, eps, method, settings)
         };
     let no_point = || MineplanningError::InvalidInput("set packing is always feasible".into());
     let first = solve(1.0, None)?.ok_or_else(no_point)?;
@@ -1034,70 +1217,173 @@ mod tests {
                 level_opening_costs: &costs,
             };
             let all = brute_cvar(&values, s, &levels, &e, &costs, alpha);
-            for lambda in [0.0, 0.3, 1.0] {
-                let got = solve_cvar_selection(&p, lambda, alpha, None, &exact())
-                    .unwrap()
-                    .unwrap();
-                let best = all
+            for method in [CvarMethod::Coupled, CvarMethod::Benders] {
+                for lambda in [0.0, 0.3, 1.0] {
+                    let got = solve_cvar_selection(&p, lambda, alpha, None, method, &exact())
+                        .unwrap()
+                        .unwrap();
+                    let best = all
+                        .iter()
+                        .map(|&(_, ev, cv)| lambda * ev + (1.0 - lambda) * cv)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let mine = lambda * got.expected_value + (1.0 - lambda) * got.cvar;
+                    assert!(
+                        (mine - best).abs() < 1e-8,
+                        "trial {trial} {method:?} lambda {lambda}: {mine} vs {best}"
+                    );
+                    let inc = got.selection.report.incumbent.unwrap();
+                    assert!(
+                        (inc - best).abs() < 1e-7,
+                        "trial {trial}: incumbent {inc} vs {best}"
+                    );
+                    let cv = lower_tail_cvar(&got.scenario_values, alpha).unwrap();
+                    assert!((cv - got.cvar).abs() < 1e-12);
+                }
+                // Frontier points are non-dominated, and every non-dominated value pair whose
+                // CVaR is not within the epsilon step of another is found.
+                let front =
+                    cvar_frontier(&p, alpha, MAX_FRONTIER_POINTS, method, &exact()).unwrap();
+                let dominated = |ev: f64, cv: f64| {
+                    all.iter().any(|&(_, e2, c2)| {
+                        e2 >= ev - 1e-9 && c2 >= cv - 1e-9 && (e2 > ev + 1e-9 || c2 > cv + 1e-9)
+                    })
+                };
+                for q in &front {
+                    assert!(!dominated(q.expected_value, q.cvar), "trial {trial}");
+                }
+                let mut nd: Vec<(f64, f64)> = all
                     .iter()
-                    .map(|&(_, ev, cv)| lambda * ev + (1.0 - lambda) * cv)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let mine = lambda * got.expected_value + (1.0 - lambda) * got.cvar;
-                assert!(
-                    (mine - best).abs() < 1e-8,
-                    "trial {trial} lambda {lambda}: {mine} vs {best}"
-                );
-                let inc = got.selection.report.incumbent.unwrap();
-                assert!(
-                    (inc - best).abs() < 1e-7,
-                    "trial {trial}: incumbent {inc} vs {best}"
-                );
-                let cv = lower_tail_cvar(&got.scenario_values, alpha).unwrap();
-                assert!((cv - got.cvar).abs() < 1e-12);
-            }
-            // Frontier points are non-dominated, and every non-dominated value pair whose
-            // CVaR is not within the epsilon step of another is found.
-            let front = cvar_frontier(&p, alpha, MAX_FRONTIER_POINTS, &exact()).unwrap();
-            let dominated = |ev: f64, cv: f64| {
-                all.iter().any(|&(_, e2, c2)| {
-                    e2 >= ev - 1e-9 && c2 >= cv - 1e-9 && (e2 > ev + 1e-9 || c2 > cv + 1e-9)
-                })
-            };
-            for q in &front {
-                assert!(!dominated(q.expected_value, q.cvar), "trial {trial}");
-            }
-            let mut nd: Vec<(f64, f64)> = all
-                .iter()
-                .filter(|&&(_, ev, cv)| !dominated(ev, cv))
-                .map(|&(_, ev, cv)| (ev, cv))
-                .collect();
-            nd.sort_by(|a, b| a.1.total_cmp(&b.1));
-            nd.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9);
-            let delta = nd.last().unwrap().1 - nd[0].1;
-            let spaced = nd.windows(2).all(|w| w[1].1 - w[0].1 > 2e-3 * delta);
-            if spaced && nd.len() <= MAX_FRONTIER_POINTS {
-                full_checks += 1;
-                assert_eq!(front.len(), nd.len(), "trial {trial}: {nd:?}");
-                for (q, &(ev, cv)) in front.iter().zip(&nd) {
-                    assert!((q.expected_value - ev).abs() < 1e-8 && (q.cvar - cv).abs() < 1e-8);
+                    .filter(|&&(_, ev, cv)| !dominated(ev, cv))
+                    .map(|&(_, ev, cv)| (ev, cv))
+                    .collect();
+                nd.sort_by(|a, b| a.1.total_cmp(&b.1));
+                nd.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9);
+                let delta = nd.last().unwrap().1 - nd[0].1;
+                let spaced = nd.windows(2).all(|w| w[1].1 - w[0].1 > 2e-3 * delta);
+                if spaced && nd.len() <= MAX_FRONTIER_POINTS {
+                    full_checks += 1;
+                    assert_eq!(front.len(), nd.len(), "trial {trial}: {nd:?}");
+                    for (q, &(ev, cv)) in front.iter().zip(&nd) {
+                        assert!((q.expected_value - ev).abs() < 1e-8 && (q.cvar - cv).abs() < 1e-8);
+                    }
+                }
+                if s == 1 {
+                    // One scenario: CVaR is the value itself, so every lambda gives the
+                    // deterministic optimum.
+                    let det = solve_cvar_selection(&p, 0.0, alpha, None, method, &exact())
+                        .unwrap()
+                        .unwrap();
+                    let ev = solve_cvar_selection(&p, 1.0, alpha, None, method, &exact())
+                        .unwrap()
+                        .unwrap();
+                    assert!((det.expected_value - ev.expected_value).abs() < 1e-9);
                 }
             }
-            if s == 1 {
-                // One scenario: CVaR is the value itself, so every lambda gives the
-                // deterministic optimum.
-                let det = solve_cvar_selection(&p, 0.0, alpha, None, &exact())
-                    .unwrap()
-                    .unwrap();
-                let ev = solve_cvar_selection(&p, 1.0, alpha, None, &exact())
-                    .unwrap()
-                    .unwrap();
-                assert!((det.expected_value - ev.expected_value).abs() < 1e-9);
-            }
         }
+        // Both methods count, so 15 trials per method.
         assert!(
-            full_checks >= 15,
+            full_checks >= 30,
             "only {full_checks} trials compared the whole frontier"
         );
+    }
+
+    /// Seeded instance of `n` candidates, `s` scenarios with a shared scenario factor, a
+    /// conflict density, and a costed level.
+    fn random_cvar_instance(
+        rng: &mut Rng,
+        n: usize,
+        s: usize,
+    ) -> (
+        Vec<u32>,
+        Vec<i32>,
+        Vec<f64>,
+        Vec<(u32, u32)>,
+        BTreeMap<i32, f64>,
+    ) {
+        let ids: Vec<u32> = (0..n as u32).map(|i| 100 + i).collect();
+        let levels: Vec<i32> = (0..n).map(|_| (rng.next() % 3) as i32).collect();
+        let shared: Vec<f64> = (0..s).map(|_| rng.unif() * 2.0 - 1.0).collect();
+        let mut values = Vec::with_capacity(n * s);
+        for _ in 0..n {
+            let (mean, beta) = (rng.unif() * 10.0 - 2.0, rng.unif() * 6.0);
+            for &f in &shared {
+                values.push(mean + beta * f + 2.0 * (rng.unif() - 0.5));
+            }
+        }
+        let mut edges = Vec::new();
+        for a in 0..n {
+            for b in a + 1..n {
+                if rng.unif() < 4.0 / n as f64 {
+                    edges.push((ids[a], ids[b]));
+                }
+            }
+        }
+        let costs = BTreeMap::from([(1, 3.0 * rng.unif())]);
+        (ids, levels, values, edges, costs)
+    }
+
+    #[test]
+    fn benders_matches_the_coupled_mip_and_ignores_the_thread_count() {
+        let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+        for (trial, &(n, s)) in [(8, 5), (12, 20), (20, 40), (30, 60), (40, 100)]
+            .iter()
+            .enumerate()
+        {
+            let (ids, levels, values, edges, costs) = random_cvar_instance(&mut rng, n, s);
+            let cliques = clique_cover(&ids, &edges, Vec::new());
+            let p = CvarProblem {
+                ids: &ids,
+                levels: &levels,
+                values: &values,
+                n_scenarios: s,
+                edges: &edges,
+                cliques: &cliques,
+                level_opening_costs: &costs,
+            };
+            for (lambda, alpha) in [(0.0, 0.1), (0.5, 0.05), (0.8, 0.3)] {
+                let solve = |method, threads| {
+                    let settings = MipSettings { threads, ..exact() };
+                    solve_cvar_selection(&p, lambda, alpha, None, method, &settings)
+                        .unwrap()
+                        .unwrap()
+                };
+                let coupled = solve(CvarMethod::Coupled, 0);
+                let benders = solve(CvarMethod::Benders, 1);
+                let (rc, rb) = (coupled.selection.report, benders.selection.report);
+                assert_eq!(rb.status, MipStatus::Optimal, "trial {trial}");
+                let tol = 1e-7 * (1.0 + rc.bound.abs());
+                assert!(
+                    (rc.incumbent.unwrap() - rb.incumbent.unwrap()).abs() < tol
+                        && (rc.bound - rb.bound).abs() < tol,
+                    "trial {trial} lambda {lambda}: coupled {rc:?} benders {rb:?}"
+                );
+                let mine = lambda * benders.expected_value + (1.0 - lambda) * benders.cvar;
+                assert!((mine - rb.incumbent.unwrap()).abs() < tol);
+                // The search is sequential over master solves whose trees do not depend
+                // on the thread count.
+                let mut again = solve(CvarMethod::Benders, 4);
+                again.selection.report.solve_time_s = rb.solve_time_s;
+                again.selection.components[0].report.solve_time_s =
+                    benders.selection.components[0].report.solve_time_s;
+                assert_eq!(again, benders, "trial {trial}");
+            }
+            // The epsilon-constraint floor: the same frontier from both methods.
+            let fc = cvar_frontier(&p, 0.1, 6, CvarMethod::Coupled, &exact()).unwrap();
+            let fb = cvar_frontier(&p, 0.1, 6, CvarMethod::Benders, &exact()).unwrap();
+            assert_eq!(fc.len(), fb.len(), "trial {trial}");
+            for (a, b) in fc.iter().zip(&fb) {
+                let tol = 1e-7 * (1.0 + a.expected_value.abs());
+                assert!(
+                    (a.expected_value - b.expected_value).abs() < tol
+                        && (a.cvar - b.cvar).abs() < tol,
+                    "trial {trial}: {} {} vs {} {}",
+                    a.expected_value,
+                    a.cvar,
+                    b.expected_value,
+                    b.cvar
+                );
+            }
+        }
     }
 
     #[test]

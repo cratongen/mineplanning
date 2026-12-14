@@ -794,6 +794,7 @@ def select_stopes_cvar(
     mip: MipSettings | None = None,
     fractions: Mapping[int, tuple[NDArray[np.float64], NDArray[np.float64]]] | None = None,
     cure_lag_days: float = 0.0,
+    method: Literal["coupled", "benders"] = "coupled",
 ) -> StopeSelectionResult: ...
 def stope_cvar_frontier(
     framework: StopeFramework,
@@ -812,6 +813,7 @@ def stope_cvar_frontier(
     mip: MipSettings | None = None,
     fractions: Mapping[int, tuple[NDArray[np.float64], NDArray[np.float64]]] | None = None,
     cure_lag_days: float = 0.0,
+    method: Literal["coupled", "benders"] = "coupled",
 ) -> tuple[StopeSelectionResult, ...]: ...
 def stope_block_fractions(
     framework: StopeFramework, rules: StopeRules, candidate: StopeCandidate
@@ -872,6 +874,7 @@ def _select_stopes_cvar(
     alpha: float,
     probability_target: float,
     test_domains: bool = False,
+    method: Literal["coupled", "benders"] = "coupled",
 ) -> StopeSelectionResult: ...
 def _stope_cvar_frontier(
     framework: StopeFramework,
@@ -890,6 +893,7 @@ def _stope_cvar_frontier(
     probability_target: float,
     max_points: int,
     test_domains: bool = False,
+    method: Literal["coupled", "benders"] = "coupled",
 ) -> tuple[StopeSelectionResult, ...]: ...
 
 class DubinsPath3D:
