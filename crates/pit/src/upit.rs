@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use mineplanning_core::{
     BlockGrid, BlockValuation, Column, ColumnValues, EconomicModel, MineplanningError, NeumaierSum,
-    Table, evaluate_economics,
+    ScenarioAttributes, Table, evaluate_economics, evaluate_expected_economics,
 };
 use mineplanning_solver::{PrecedenceGraph, SelectionRule, SolveRecord, solve_max_closure};
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,30 @@ pub fn solve_ultimate_pit(
     revenue_factor: f64,
     rule: SelectionRule,
 ) -> Result<PitResult, MineplanningError> {
+    check_nodes(grid, graph)?;
+    let val = evaluate_economics(grid, econ, density, grades, Some(revenue_factor))?;
+    closure_pit(graph, &val, revenue_factor, rule)
+}
+
+/// Solve the expected-value ultimate pit over realisations: block weights
+/// `sum_s p_s max_d f_d(a_{i,s})` from [`evaluate_expected_economics`].
+pub fn solve_ultimate_pit_expected(
+    grid: &BlockGrid,
+    graph: &PrecedenceGraph,
+    econ: &EconomicModel,
+    attrs: &ScenarioAttributes<'_>,
+    revenue_factor: f64,
+    rule: SelectionRule,
+) -> Result<PitResult, MineplanningError> {
+    check_nodes(grid, graph)?;
+    let val = evaluate_expected_economics(grid, econ, attrs, Some(revenue_factor))?;
+    closure_pit(graph, &val, revenue_factor, rule)
+}
+
+pub(crate) fn check_nodes(
+    grid: &BlockGrid,
+    graph: &PrecedenceGraph,
+) -> Result<(), MineplanningError> {
     let n = grid.n_blocks();
     if graph.n_nodes() as usize != n {
         return Err(MineplanningError::InvalidInput(format!(
@@ -143,12 +167,15 @@ pub fn solve_ultimate_pit(
             graph.n_nodes()
         )));
     }
-    let val = evaluate_economics(grid, econ, density, grades, Some(revenue_factor))?;
+    Ok(())
+}
+
+fn closure_pit(
+    graph: &PrecedenceGraph,
+    val: &BlockValuation,
+    revenue_factor: f64,
+    rule: SelectionRule,
+) -> Result<PitResult, MineplanningError> {
     let (mask, _, record) = solve_max_closure(graph, &val.value, rule)?;
-    Ok(pit_result_from_valuation(
-        revenue_factor,
-        mask,
-        &val,
-        record,
-    ))
+    Ok(pit_result_from_valuation(revenue_factor, mask, val, record))
 }

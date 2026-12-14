@@ -546,6 +546,111 @@ def _check_cvar_selection_and_frontier():
     assert back == tail and back.cvar == tail.cvar
 
 
+def test_cvar_with_per_realisation_density_and_domain_balances():
+    nu, nv, nw, s = 12, 1, 6, 5
+    model, cols = _model(nu, nv, nw, seed=19)
+    fw = _framework(model, nu, nv, nw)
+    rules, econ = _rules(), _econ()
+    pool = _pool(
+        [_candidate(0, 0, 0, 3, [(0.0, 2.0)] * 3, 1.0), _candidate(1, 0, 6, 9, [(1.0, 3.0)] * 3, 1.0)]
+    )
+    graph = mp.build_pillar_conflicts(
+        fw, rules, pool, mp.PillarRules(mode="pillar", rib_pillar_m=4.0, sill_pillar_m=3.0)
+    )
+    n = len(cols["density"])
+    rng = np.random.default_rng(5)
+    rho = rng.uniform(2.4, 3.0, (n, s))
+    au = rng.uniform(1.5, 3.0, (n, s))
+    dom = np.zeros((s, n), np.int32)  # (S, N) is accepted too
+    phi = np.array(
+        [_overlap_fractions(c, (0.0,) * 4, model.count, model.size, DU)[1] for c in pool.candidates]
+    )
+    first = int(np.flatnonzero(phi[0])[0])
+    dom[:2, first] = 1  # stope 0 crosses two domains in realisations 0 and 1
+
+    def run(target, domain=dom):
+        return mp.select_stopes_cvar(
+            fw,
+            rules,
+            pool,
+            graph,
+            econ,
+            model,
+            {"au": au, "density": rho},
+            domain=domain,
+            lambda_ev=1.0,
+            probability_target=target,
+        )
+
+    strict = run(0.7)
+    assert strict.selected_ids.tolist() == [1]
+    assert strict.rejections["stope_id"][strict.rejections["probability_target_failed"]].tolist() == [0]
+    sel = run(0.6)
+    assert sel.selected_ids.tolist() == [0, 1]
+    assert run(0.7, domain=None).selected_ids.tolist() == [0, 1]
+
+    # Reserves are the realisation means of tonnes and metal, by stope and by domain.
+    cell = float(np.prod(model.size))
+    t = (phi.sum(axis=0)[:, None] * cell * rho).mean(axis=1)
+    m = (phi.sum(axis=0)[:, None] * cell * rho * au).mean(axis=1)
+    for table in (sel.by_stope, sel.by_domain):
+        assert table["diluted_tonnes"].sum() == pytest.approx(float(t.sum()), rel=1e-11)
+        assert table["diluted_metal"].sum() == pytest.approx(float(m.sum()), rel=1e-11)
+    d1 = sel.by_domain["domain"].tolist().index(1)
+    assert sel.by_domain["diluted_tonnes"][d1] == pytest.approx(
+        float(phi[0, first] * cell * rho[first, :2].sum() / s), rel=1e-11
+    )
+    assert sel.by_stope["value"].sum() == pytest.approx(sel.expected_value, rel=1e-9)
+    with pytest.raises(mp.InvalidInput):
+        run(0.5, domain=dom[:, :-1])
+    with pytest.raises(mp.InvalidInput):
+        mp.select_stopes_cvar(fw, rules, pool, graph, econ, model, {"au": au, "density": rho[:, :2]})
+
+
+def test_union_of_pools_over_quantile_fields_and_fill_odd_cycles():
+    nu, nv, nw = 10, 2, 8
+    model, cols = _model(nu, nv, nw, du=4.0, seed=3, vein=(2.0, 6.0))
+    fw = _framework(model, nu, nv, nw, du=4.0)
+    rules = mp.StopeRules(
+        length_m=(8.0, 16.0), true_width_m=(2.0, 6.0), skins_m=(0.0,) * 4, cutoff_grade=1.0, grade_attr="au"
+    )
+    econ = _econ()
+    p10 = mp.generate_stope_candidates(fw, rules, econ, model, {"au": 0.3 * cols["au"]})
+    etype = mp.generate_stope_candidates(fw, rules, econ, model)
+    p90 = mp.generate_stope_candidates(fw, rules, econ, model, {"au": 1.4 * cols["au"]})
+    union = mp.union_stope_pools([etype, p10, p90])
+
+    def key(c):
+        return (c.level, c.u_start_idx, c.u_end_idx, tuple(map(tuple, np.asarray(c.walls).tolist())))
+
+    keys = [key(c) for c in union.candidates]
+    assert len(set(keys)) == len(keys) and [c.id for c in union.candidates] == list(range(len(keys)))
+    assert set(keys) == {key(c) for p in (etype, p10, p90) for c in p.candidates}
+    viable = {key(c) for p in (etype, p10, p90) for c in p.viable_candidates}
+    assert {key(c) for c in union.viable_candidates} == viable
+    assert len(union.viable_candidates) >= len(etype.viable_candidates) > len(p10.viable_candidates)
+    with pytest.raises(mp.InvalidInput):
+        mp.union_stope_pools([])
+
+    # Three stopes that touch pairwise in "fill" mode cannot alternate primary and secondary.
+    tri = _pool(
+        [
+            _candidate(0, 0, 0, 3, [(4.0, 8.0)] * 3, 5.0),
+            _candidate(1, 0, 3, 6, [(4.0, 8.0)] * 3, 5.0),
+            _candidate(2, 1, 1, 5, [(4.0, 8.0)] * 4, 5.0),
+        ]
+    )
+    fill = mp.PillarRules(mode="fill", rib_pillar_m=0.0, sill_pillar_m=0.0)
+    g = mp.build_pillar_conflicts(fw, rules, tri, fill)
+    flat = {"au": np.full(len(cols["au"]), 2.0)}
+    sel = mp.select_stopes(fw, rules, tri, g, econ, model, flat)
+    assert sel.selected_ids.tolist() == [0, 1, 2]
+    assert len(sel.findings) == 1 and sel.findings[0][0] == "error" and "odd cycle" in sel.findings[0][1]
+    two = _pool(json.loads(tri.to_json())["candidates"][:2])
+    ok = mp.select_stopes(fw, rules, two, mp.build_pillar_conflicts(fw, rules, two, fill), econ, model, flat)
+    assert ok.findings == [] and ok.by_stope["is_primary"].tolist() in ([True, False], [False, True])
+
+
 def test_component_decomposition_and_cvar_frontier():
     _check_component_decomposition()
     _check_cvar_selection_and_frontier()

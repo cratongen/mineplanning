@@ -615,6 +615,19 @@ impl PyStopeSelectionResult {
         self.inner.precomputed_fractions
     }
 
+    /// `(severity, message)` findings. In `"fill"` mode an odd cycle of touching stopes has
+    /// no alternating primary and secondary pattern; an `"error"` finding names the cycle,
+    /// and `is_primary` then marks two touching stopes of that cycle alike.
+    #[getter]
+    fn findings(&self) -> Vec<(&'static str, String)> {
+        self.inner
+            .validation
+            .findings
+            .iter()
+            .map(|f| (f.severity.as_str(), f.message.clone()))
+            .collect()
+    }
+
     #[getter]
     fn selected<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let items: Vec<PyStopeCandidate> = self
@@ -775,7 +788,7 @@ fn owned_fractions(
 }
 
 #[pyfunction]
-#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, lambda_ev, alpha, probability_target))]
+#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, lambda_ev, alpha, probability_target, test_domains = false))]
 fn _select_stopes_cvar(
     py: Python,
     framework: PyRef<PyStopeFramework>,
@@ -793,6 +806,7 @@ fn _select_stopes_cvar(
     lambda_ev: f64,
     alpha: f64,
     probability_target: f64,
+    test_domains: bool,
 ) -> PyResult<PyStopeSelectionResult> {
     let settings = mip.map(|m| m.inner).unwrap_or_default();
     let owned = owned_fractions(&fractions)?;
@@ -804,6 +818,7 @@ fn _select_stopes_cvar(
             Some(d) => Some(d.as_slice()?),
             None => None,
         },
+        test_domains,
     };
     let options = CvarOptions {
         lambda_ev,
@@ -837,7 +852,7 @@ fn _select_stopes_cvar(
 }
 
 #[pyfunction]
-#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, alpha, probability_target, max_points))]
+#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, alpha, probability_target, max_points, test_domains = false))]
 fn _stope_cvar_frontier<'py>(
     py: Python<'py>,
     framework: PyRef<PyStopeFramework>,
@@ -855,6 +870,7 @@ fn _stope_cvar_frontier<'py>(
     alpha: f64,
     probability_target: f64,
     max_points: usize,
+    test_domains: bool,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let settings = mip.map(|m| m.inner).unwrap_or_default();
     let owned = owned_fractions(&fractions)?;
@@ -866,6 +882,7 @@ fn _stope_cvar_frontier<'py>(
             Some(d) => Some(d.as_slice()?),
             None => None,
         },
+        test_domains,
     };
     let (fw, rl, pl, cg, ec) = (
         &framework.inner,

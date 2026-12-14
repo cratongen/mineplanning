@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 
-use mineplanning_core::{ColumnValues, Table};
-use mineplanning_pit::{NestedShellsResult, PitResult, solve_nested_shells, solve_ultimate_pit};
+use mineplanning_core::{ColumnValues, ScenarioAttributes, Table};
+use mineplanning_pit::{
+    NestedShellsResult, PitResult, solve_nested_shells, solve_nested_shells_expected,
+    solve_ultimate_pit, solve_ultimate_pit_expected,
+};
 use mineplanning_solver::{SelectionRule, SolveRecord, solve_max_closure};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
-use crate::economics::PyEconomicModel;
+use crate::economics::{PyEconomicModel, owned_grades};
 use crate::precedence::PyPrecedenceGraph;
 use crate::{GridArgs, frozen, grid, invalid, to_py};
 
@@ -262,7 +265,7 @@ fn _pseudoflow_max_closure<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (grid_args, graph, econ, density, grades, revenue_factor = 1.0, rule = "race"))]
+#[pyo3(signature = (grid_args, graph, econ, density, grades, revenue_factor = 1.0, rule = "race", n_scenarios = None, probabilities = None))]
 fn _solve_ultimate_pit(
     py: Python,
     grid_args: GridArgs,
@@ -272,24 +275,38 @@ fn _solve_ultimate_pit(
     grades: BTreeMap<String, PyReadonlyArray1<f64>>,
     revenue_factor: f64,
     rule: &str,
+    n_scenarios: Option<usize>,
+    probabilities: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<PyPitResult> {
     let grid = grid(grid_args)?;
     let sel = SelectionRule::parse(rule).map_err(to_py)?;
     let density = density.as_slice()?;
-    let mut owned = BTreeMap::new();
-    for (name, values) in &grades {
-        owned.insert(name.clone(), values.as_slice()?.to_vec());
-    }
+    let owned = owned_grades(&grades)?;
+    let probs = match &probabilities {
+        Some(p) => Some(p.as_slice()?),
+        None => None,
+    };
     let g = &graph.inner;
     let model = &econ.inner;
     let inner = py
-        .detach(|| solve_ultimate_pit(&grid, g, model, density, &owned, revenue_factor, sel))
+        .detach(|| match n_scenarios {
+            None => solve_ultimate_pit(&grid, g, model, density, &owned, revenue_factor, sel),
+            Some(n_scenarios) => {
+                let attrs = ScenarioAttributes {
+                    density,
+                    grades: &owned,
+                    n_scenarios,
+                    probabilities: probs,
+                };
+                solve_ultimate_pit_expected(&grid, g, model, &attrs, revenue_factor, sel)
+            }
+        })
         .map_err(to_py)?;
     Ok(PyPitResult { inner })
 }
 
 #[pyfunction]
-#[pyo3(signature = (grid_args, graph, econ, density, grades, revenue_factors = None, warm_start = true, rule = "race"))]
+#[pyo3(signature = (grid_args, graph, econ, density, grades, revenue_factors = None, warm_start = true, rule = "race", n_scenarios = None, probabilities = None))]
 fn _solve_nested_shells(
     py: Python,
     grid_args: GridArgs,
@@ -300,14 +317,17 @@ fn _solve_nested_shells(
     revenue_factors: Option<PyReadonlyArray1<f64>>,
     warm_start: bool,
     rule: &str,
+    n_scenarios: Option<usize>,
+    probabilities: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<PyNestedShellsResult> {
     let grid = grid(grid_args)?;
     let sel = SelectionRule::parse(rule).map_err(to_py)?;
     let density = density.as_slice()?;
-    let mut owned = BTreeMap::new();
-    for (name, values) in &grades {
-        owned.insert(name.clone(), values.as_slice()?.to_vec());
-    }
+    let owned = owned_grades(&grades)?;
+    let probs = match &probabilities {
+        Some(p) => Some(p.as_slice()?),
+        None => None,
+    };
     let rfs_slice = match &revenue_factors {
         Some(arr) => Some(arr.as_slice()?),
         None => None,
@@ -315,8 +335,19 @@ fn _solve_nested_shells(
     let g = &graph.inner;
     let model = &econ.inner;
     let inner = py
-        .detach(|| {
-            solve_nested_shells(&grid, g, model, density, &owned, rfs_slice, warm_start, sel)
+        .detach(|| match n_scenarios {
+            None => {
+                solve_nested_shells(&grid, g, model, density, &owned, rfs_slice, warm_start, sel)
+            }
+            Some(n_scenarios) => {
+                let attrs = ScenarioAttributes {
+                    density,
+                    grades: &owned,
+                    n_scenarios,
+                    probabilities: probs,
+                };
+                solve_nested_shells_expected(&grid, g, model, &attrs, rfs_slice, warm_start, sel)
+            }
         })
         .map_err(to_py)?;
     Ok(PyNestedShellsResult { inner })

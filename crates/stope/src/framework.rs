@@ -257,6 +257,30 @@ impl StopeFramework {
         }
     }
 
+    /// `(dip, strike)` in degrees of section `(i_u, i_v)`: dip in `[0, 180]` from the
+    /// footwall-to-hangingwall normal, strike as the azimuth of the horizontal `u` axis.
+    /// None when a model-derived normal is vertical.
+    pub fn section_orientation(&self, i_u: u32, i_v: u32) -> Option<(f64, f64)> {
+        match &self.kind {
+            FrameworkKind::Planar {
+                strike_deg,
+                dip_deg,
+                ..
+            } => Some((*dip_deg, *strike_deg)),
+            FrameworkKind::ModelDerived {
+                mid_surface_normals,
+                ..
+            } => {
+                let [t, _, n] = self.section_axes(mid_surface_normals, i_u, i_v)?;
+                let horiz = (n[0] * n[0] + n[1] * n[1]).sqrt();
+                Some((
+                    horiz.atan2(n[2]).to_degrees(),
+                    t[0].atan2(t[1]).to_degrees(),
+                ))
+            }
+        }
+    }
+
     fn section_index(&self, i_u: u32, i_v: u32) -> usize {
         (i_u as usize) * (self.v_count as usize) + (i_v as usize)
     }

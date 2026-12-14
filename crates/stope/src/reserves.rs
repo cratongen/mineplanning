@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use mineplanning_core::{Column, ColumnValues, EconomicModel, MineplanningError, Table};
+use mineplanning_core::{
+    Column, ColumnValues, EconomicModel, MineplanningError, Table, ValidationReport,
+};
 use mineplanning_solver::MipSettings;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -134,6 +136,10 @@ pub struct StopeSelectionResult {
     /// Candidates rejected with `ProbabilityTargetFailed`, ascending.
     #[serde(default)]
     pub probability_failed: Vec<u32>,
+    /// Findings on the result. An odd cycle of touching `"fill"` stopes, which no
+    /// alternating primary and secondary pattern can colour, is an error finding.
+    #[serde(default)]
+    pub validation: ValidationReport,
 }
 
 /// Dense per-block fractions `(core, diluted)` by stope id, from an external solid
@@ -245,6 +251,7 @@ pub fn select_and_evaluate(
         fractions.is_some(),
         cure_lag_days,
         risk,
+        None,
     )
 }
 
@@ -286,14 +293,24 @@ struct Risk {
     probability_failed: Vec<u32>,
 }
 
-/// Grade realisations of a CVaR selection, block-major: `grades[b * n_scenarios + s]` is
-/// the grade of block `b` in realisation `s`.
+/// Realisations of a CVaR selection, block-major: `grades[b * n_scenarios + s]` is the
+/// grade of block `b` in realisation `s`. `density` and `domain` hold either one value
+/// per block, the same in every realisation, or `N * n_scenarios` block-major values.
+/// With `test_domains`, a realisation in which a shape's rock blocks hold a code of -1, a
+/// code outside `rules.allowed_domains`, or (without allowed domains) two codes counts as
+/// failed for the probability target; otherwise `domain` only splits the reserves.
 #[derive(Clone, Copy)]
 pub struct Realisations<'a> {
     pub density: &'a [f64],
     pub grades: &'a [f64],
     pub n_scenarios: usize,
     pub domain: Option<&'a [i32]>,
+    pub test_domains: bool,
+}
+
+/// Value of block `b` in realisation `k` from an array of `n` or `n * s` block-major values.
+fn pick<T: Copy>(v: &[T], n: usize, s: usize, b: usize, k: usize) -> T {
+    if v.len() == n { v[b] } else { v[b * s + k] }
 }
 
 /// Risk settings of [`select_and_evaluate_cvar`].
@@ -325,6 +342,9 @@ struct ScenarioInputs {
     values: Vec<f64>,
     fracs: BTreeMap<u32, BlockFractions>,
     failed: Vec<u32>,
+    /// Mean density over the realisations, air counted as 0.
+    mean_density: Vec<f64>,
+    /// Tonnage-weighted mean grade, so mean density times mean grade is the mean metal.
     mean_grade: Vec<f64>,
     econ_params: EconParams,
 }
@@ -385,28 +405,68 @@ fn scenario_inputs(
             "grade realisations need at least one realisation".into(),
         ));
     }
-    if real.density.len() != n || real.grades.len() != n * s {
+    if real.grades.len() != n * s {
         return Err(MineplanningError::InvalidInput(format!(
-            "density must have one entry per block ({n}) and the realisations {n} x {s} entries"
+            "the grade realisations need {n} x {s} entries; got {}",
+            real.grades.len()
         )));
     }
+    for (what, len) in [
+        ("density", Some(real.density.len())),
+        ("domain", real.domain.map(<[i32]>::len)),
+    ] {
+        if let Some(len) = len
+            && len != n
+            && len != n * s
+        {
+            return Err(MineplanningError::InvalidInput(format!(
+                "{what} must have one entry per block ({n}) or one per block and realisation ({}); got {len}",
+                n * s
+            )));
+        }
+    }
+    let per_density = real.density.len() != n;
+    let mut mean_density = if per_density {
+        vec![0.0; n]
+    } else {
+        real.density.to_vec()
+    };
     let mut mean_grade = vec![0.0; n];
     for b in 0..n {
         let row = &real.grades[b * s..(b + 1) * s];
-        if real.density[b] > 0.0 {
-            if let Some(k) = row.iter().position(|g| !(g.is_finite() && *g >= 0.0)) {
+        let (mut rho_sum, mut metal_sum) = (0.0, 0.0);
+        for (k, &g) in row.iter().enumerate() {
+            let rho = pick(real.density, n, s, b, k);
+            if rho < 0.0 || rho.is_infinite() {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "density of block {b} in realisation {k} must be finite and >= 0 (NaN marks air)"
+                )));
+            }
+            if !(rho > 0.0) {
+                continue;
+            }
+            if !(g.is_finite() && g >= 0.0) {
                 return Err(MineplanningError::InvalidInput(format!(
                     "grade of rock block {b} in realisation {k} must be finite and >= 0"
                 )));
             }
+            rho_sum += rho;
+            metal_sum += rho * g;
+        }
+        if per_density {
+            mean_density[b] = rho_sum / s as f64;
+            if rho_sum > 0.0 {
+                mean_grade[b] = metal_sum / rho_sum;
+            }
+        } else if real.density[b] > 0.0 {
             mean_grade[b] = row.iter().sum::<f64>() / s as f64;
         }
     }
     validate_blocks(
         &BlockAttributes {
-            density: real.density,
+            density: &mean_density,
             grade: &mean_grade,
-            domain: real.domain,
+            domain: real.domain.filter(|d| d.len() == n),
         },
         n,
     )?;
@@ -418,52 +478,62 @@ fn scenario_inputs(
         .par_iter()
         .map(|c| {
             let f = candidate_fractions(framework, rules, c, fractions, n)?;
-            let mut tonnes = 0.0;
+            let mut tonnes = vec![0.0; s];
             let mut metal = vec![0.0; s];
             let mut waste = if track_waste {
                 vec![0.0; s]
             } else {
                 Vec::new()
             };
+            // Per realisation: the first domain met, and whether the shape fails the
+            // domain test (a code of -1 or outside allowed_domains, or two codes).
+            let mut first_domain: Vec<Option<i32>> = vec![None; s];
+            let mut bad_domain = vec![false; s];
             for k in 0..f.nodes.len() {
                 let b = f.nodes[k];
-                let rho = real.density[b];
-                if !(rho > 0.0) {
-                    continue;
-                }
-                let t = f.diluted[k] * cell * rho;
-                tonnes += t;
                 let row = &real.grades[b * s..(b + 1) * s];
-                for (m, &g) in metal.iter_mut().zip(row) {
-                    *m += t * g;
-                }
-                if track_waste {
-                    for (w, &g) in waste.iter_mut().zip(row) {
-                        if g < rules.cutoff_grade {
-                            *w += t;
+                for j in 0..s {
+                    let rho = pick(real.density, n, s, b, j);
+                    if !(rho > 0.0) {
+                        continue;
+                    }
+                    let t = f.diluted[k] * cell * rho;
+                    tonnes[j] += t;
+                    metal[j] += t * row[j];
+                    if track_waste && row[j] < rules.cutoff_grade {
+                        waste[j] += t;
+                    }
+                    if let Some(doms) = real.domain.filter(|_| real.test_domains) {
+                        let d = pick(doms, n, s, b, j);
+                        match &rules.allowed_domains {
+                            Some(allowed) => bad_domain[j] |= d < 0 || !allowed.contains(&d),
+                            None => {
+                                bad_domain[j] |= d < 0 || first_domain[j].is_some_and(|p| p != d);
+                                first_domain[j].get_or_insert(d);
+                            }
                         }
                     }
                 }
             }
-            let values: Vec<f64> = metal
-                .iter()
-                .map(|&md| match rules.objective {
+            let values: Vec<f64> = (0..s)
+                .map(|j| match rules.objective {
                     ObjectiveMode::TotalSubjectToCutoff => {
-                        md * econ_params.p_net - tonnes * econ_params.c_stope
+                        metal[j] * econ_params.p_net - tonnes[j] * econ_params.c_stope
                     }
                     ObjectiveMode::NetAboveCutoff => {
-                        (md - rules.cutoff_grade * tonnes) * econ_params.p_net
+                        (metal[j] - rules.cutoff_grade * tonnes[j]) * econ_params.p_net
                     }
                 })
                 .collect();
             let mut passed = 0usize;
             for j in 0..s {
+                let t = tonnes[j];
                 let value_ok = values[j] > 0.0;
-                let cutoff_ok = tonnes > 0.0 && metal[j] / tonnes >= rules.cutoff_grade - 1e-12;
+                let cutoff_ok = t > 0.0 && metal[j] / t >= rules.cutoff_grade - 1e-12;
                 let waste_ok = rules
                     .max_waste_fraction
-                    .is_none_or(|mw| tonnes > 0.0 && waste[j] / tonnes <= mw + 1e-12);
-                if value_ok && cutoff_ok && waste_ok {
+                    .is_none_or(|mw| t > 0.0 && waste[j] / t <= mw + 1e-12);
+                if value_ok && cutoff_ok && waste_ok && !bad_domain[j] {
                     passed += 1;
                 }
             }
@@ -476,6 +546,7 @@ fn scenario_inputs(
         values: Vec::new(),
         fracs: BTreeMap::new(),
         failed: Vec::new(),
+        mean_density,
         mean_grade,
         econ_params,
     };
@@ -507,11 +578,14 @@ fn cvar_result(
     precomputed: bool,
     cure_lag_days: f64,
 ) -> Result<StopeSelectionResult, MineplanningError> {
+    let n = inputs.mean_grade.len();
     let blocks = BlockAttributes {
-        density: real.density,
+        density: &inputs.mean_density,
         grade: &inputs.mean_grade,
-        domain: real.domain,
+        domain: real.domain.filter(|d| d.len() == n),
     };
+    // Domain codes that change between realisations split the reserves per realisation.
+    let split = real.domain.is_some_and(|d| d.len() != n).then_some(real);
     let risk = Risk {
         expected_value: point.expected_value,
         cvar: Some(point.cvar),
@@ -532,6 +606,7 @@ fn cvar_result(
         precomputed,
         cure_lag_days,
         risk,
+        split,
     )
 }
 
@@ -660,8 +735,10 @@ fn evaluate(
     precomputed_fractions: bool,
     cure_lag_days: f64,
     risk: Risk,
+    split: Option<&Realisations<'_>>,
 ) -> Result<StopeSelectionResult, MineplanningError> {
     let grid = framework.grid.to_block_grid()?;
+    let n = grid.n_blocks();
     let by_id: HashMap<u32, &StopeCandidate> = pool.candidates.iter().map(|c| (c.id, c)).collect();
     let selected: Vec<StopeCandidate> = selection
         .selected_ids
@@ -686,7 +763,14 @@ fn evaluate(
         }
     }
     vertical_arcs.sort_unstable();
-    let primary = primary_colouring(&selection.selected_ids, &shared_faces, graph.pillars.mode);
+    let (primary, odd_cycles) =
+        primary_colouring(&selection.selected_ids, &shared_faces, graph.pillars.mode);
+    let mut validation = ValidationReport::default();
+    for cycle in &odd_cycles {
+        validation.push_error(format!(
+            "fill-mode stopes {cycle:?} touch in an odd cycle, so no alternating primary and secondary pattern exists and is_primary marks two touching stopes alike; set the primary stopes by hand"
+        ));
+    }
 
     let cell = grid.cell_volume();
     let fracs: Vec<&BlockFractions> = selected
@@ -717,15 +801,37 @@ fn evaluate(
             td += t_dil;
             mc += t_core * g;
             md += t_dil * g;
-            let dom = blocks.domain.map_or(-1, |d| d[b]);
-            let e = domains.entry(dom).or_insert_with(|| DomainReserve {
-                domain: dom,
-                ..Default::default()
-            });
-            e.designed_tonnes += t_core;
-            e.diluted_tonnes += t_dil;
-            e.designed_metal += t_core * g;
-            e.diluted_metal += t_dil * g;
+            let mut add = |dom: i32, t_core: f64, t_dil: f64, g: f64| {
+                let e = domains.entry(dom).or_insert_with(|| DomainReserve {
+                    domain: dom,
+                    ..Default::default()
+                });
+                e.designed_tonnes += t_core;
+                e.diluted_tonnes += t_dil;
+                e.designed_metal += t_core * g;
+                e.diluted_metal += t_dil * g;
+            };
+            match split {
+                None => add(blocks.domain.map_or(-1, |d| d[b]), t_core, t_dil, g),
+                Some(real) => {
+                    // Each realisation adds its own tonnes and metal to its own domain.
+                    let s = real.n_scenarios;
+                    let doms = real.domain.expect("split needs domains");
+                    for j in 0..s {
+                        let rho_j = pick(real.density, n, s, b, j);
+                        if !(rho_j > 0.0) {
+                            continue;
+                        }
+                        let w = cell * rho_j / s as f64;
+                        add(
+                            pick(doms, n, s, b, j),
+                            f.core[k] * w,
+                            f.diluted[k] * w,
+                            real.grades[b * s + j],
+                        );
+                    }
+                }
+            }
         }
         let value = match rules.objective {
             ObjectiveMode::TotalSubjectToCutoff => {
@@ -813,6 +919,7 @@ fn evaluate(
         alpha: risk.alpha,
         scenario_values: risk.scenario_values,
         probability_failed: risk.probability_failed,
+        validation,
     })
 }
 
@@ -842,40 +949,80 @@ fn solid_centroid(
 }
 
 /// Primary stopes: all of them in `"pillar"` mode; in `"fill"` mode a breadth-first
-/// two-colouring of the touching graph from the smallest id of each component.
-fn primary_colouring(ids: &[u32], faces: &[(u32, u32)], mode: PillarMode) -> BTreeSet<u32> {
+/// two-colouring of the touching graph from the smallest id of each component. Also returns
+/// one odd cycle, in walking order, for each component the colouring cannot make
+/// alternate.
+fn primary_colouring(
+    ids: &[u32],
+    faces: &[(u32, u32)],
+    mode: PillarMode,
+) -> (BTreeSet<u32>, Vec<Vec<u32>>) {
     if mode == PillarMode::Pillar {
-        return ids.iter().copied().collect();
+        return (ids.iter().copied().collect(), Vec::new());
     }
     let mut adj: BTreeMap<u32, Vec<u32>> = ids.iter().map(|&i| (i, Vec::new())).collect();
     for &(a, b) in faces {
         adj.get_mut(&a).expect("selected").push(b);
         adj.get_mut(&b).expect("selected").push(a);
     }
+    for ns in adj.values_mut() {
+        ns.sort_unstable();
+    }
     let mut colour: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut parent: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut cycles = Vec::new();
     for &s in ids {
         if colour.contains_key(&s) {
             continue;
         }
         colour.insert(s, true);
+        let mut clash: Option<(u32, u32)> = None;
         let mut q = VecDeque::from([s]);
         while let Some(x) = q.pop_front() {
             let cx = colour[&x];
-            let mut ns = adj[&x].clone();
-            ns.sort_unstable();
-            for y in ns {
-                if let std::collections::btree_map::Entry::Vacant(e) = colour.entry(y) {
-                    e.insert(!cx);
-                    q.push_back(y);
+            for &y in &adj[&x] {
+                match colour.get(&y) {
+                    None => {
+                        colour.insert(y, !cx);
+                        parent.insert(y, x);
+                        q.push_back(y);
+                    }
+                    Some(&cy) if cy == cx && clash.is_none() => clash = Some((x, y)),
+                    _ => {}
                 }
             }
         }
+        // Breadth-first depths of two touching stopes of one colour are equal, so their
+        // tree paths up to the common ancestor have equal length and close an odd cycle.
+        if let Some((x, y)) = clash {
+            let up = |mut v: u32| {
+                let mut path = vec![v];
+                while let Some(&p) = parent.get(&v) {
+                    path.push(p);
+                    v = p;
+                }
+                path
+            };
+            let (px, py) = (up(x), up(y));
+            let on_y: BTreeSet<u32> = py.iter().copied().collect();
+            let lca = *px.iter().find(|v| on_y.contains(v)).expect("one tree");
+            let mut cycle: Vec<u32> = px.iter().copied().take_while(|&v| v != lca).collect();
+            cycle.push(lca);
+            let back: Vec<u32> = py.iter().copied().take_while(|&v| v != lca).collect();
+            cycle.extend(back.into_iter().rev());
+            let first = (0..cycle.len())
+                .min_by_key(|&k| cycle[k])
+                .expect("non-empty");
+            cycle.rotate_left(first);
+            cycles.push(cycle);
+        }
     }
-    colour
+    let primary = colour
         .into_iter()
         .filter(|&(_, c)| c)
         .map(|(i, _)| i)
-        .collect()
+        .collect();
+    (primary, cycles)
 }
 
 fn f64_col(name: &str, unit: Option<&str>, v: Vec<f64>) -> Column {
@@ -1144,5 +1291,217 @@ mod tests {
         }
         let back = StopeSelectionResult::from_json(&res.to_json().unwrap()).unwrap();
         assert_eq!(back, res);
+    }
+
+    fn assert_odd_cycle(cycle: &[u32], faces: &[(u32, u32)]) {
+        assert_eq!(cycle.len() % 2, 1, "{cycle:?}");
+        let edge = |a: u32, b: u32| faces.contains(&(a, b)) || faces.contains(&(b, a));
+        for k in 0..cycle.len() {
+            assert!(edge(cycle[k], cycle[(k + 1) % cycle.len()]), "{cycle:?}");
+        }
+    }
+
+    #[test]
+    fn primary_colouring_names_odd_cycles_and_alternates_otherwise() {
+        let tri = [(1, 2), (2, 3), (1, 3)];
+        let (_, cycles) = primary_colouring(&[1, 2, 3, 7], &tri, PillarMode::Fill);
+        assert_eq!(cycles.len(), 1);
+        assert_odd_cycle(&cycles[0], &tri);
+        let (primary, cycles) = primary_colouring(&[1, 2, 3, 7], &tri, PillarMode::Pillar);
+        assert!(cycles.is_empty() && primary.len() == 4);
+
+        // A five-cycle with a chord-free tail, and a separate square.
+        let faces = [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 4),
+            (0, 4),
+            (4, 5),
+            (10, 11),
+            (11, 12),
+            (12, 13),
+            (10, 13),
+        ];
+        let ids = [0, 1, 2, 3, 4, 5, 10, 11, 12, 13];
+        let (primary, cycles) = primary_colouring(&ids, &faces, PillarMode::Fill);
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].len(), 5);
+        assert_odd_cycle(&cycles[0], &faces);
+        for &(a, b) in &faces[6..] {
+            assert_ne!(primary.contains(&a), primary.contains(&b));
+        }
+    }
+
+    #[test]
+    fn touching_fill_stopes_in_a_triangle_raise_a_validation_finding() {
+        // Two stopes side by side on level 0 and one on level 1 above both: every pair
+        // shares a face, so the touching graph is a triangle.
+        let fw = framework(90.0, 12, 2, 20);
+        let r = rules((0.0, 0.0, 0.0, 0.0));
+        let pool = StopeCandidatePool {
+            candidates: vec![
+                cand(0, 0, 0, 3, 4.0, 8.0, 5.0),
+                cand(1, 0, 3, 6, 4.0, 8.0, 5.0),
+                cand(2, 1, 1, 5, 4.0, 8.0, 5.0),
+            ],
+        };
+        let p = PillarRules::new(PillarMode::Fill, 0.0, 0.0, 0.0).unwrap();
+        let g = build_pillar_conflicts(&fw, &r, &pool, &p).unwrap();
+        assert_eq!(g.touching, vec![(0, 1), (0, 2), (1, 2)]);
+        let n = fw.grid.to_block_grid().unwrap().n_blocks();
+        let (density, grade) = (vec![2.5; n], vec![2.0; n]);
+        let blocks = BlockAttributes {
+            density: &density,
+            grade: &grade,
+            domain: None,
+        };
+        let res = select_and_evaluate(
+            &fw,
+            &r,
+            &pool,
+            &g,
+            &econ(),
+            &blocks,
+            &BTreeMap::new(),
+            &MipSettings::default(),
+            None,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(res.selection.selected_ids, vec![0, 1, 2]);
+        assert_eq!(res.validation.error_count(), 1);
+        let msg = &res.validation.findings[0].message;
+        assert!(
+            msg.contains("odd cycle") && msg.contains("stopes [0, "),
+            "{msg}"
+        );
+        assert_odd_cycle(&[0, 1, 2], &g.touching);
+        // Without the third stope the pair alternates and nothing is reported.
+        let two = StopeCandidatePool {
+            candidates: pool.candidates[..2].to_vec(),
+        };
+        let g2 = build_pillar_conflicts(&fw, &r, &two, &p).unwrap();
+        let res2 = select_and_evaluate(
+            &fw,
+            &r,
+            &two,
+            &g2,
+            &econ(),
+            &blocks,
+            &BTreeMap::new(),
+            &MipSettings::default(),
+            None,
+            0.0,
+        )
+        .unwrap();
+        assert!(res2.validation.findings.is_empty());
+        assert_ne!(res2.by_stope[0].is_primary, res2.by_stope[1].is_primary);
+    }
+
+    #[test]
+    fn per_realisation_density_and_domains_count_in_the_probability_target_and_balance() {
+        let fw = framework(90.0, 12, 1, 20);
+        let r = rules((0.0, 0.0, 0.0, 0.0));
+        let pool = StopeCandidatePool {
+            candidates: vec![
+                cand(0, 0, 1, 3, 4.0, 8.0, 1.0),
+                cand(1, 0, 6, 9, 4.0, 8.0, 1.0),
+            ],
+        };
+        let p = PillarRules::new(PillarMode::Pillar, 4.0, 3.0, 0.0).unwrap();
+        let g = build_pillar_conflicts(&fw, &r, &pool, &p).unwrap();
+        let grid = fw.grid.to_block_grid().unwrap();
+        let (n, s, cell) = (grid.n_blocks(), 4usize, grid.cell_volume());
+        let density: Vec<f64> = (0..n * s)
+            .map(|i| 2.5 + 0.1 * (i % s) as f64 + 0.001 * (i / s % 7) as f64)
+            .collect();
+        let grades: Vec<f64> = (0..n * s).map(|i| 2.0 + 0.05 * (i % 5) as f64).collect();
+        let mut domain = vec![0i32; n * s];
+        let f0 = exact_block_fractions(&fw, &r, &pool.candidates[0]).unwrap();
+        let odd = f0.nodes[0];
+        for k in [0, 1] {
+            domain[odd * s + k] = 1;
+        }
+        let real = Realisations {
+            density: &density,
+            grades: &grades,
+            n_scenarios: s,
+            domain: Some(&domain),
+            test_domains: true,
+        };
+        let run = |target: f64, real: &Realisations<'_>| {
+            let options = CvarOptions {
+                lambda_ev: 1.0,
+                alpha: 0.5,
+                probability_target: target,
+            };
+            select_and_evaluate_cvar(
+                &fw,
+                &r,
+                &pool,
+                &g,
+                &econ(),
+                real,
+                &BTreeMap::new(),
+                &options,
+                &MipSettings::default(),
+                None,
+                0.0,
+            )
+            .unwrap()
+        };
+        // Stope 0 spans two domains in realisations 0 and 1: it passes in half of them.
+        let strict = run(0.6, &real);
+        assert_eq!(strict.probability_failed, vec![0]);
+        assert_eq!(strict.selection.selected_ids, vec![1]);
+        let loose = run(0.5, &real);
+        assert!(loose.probability_failed.is_empty());
+        assert_eq!(loose.selection.selected_ids, vec![0, 1]);
+        // Without the domain test the same codes only split the reserves.
+        let untested = run(
+            0.6,
+            &Realisations {
+                test_domains: false,
+                ..real
+            },
+        );
+        assert!(untested.probability_failed.is_empty());
+
+        // Reserves are the realisation means of the exact tonnes and metal.
+        let (mut tonnes, mut metal, mut dom1) = (0.0, 0.0, 0.0);
+        for c in &pool.candidates {
+            let f = exact_block_fractions(&fw, &r, c).unwrap();
+            for (k, &b) in f.nodes.iter().enumerate() {
+                for j in 0..s {
+                    let t = f.diluted[k] * cell * density[b * s + j] / s as f64;
+                    tonnes += t;
+                    metal += t * grades[b * s + j];
+                    if domain[b * s + j] == 1 {
+                        dom1 += t;
+                    }
+                }
+            }
+        }
+        for (t, m) in [
+            (
+                loose.by_stope.iter().map(|x| x.diluted_tonnes).sum::<f64>(),
+                loose.by_stope.iter().map(|x| x.diluted_metal).sum::<f64>(),
+            ),
+            (
+                loose.by_domain.iter().map(|x| x.diluted_tonnes).sum(),
+                loose.by_domain.iter().map(|x| x.diluted_metal).sum(),
+            ),
+        ] {
+            assert!((t - tonnes).abs() < 1e-11 * tonnes, "{t} vs {tonnes}");
+            assert!((m - metal).abs() < 1e-11 * metal, "{m} vs {metal}");
+        }
+        let d1 = loose.by_domain.iter().find(|d| d.domain == 1).unwrap();
+        assert!((d1.diluted_tonnes - dom1).abs() < 1e-11 * dom1);
+        // The reported value is the mean scenario value.
+        let value: f64 = loose.by_stope.iter().map(|x| x.value).sum();
+        assert!((value - loose.expected_value).abs() < 1e-9 * value.abs());
+        let mean: f64 = loose.scenario_values.iter().sum::<f64>() / s as f64;
+        assert!((mean - loose.expected_value).abs() < 1e-9 * mean.abs());
     }
 }

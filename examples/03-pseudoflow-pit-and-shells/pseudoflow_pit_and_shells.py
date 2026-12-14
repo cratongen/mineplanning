@@ -3,6 +3,8 @@
 The deposit is a 24 x 24 x 10 grid of 10 m blocks routed across waste, leach,
 and mill destinations. Warm-started pseudoflow evaluates 13 revenue factors
 from 0.40 to 1.30 and checks the mass and metal balance across the shell slices.
+The last part values every block over 16 grade realisations, each sent to its best
+destination realisation by realisation, and solves the expected-value pit and shells.
 """
 
 import mineplanning as mp
@@ -103,3 +105,25 @@ slice_metal = sum(val_top.contained_metal[shells.shell_of_block == k].sum() for 
 assert np.isclose(slice_tonnes, largest.total_tonnes, rtol=1e-12)
 assert np.isclose(slice_ore, largest.ore_tonnes, rtol=1e-12)
 assert np.isclose(slice_metal, val_top.contained_metal[largest.mask].sum(), rtol=1e-12)
+
+# Expected-value pit over 16 seeded realisations, block-major (N, S). Each realisation scales
+# the grade by a lognormal factor with mean 1, so the E-type grade stays close to cu.
+n_real = 16
+sims = columns["cu"][:, None] * rng.lognormal(mean=-0.125, sigma=0.5, size=(n, n_real))
+ev = mp.evaluate_economics(model, econ, grades={"cu": sims})
+etype = mp.evaluate_economics(model, econ, grades={"cu": sims.mean(axis=1)})
+ev_pit = mp.solve_ultimate_pit(model, graph, econ, grades={"cu": sims})
+ev_shells = mp.solve_nested_shells(model, graph, econ, grades={"cu": sims}, revenue_factors=rfs)
+print(
+    f"EV pit over {n_real} realisations: {ev_pit.mask.sum()} blocks, value=${ev_pit.total_value:,.0f}; "
+    f"block value sum EV=${ev.value.sum():,.0f} vs E-type=${etype.value.sum():,.0f}"
+)
+
+# Each block's EV weight is the mean over realisations of its best-destination value, at
+# least the value at the mean grade, and the EV shells nest.
+per_real = [mp.evaluate_economics(model, econ, grades={"cu": sims[:, k]}).value for k in range(n_real)]
+assert np.allclose(ev.value, np.mean(per_real, axis=0), rtol=1e-12, atol=1e-9)
+assert np.all(ev.value >= etype.value - 1e-9)
+assert np.isclose(ev_pit.total_value, ev.value[ev_pit.mask].sum(), rtol=1e-12)
+for a, b in zip(ev_shells.shells, ev_shells.shells[1:]):
+    assert graph.is_closed(a.mask) and np.all(a.mask <= b.mask)

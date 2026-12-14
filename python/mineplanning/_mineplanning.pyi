@@ -89,6 +89,7 @@ class EconomicModel:
         grades: Mapping[str, NDArray[np.float64]] | None = None,
         *,
         revenue_factor: float | None = None,
+        probabilities: NDArray[np.float64] | Sequence[float] | None = None,
     ) -> BlockValuation: ...
     def to_json(self) -> str: ...
     @staticmethod
@@ -218,6 +219,9 @@ class StopeRules:
         objective: Literal["total_subject_to_cutoff", "net_above_cutoff"] = "total_subject_to_cutoff",
         max_waste_fraction: float | None = None,
         allowed_domains: Sequence[int] | None = None,
+        max_dip_change_deg: float | None = None,
+        max_strike_change_deg: float | None = None,
+        max_exclusion_fraction: float | None = None,
     ) -> None: ...
     @property
     def length_m(self) -> tuple[float, float]: ...
@@ -237,6 +241,12 @@ class StopeRules:
     def max_waste_fraction(self) -> float | None: ...
     @property
     def allowed_domains(self) -> tuple[int, ...] | None: ...
+    @property
+    def max_dip_change_deg(self) -> float | None: ...
+    @property
+    def max_strike_change_deg(self) -> float | None: ...
+    @property
+    def max_exclusion_fraction(self) -> float | None: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> StopeRules: ...
@@ -291,6 +301,8 @@ class StopeCandidatePool:
     @staticmethod
     def from_json(json_str: str) -> StopeCandidatePool: ...
     def __len__(self) -> int: ...
+
+def union_stope_pools(pools: Sequence[StopeCandidatePool]) -> StopeCandidatePool: ...
 
 class SolveRecord:
     @property
@@ -356,6 +368,7 @@ def solve_ultimate_pit(
     *,
     revenue_factor: float = 1.0,
     rule: Literal["race", "highest_label", "lowest_label"] = "race",
+    probabilities: NDArray[np.float64] | Sequence[float] | None = None,
 ) -> PitResult: ...
 def solve_nested_shells(
     model: Any,
@@ -367,6 +380,7 @@ def solve_nested_shells(
     revenue_factors: Sequence[float] | NDArray[np.float64] | None = None,
     warm_start: bool = True,
     rule: Literal["race", "highest_label", "lowest_label"] = "race",
+    probabilities: NDArray[np.float64] | Sequence[float] | None = None,
 ) -> NestedShellsResult: ...
 def _evaluate_economics(
     grid_args: tuple[Any, ...],
@@ -374,6 +388,8 @@ def _evaluate_economics(
     density: NDArray[np.float64],
     grades: Mapping[str, NDArray[np.float64]],
     revenue_factor: float | None = None,
+    n_scenarios: int | None = None,
+    probabilities: NDArray[np.float64] | None = None,
 ) -> BlockValuation: ...
 def _build_slope_precedence(
     grid_args: tuple[Any, ...],
@@ -392,6 +408,7 @@ def _generate_stope_candidates(
     density: NDArray[np.float64],
     grades: Mapping[str, NDArray[np.float64]],
     domain: NDArray[np.int32] | None = None,
+    exclusion: NDArray[np.float64] | None = None,
 ) -> StopeCandidatePool: ...
 def generate_stope_candidates(
     framework: StopeFramework,
@@ -401,6 +418,7 @@ def generate_stope_candidates(
     grades: Mapping[str, NDArray[np.float64]] | None = None,
     *,
     domain: NDArray[np.int32] | NDArray[np.uint32] | str | None = None,
+    exclusion: NDArray[np.float64] | NDArray[np.bool_] | str | None = None,
 ) -> StopeCandidatePool: ...
 def _pseudoflow_max_closure(
     graph: PrecedenceGraph,
@@ -416,6 +434,8 @@ def _solve_ultimate_pit(
     grades: Mapping[str, NDArray[np.float64]],
     revenue_factor: float = 1.0,
     rule: Literal["race", "highest_label", "lowest_label"] = "race",
+    n_scenarios: int | None = None,
+    probabilities: NDArray[np.float64] | None = None,
 ) -> PitResult: ...
 def _solve_nested_shells(
     grid_args: tuple[Any, ...],
@@ -426,6 +446,8 @@ def _solve_nested_shells(
     revenue_factors: NDArray[np.float64] | None = None,
     warm_start: bool = True,
     rule: Literal["race", "highest_label", "lowest_label"] = "race",
+    n_scenarios: int | None = None,
+    probabilities: NDArray[np.float64] | None = None,
 ) -> NestedShellsResult: ...
 
 class PushbackRules:
@@ -672,6 +694,8 @@ class StopeSelectionResult:
     @property
     def precomputed_fractions(self) -> bool: ...
     @property
+    def findings(self) -> list[tuple[str, str]]: ...
+    @property
     def selected(self) -> tuple[StopeCandidate, ...]: ...
     def to_solids(self, *, part: Literal["core", "diluted"] = "diluted") -> tuple[Mesh, ...]: ...
     def to_json(self) -> str: ...
@@ -790,6 +814,7 @@ def _select_stopes_cvar(
     lambda_ev: float,
     alpha: float,
     probability_target: float,
+    test_domains: bool = False,
 ) -> StopeSelectionResult: ...
 def _stope_cvar_frontier(
     framework: StopeFramework,
@@ -807,6 +832,7 @@ def _stope_cvar_frontier(
     alpha: float,
     probability_target: float,
     max_points: int,
+    test_domains: bool = False,
 ) -> tuple[StopeSelectionResult, ...]: ...
 
 class DubinsPath3D:

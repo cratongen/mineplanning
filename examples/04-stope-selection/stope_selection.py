@@ -167,7 +167,50 @@ assert all(a.cvar < b.cvar and a.expected_value > b.expected_value for a, b in i
 assert abs(front[0].expected_value - risk[1.0].expected_value) <= 1e-6 * abs(risk[1.0].expected_value)
 assert front[-1].cvar >= risk[0.0].cvar - 1e-6 * abs(risk[0.0].cvar)
 
-# Check 4: root cuts. On the odd hole C7 (seven stopes in a ring, each conflicting with its
+# Per-realisation density and the union of candidate pools. Shapes generated on the P10 and
+# P90 grade fields (the 10th and 90th percentiles of the realisations) join the E-type pool;
+# density varies by realisation with the grade, by up to 2 percent.
+p10, p90 = np.percentile(sims, [10.0, 90.0], axis=1)
+pools = [pool] + [mp.generate_stope_candidates(fw, rules, econ, model, {"au": q}) for q in (p10, p90)]
+union = mp.union_stope_pools(pools)
+print(
+    f"union pool: {len(union.viable_candidates)} viable shapes from "
+    f"{[len(p.viable_candidates) for p in pools]} (E-type, P10, P90)"
+)
+rho_real = density[:, None] * (1.0 + 0.02 * np.tanh(factor[section] - 1.0))
+union_graph = mp.build_pillar_conflicts(fw, rules, union, pillars)
+robust = mp.select_stopes_cvar(
+    fw,
+    rules,
+    union,
+    union_graph,
+    econ,
+    model,
+    {"au": sims, "density": rho_real},
+    lambda_ev=0.0,
+    alpha=0.10,
+    mip=mp.MipSettings(rel_gap=0.0, abs_gap=1e-6, time_limit_s=60.0),
+)
+print(
+    f"union pool, lambda_ev=0.0: {len(robust.selected_ids)} stopes, "
+    f"E={robust.expected_value:.1f}, CVaR={robust.cvar:.1f}"
+)
+
+# Check 4: the union holds each shape once, and its reserves are the realisation means of
+# the exact tonnes and metal.
+keys = [(c.level, c.u_start_idx, c.u_end_idx, c.walls.tobytes()) for c in union.candidates]
+assert len(set(keys)) == len(keys)
+phi = np.zeros(cx.size)
+for c in robust.selected:
+    nodes, _, diluted = mp.stope_block_fractions(fw, rules, c)
+    phi[nodes] += diluted
+tonnes = float((phi[:, None] * cell * rho_real).mean(axis=1).sum())
+metal = float((phi[:, None] * cell * rho_real * sims).mean(axis=1).sum())
+for table in (robust.by_stope, robust.by_level, robust.by_domain):
+    assert abs(table["diluted_tonnes"].sum() - tonnes) <= 1e-11 * tonnes
+    assert abs(table["diluted_metal"].sum() - metal) <= 1e-11 * metal
+
+# Check 5: root cuts. On the odd hole C7 (seven stopes in a ring, each conflicting with its
 # two neighbours) the LP relaxation puts every stope at 0.5 for a bound of 3.5. The root
 # odd-cycle cut, a Chvatal-Gomory combination of the seven conflict rows rounded by MIR,
 # proves the integer optimum 3 without branching.

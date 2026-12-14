@@ -25,6 +25,11 @@ before mining its neighbour, and `ConflictGraph.touching` lists those pairs. Thi
 slivers, $0 < d_{mn} < W_p$, conflict in both modes. In `"pillar"` mode both widths must be
 positive; in `"fill"` mode they may be zero.
 
+In `"fill"` mode the selection marks primary stopes by two-colouring the touching
+graph. An odd cycle of touching stopes, such as two side by side with a third above
+both, has no alternating pattern; the result then carries an error in `findings`
+that names the cycle, and you set the primary stopes yourself.
+
 On a model-derived framework every section and level has its own affine frame, and the
 boxes of neighbouring sections do not meet exactly in world space: where the mid-surface
 turns they overlap on the inner side and open a sliver on the outer side. Boxes in
@@ -77,10 +82,19 @@ before the MIP, every candidate that passes in fewer than that fraction of the r
 A realisation passes when the stope value is positive, its diluted grade is at or above
 `cutoff_grade`, and, when `max_waste_fraction` is set, its waste fraction is within that
 limit; `rejections["probability_target_failed"]` marks the rejected candidates.
+With a `domain` (or `rules.allowed_domains`), a realisation also fails when the stope's
+rock blocks carry code -1, a code outside `allowed_domains`, or (without
+`allowed_domains`) two codes.
+
+Density and domain can change between realisations: pass
+`grade_realisations["density"]` or `domain` with the shape of the grades. The values
+$V = \Phi G$ then use each realisation's tonnes.
 
 The result carries `expected_value`, `cvar`, `alpha`, and `scenario_values` (the net value
-in each realisation). Its reserve tables use the mean grade of the realisations; value is
-linear in grade, so `by_stope["value"]` sums to the expected value before level costs.
+in each realisation). Its reserve tables use the mean density and the tonnage-weighted
+mean grade of the realisations, so tonnes and metal are the realisation means and
+`by_stope["value"]` sums to the expected value before level costs. With a domain per
+realisation, `by_domain` adds each realisation's tonnes and metal to its own domain.
 
 `stope_cvar_frontier(...)` traces the expected value versus CVaR trade-off by the
 epsilon-constraint method. The first point maximizes expected value; each next point

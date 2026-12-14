@@ -137,8 +137,15 @@ def evaluate_economics(
     grades: Mapping[str, Any] | None = None,
     *,
     revenue_factor: float | None = None,
+    probabilities: Any = None,
 ) -> _ext.BlockValuation:
     """Route every block to its best destination and value it.
+
+    With realisations (any density or grade array of shape ``(N, S)``), each block is
+    routed to its best destination in every realisation and valued at the expectation
+    ``w_i = sum_s p_s max_d f_d(a_is)``. Where destination switching occurs this is
+    larger than the value at the mean grade, because the destination is chosen after the
+    grade is known.
 
     Parameters
     ----------
@@ -149,35 +156,87 @@ def evaluate_economics(
     econ
         The destinations.
     density
-        Column name or array in t/m3. Zero or NaN marks air, which gets value 0
-        and destination index -1.
+        Column name or array in t/m3, shape ``(N,)`` or ``(N, S)`` with one column
+        per realisation. Zero or NaN marks air, which gets value 0 and destination
+        index -1.
     grades
-        Grade arrays keyed by each process destination's ``grade_attr``. A
-        missing key reads the column of that name from ``model``.
+        Grade arrays keyed by each process destination's ``grade_attr``, shape
+        ``(N,)`` or ``(N, S)``. A missing key reads the column of that name from
+        ``model``. An ``(N,)`` array holds in every realisation.
     revenue_factor
         Multiplies revenue. None uses ``econ.revenue_factor``.
+    probabilities
+        Probability of each of the ``S`` realisations, non-negative and summing to 1.
+        None weighs them equally. Needs at least one ``(N, S)`` array.
 
     Returns
     -------
     BlockValuation
         Value, destination index, tonnes, ore tonnes, and contained and
-        recovered metal per block, in block order.
+        recovered metal per block, in block order. Over realisations, value, tonnes and
+        metal are expectations and the destination index is the most probable
+        destination.
+
+    Raises
+    ------
+    InvalidInput
+        On a shape mismatch, realisation arrays with different ``S``, or
+        probabilities that are negative, do not sum to 1, or come without realisations.
+
+    Examples
+    --------
+    >>> val = mp.evaluate_economics(model, econ, grades={"cu": cu_sims})  # doctest: +SKIP
+    >>> val.value  # doctest: +SKIP
     """
     m = read_model(model)
     if m.length_unit not in (None, "m"):
         raise InvalidInput(
             f"evaluate_economics needs lengths in metres; the model's length_unit is {m.length_unit!r}"
         )
+    rho, cols, n_s, probs = _economics_arrays(m, econ, density, grades, probabilities)
+    return _ext._evaluate_economics(m.grid, econ, rho, cols, revenue_factor, n_s, probs)
+
+
+def _scenario_column(m: Model, value: Any, what: str) -> np.ndarray:
+    """A column or array as (N,) or block-major (N, S) floats."""
+    if not isinstance(value, str) and np.ndim(value) == 2:
+        arr = np.asarray(value)
+        if arr.shape[0] != m.n:
+            raise InvalidInput(f"{what} has shape {arr.shape}; realisations need shape ({m.n}, S)")
+        return floats(arr, what)
+    return floats(column(m, value, what), what)
+
+
+def _economics_arrays(
+    m: Model,
+    econ: _ext.EconomicModel,
+    density: Any,
+    grades: Mapping[str, Any] | None,
+    probabilities: Any,
+) -> tuple[np.ndarray, dict[str, np.ndarray], int | None, np.ndarray | None]:
+    """Flat density and grade arrays, the realisation count (None without realisations) and
+    the probabilities."""
     if isinstance(density, str) and m.units.get(density) not in _TONNES_PER_M3:
         raise InvalidInput(f"density column {density!r} is in {m.units[density]!r}; pass t/m3")
-    rho = floats(column(m, density, "density"), "density")
+    rho = _scenario_column(m, density, "density")
     given = dict(grades or {})
     needed = {d.grade_attr for d in econ.destinations if d.kind == "process"}
-    cols = {
-        name: floats(column(m, given.get(name, name), f"grade {name!r}"), f"grade {name!r}")
-        for name in needed
-    }
-    return _ext._evaluate_economics(m.grid, econ, rho, cols, revenue_factor)
+    cols = {name: _scenario_column(m, given.get(name, name), f"grade {name!r}") for name in needed}
+    counts = {a.shape[1] for a in (rho, *cols.values()) if a.ndim == 2}
+    if len(counts) > 1:
+        raise InvalidInput(f"realisation arrays have different realisation counts {sorted(counts)}")
+    if not counts:
+        if probabilities is not None:
+            raise InvalidInput("probabilities need density or grade realisations of shape (N, S)")
+        return rho, cols, None, None
+    (n_s,) = counts
+    probs = None
+    if probabilities is not None:
+        probs = floats(np.asarray(probabilities), "probabilities")
+        if probs.shape != (n_s,):
+            raise InvalidInput(f"probabilities has shape {probs.shape}; the realisations need ({n_s},)")
+    flat = {name: np.ascontiguousarray(a).reshape(-1) for name, a in cols.items()}
+    return np.ascontiguousarray(rho).reshape(-1), flat, n_s, probs
 
 
 def _model_economics_inputs(
@@ -200,6 +259,20 @@ def _model_economics_inputs(
         for name in needed
     }
     return m.grid, rho, cols
+
+
+def _model_scenario_inputs(
+    model: Any,
+    econ: _ext.EconomicModel,
+    density: Any,
+    grades: Mapping[str, Any] | None,
+    probabilities: Any,
+    caller: str,
+) -> tuple[tuple[Any, ...], np.ndarray, dict[str, np.ndarray], int | None, np.ndarray | None]:
+    m = read_model(model)
+    if m.length_unit not in (None, "m"):
+        raise InvalidInput(f"{caller} needs lengths in metres; the model's length_unit is {m.length_unit!r}")
+    return (m.grid, *_economics_arrays(m, econ, density, grades, probabilities))
 
 
 def pseudoflow_max_closure(
@@ -243,8 +316,13 @@ def solve_ultimate_pit(
     *,
     revenue_factor: float = 1.0,
     rule: str = "race",
+    probabilities: Any = None,
 ) -> _ext.PitResult:
     """Value every block at ``revenue_factor`` and solve the ultimate pit closure.
+
+    With realisations (``(N, S)`` density or grade arrays), the block weights are the
+    expected values of :func:`evaluate_economics`, so the pit is the expected-value pit
+    with the destination chosen per realisation.
 
     Parameters
     ----------
@@ -257,23 +335,29 @@ def solve_ultimate_pit(
     econ
         Economic model with waste and process destinations.
     density
-        Column name or array in t/m3. Zero or NaN marks air.
+        Column name or array in t/m3, shape ``(N,)`` or ``(N, S)``. Zero or NaN marks air.
     grades
-        Grade arrays keyed by each process destination's ``grade_attr``. A
-        missing key reads the column of that name from ``model``.
+        Grade arrays keyed by each process destination's ``grade_attr``, shape
+        ``(N,)`` or ``(N, S)``. A missing key reads the column of that name from
+        ``model``.
     revenue_factor
         Positive factor multiplying process destination revenues.
     rule
         Active-root selection rule: ``"race"``, ``"highest_label"``, or
         ``"lowest_label"``.
+    probabilities
+        As in :func:`evaluate_economics`.
 
     Returns
     -------
     PitResult
         Closure mask, rock/ore/waste tonnages, stripping ratio, total value,
-        per-block destination index, and solver record.
+        per-block destination index, and solver record. Over realisations, tonnages
+        and value are expectations.
     """
-    grid, rho, cols = _model_economics_inputs(model, econ, density, grades, "solve_ultimate_pit")
+    grid, rho, cols, n_s, probs = _model_scenario_inputs(
+        model, econ, density, grades, probabilities, "solve_ultimate_pit"
+    )
     return _ext._solve_ultimate_pit(
         grid,
         graph,
@@ -282,6 +366,8 @@ def solve_ultimate_pit(
         cols,
         revenue_factor=float(revenue_factor),
         rule=rule,
+        n_scenarios=n_s,
+        probabilities=probs,
     )
 
 
@@ -295,8 +381,14 @@ def solve_nested_shells(
     revenue_factors: Any = None,
     warm_start: bool = True,
     rule: str = "race",
+    probabilities: Any = None,
 ) -> _ext.NestedShellsResult:
     """Solve nested pit shells across an increasing or decreasing sequence of revenue factors.
+
+    With realisations (``(N, S)`` density or grade arrays), every shell uses the
+    expected-value weights of :func:`evaluate_economics`. Each weight is a weighted sum of
+    per-realisation best-destination values, which do not decrease with the revenue
+    factor, so the shells stay nested.
 
     Parameters
     ----------
@@ -307,9 +399,10 @@ def solve_nested_shells(
     econ
         Economic model with waste and process destinations.
     density
-        Column name or array in t/m3. Zero or NaN marks air.
+        Column name or array in t/m3, shape ``(N,)`` or ``(N, S)``. Zero or NaN marks air.
     grades
-        Grade arrays keyed by each process destination's ``grade_attr``.
+        Grade arrays keyed by each process destination's ``grade_attr``, shape
+        ``(N,)`` or ``(N, S)``.
     revenue_factors
         1D sequence or array of strictly increasing or strictly decreasing
         positive revenue factors. None uses 49 factors from 0.30 to 1.50 in
@@ -320,6 +413,8 @@ def solve_nested_shells(
     rule
         Active-root selection rule: ``"race"``, ``"highest_label"``, or
         ``"lowest_label"``.
+    probabilities
+        As in :func:`evaluate_economics`.
 
     Returns
     -------
@@ -327,7 +422,9 @@ def solve_nested_shells(
         Revenue factors, tuple of ``PitResult`` shells, and ``shell_of_block``
         index array (``0..m-1``, or ``-1`` if unmined).
     """
-    grid, rho, cols = _model_economics_inputs(model, econ, density, grades, "solve_nested_shells")
+    grid, rho, cols, n_s, probs = _model_scenario_inputs(
+        model, econ, density, grades, probabilities, "solve_nested_shells"
+    )
     rfs = None
     if revenue_factors is not None:
         arr = np.asarray(revenue_factors)
@@ -343,6 +440,8 @@ def solve_nested_shells(
         revenue_factors=rfs,
         warm_start=bool(warm_start),
         rule=rule,
+        n_scenarios=n_s,
+        probabilities=probs,
     )
 
 
@@ -608,6 +707,7 @@ def generate_stope_candidates(
     grades: Mapping[str, Any] | None = None,
     *,
     domain: Any = None,
+    exclusion: Any = None,
 ) -> _ext.StopeCandidatePool:
     """Generate underground stope candidates across all levels and strike windows via section DP.
 
@@ -633,6 +733,12 @@ def generate_stope_candidates(
     domain
         Optional structural domain column name or integer array. Required when
         ``rules.allowed_domains`` is set.
+    exclusion
+        Column name or array giving the excluded fraction of each block in ``[0, 1]``
+        (a boolean mask works), for example old workings or a no-go zone. A candidate
+        whose diluted volume lies in excluded blocks by more than
+        ``rules.max_exclusion_fraction`` is rejected with
+        ``"exclusion_fraction_exceeded"``. Required when that rule is set.
 
     Returns
     -------
@@ -649,7 +755,18 @@ def generate_stope_candidates(
         raise InvalidInput(f"econ must be an EconomicModel; got {type(econ).__name__}")
 
     rho, cols, dom = _stope_inputs("generate_stope_candidates", rules, model_or_density, grades, domain)
-    return _ext._generate_stope_candidates(framework, rules, econ, rho, cols, dom)
+    excl = None
+    if exclusion is not None:
+        if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
+            arr = column(read_model(model_or_density), exclusion, "exclusion")
+        elif isinstance(exclusion, str):
+            raise InvalidInput("exclusion cannot be a column name when model_or_density is a density array")
+        else:
+            arr = np.asarray(exclusion).reshape(-1)
+            if len(arr) != len(rho):
+                raise InvalidInput(f"exclusion has length {len(arr)}; density has length {len(rho)}")
+        excl = floats(arr.astype(np.float64) if arr.dtype.kind == "b" else arr, "exclusion")
+    return _ext._generate_stope_candidates(framework, rules, econ, rho, cols, dom, excl)
 
 
 class Table:
@@ -901,6 +1018,19 @@ def select_stopes(
     )
 
 
+def _block_major(arr: np.ndarray, n: int, what: str, n_s: int | None = None) -> np.ndarray:
+    """An (N, S) or (S, N) array as block-major (N, S); a 1D (N,) array becomes (N, 1)."""
+    if arr.ndim == 1 and arr.shape[0] == n and n_s is None:
+        return arr.reshape(n, 1)
+    if arr.ndim != 2 or n not in arr.shape:
+        raise InvalidInput(f"{what} has shape {arr.shape}; pass (N, S) or (S, N) with N = {n}")
+    if arr.shape[0] != n:
+        arr = arr.T
+    if n_s is not None and arr.shape != (n, n_s):
+        raise InvalidInput(f"{what} has shape {arr.shape}; the grade realisations need ({n}, {n_s})")
+    return arr
+
+
 def _realisation_inputs(
     fname: str,
     rules: _ext.StopeRules,
@@ -908,7 +1038,11 @@ def _realisation_inputs(
     grade_realisations: Mapping[str, Any],
     domain: Any,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """Density, block-major (N, S) grade realisations, and domain codes of a CVaR call."""
+    """Density, block-major (N, S) grade realisations, and domain codes of a CVaR call.
+
+    Density and domain come back flat with N values, or N * S block-major values when they
+    change between realisations.
+    """
     attr = rules.grade_attr
     if not isinstance(grade_realisations, Mapping) or attr not in grade_realisations:
         raise InvalidInput(f"{fname} needs grade_realisations[{attr!r}] with shape (N, S) or (S, N)")
@@ -918,17 +1052,23 @@ def _realisation_inputs(
         n = read_model(model_or_density).n
     else:
         n = np.asarray(model_or_density).size
+    real = _block_major(real, n, f"grade_realisations[{attr!r}]")
+    n_s = real.shape[1]
+    rho_real = None
+    if not isinstance(given.get("density"), str) and np.ndim(given.get("density")) == 2:
+        rho_real = _block_major(np.asarray(given.pop("density")), n, "density realisations", n_s)
+        given["density"] = np.ones(n)
+    dom_real = None
+    if not isinstance(domain, str) and np.ndim(domain) == 2:
+        dom_real = codes(_block_major(np.asarray(domain), n, "domain realisations", n_s), "domain")
+        domain = None
     rho, _, dom = _stope_inputs(
         fname, rules, model_or_density, {**given, attr: np.zeros(n)}, domain, model_domain=True
     )
-    if real.ndim == 1 and real.shape[0] == n:
-        real = real.reshape(n, 1)
-    elif real.ndim != 2 or n not in real.shape:
-        raise InvalidInput(
-            f"grade_realisations[{attr!r}] has shape {real.shape}; pass (N, S) or (S, N) with N = {n}"
-        )
-    elif real.shape[0] != n:
-        real = real.T
+    if rho_real is not None:
+        rho = floats(rho_real, "density realisations").reshape(-1)
+    if dom_real is not None:
+        dom = np.ascontiguousarray(dom_real).reshape(-1)
     return rho, floats(real, f"grade realisations {attr!r}"), dom
 
 
@@ -998,16 +1138,27 @@ def select_stopes_cvar(
     grade_realisations
         Equally likely realisations keyed by grade attribute; ``rules.grade_attr`` must be
         present with shape ``(N, S)`` (block-major) or ``(S, N)``. A ``"density"`` key
-        names or holds the density column, as ``grades`` does in :func:`select_stopes`.
+        names or holds the density column, as ``grades`` does in :func:`select_stopes`,
+        or holds per-realisation densities in t/m3 with the shape of the grades.
     lambda_ev
         Weight of the expected value in ``[0, 1]``; 1 is expected-value selection and 0
         maximizes the CVaR alone.
     alpha
         Tail fraction in ``(0, 1]``.
     probability_target
-        Candidates whose value is positive in fewer than this fraction of the realisations
-        are rejected with reason ``probability_target_failed`` before the MIP.
-    domain, level_opening_costs, mip, fractions, cure_lag_days
+        A candidate passes a realisation when its value is positive, its diluted grade
+        meets the cut-off, and its waste fraction meets ``rules.max_waste_fraction``.
+        When ``domain`` is passed or ``rules.allowed_domains`` is set, its rock blocks
+        must also hold one domain code (or only codes in ``rules.allowed_domains``), as
+        in :func:`generate_stope_candidates`. Candidates that pass in fewer than this
+        fraction of the realisations are rejected with reason
+        ``probability_target_failed`` before the MIP.
+    domain
+        As in :func:`select_stopes`, or an integer array of shape ``(N, S)`` or
+        ``(S, N)`` with the domain code of every block in every realisation. Reserves by
+        domain then add each realisation's tonnes and metal to that realisation's domain
+        and divide by ``S``.
+    level_opening_costs, mip, fractions, cure_lag_days
         As in :func:`select_stopes`; with ``fractions`` every viable candidate needs an
         entry, since every candidate is valued in every realisation.
 
@@ -1016,8 +1167,8 @@ def select_stopes_cvar(
     StopeSelectionResult
         Selected ids, the MIP report (its objective is the weighted sum above),
         ``expected_value``, ``cvar``, ``alpha``, ``scenario_values``, and reserve tables
-        at the mean grade of the realisations, whose ``value`` column sums to the mean net
-        value before level costs.
+        at the mean density and tonnage-weighted mean grade of the realisations, whose
+        ``value`` column sums to the mean net value before level costs.
 
     Raises
     ------
@@ -1052,6 +1203,7 @@ def select_stopes_cvar(
         float(lambda_ev),
         float(alpha),
         float(probability_target),
+        domain is not None or rules.allowed_domains is not None,
     )
 
 
@@ -1137,6 +1289,7 @@ def stope_cvar_frontier(
         float(alpha),
         float(probability_target),
         int(max_points),
+        domain is not None or rules.allowed_domains is not None,
     )
 
 

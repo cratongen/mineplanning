@@ -16,5 +16,8 @@ pub use pushbacks::{
 pub use reserves::{PitReserves, evaluate_pit_reserves};
 pub use shells::{
     DEFAULT_REVENUE_FACTORS, NestedShellsResult, default_revenue_factors, solve_nested_shells,
+    solve_nested_shells_expected,
 };
-pub use upit::{PitResult, pit_result_from_valuation, solve_ultimate_pit};
+pub use upit::{
+    PitResult, pit_result_from_valuation, solve_ultimate_pit, solve_ultimate_pit_expected,
+};

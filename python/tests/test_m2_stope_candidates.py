@@ -492,6 +492,75 @@ def test_serialization_pickling_tables_and_domains():
     assert pool_raw == pool
 
 
+def test_exclusion_dip_and_strike_change_rejections():
+    nu, nw = 4, 6
+    count = (nw, nu, 1)
+    n = nw * nu
+    _, y, _ = _centres((0.0, 0.0, 0.0), (1.0, 2.0, 10.0), count)
+    old = y < 2.0  # section 0 holds old workings
+    model = Blocks(
+        count,
+        size=(1.0, 2.0, 10.0),
+        columns={"density": np.full(n, 2.8), "au": np.full(n, 4.0), "old": old},
+    )
+    fw = _planar(
+        model, section_spacing_m=2.0, level_interval_m=10.0, cell_m=1.0, u_count=nu, v_count=1, w_count=nw
+    )
+    base = {
+        "length_m": (4.0, 8.0),
+        "true_width_m": (2.0, 4.0),
+        "skins_m": (0.0,) * 4,
+        "cutoff_grade": 2.0,
+        "grade_attr": "au",
+    }
+    rules = mp.StopeRules(**base, max_exclusion_fraction=0.2)
+    assert mp.StopeRules.from_json(rules.to_json()).max_exclusion_fraction == 0.2
+    pool = mp.generate_stope_candidates(fw, rules, _make_econ(), model, exclusion="old")
+    # Section 0 is a third of a 3-section window and half of a 2-section one.
+    for c in pool.candidates:
+        assert ("exclusion_fraction_exceeded" in c.reject_reasons) == (c.u_start_idx == 0), c
+    assert pool == mp.generate_stope_candidates(fw, rules, _make_econ(), model, exclusion=old.astype(float))
+    loose = mp.StopeRules(**base, max_exclusion_fraction=0.5)
+    flagged = {
+        (c.u_start_idx, c.u_end_idx)
+        for c in mp.generate_stope_candidates(fw, loose, _make_econ(), model, exclusion=old).candidates
+        if "exclusion_fraction_exceeded" in c.reject_reasons
+    }
+    assert flagged == set()
+    with pytest.raises(mp.InvalidInput):
+        mp.generate_stope_candidates(fw, rules, _make_econ(), model)
+    with pytest.raises(mp.InvalidInput):
+        mp.generate_stope_candidates(fw, mp.StopeRules(**base), _make_econ(), model, exclusion="old")
+    with pytest.raises(mp.InvalidInput):
+        mp.generate_stope_candidates(fw, rules, _make_econ(), model, exclusion=np.full(n, 1.5))
+
+    # A vertical mid-surface whose strike turns 30 degrees after section 1.
+    turn = np.radians([0.0, 0.0, 30.0, 30.0])
+    normals = np.column_stack([np.cos(turn), -np.sin(turn), np.zeros(nu)])
+    coords = np.column_stack([np.full(nu, 3.0), 1.0 + 2.0 * np.arange(nu), np.full(nu, 5.0)])
+    curved = mp.StopeFramework.model_derived(
+        model,
+        mid_surface_coords=coords,
+        mid_surface_normals=normals,
+        section_spacing_m=2.0,
+        level_interval_m=10.0,
+        cell_m=1.0,
+        u_count=nu,
+        v_count=1,
+        w_count=nw,
+    )
+    for limit, hits in ((29.0, True), (30.0, False)):
+        r = mp.StopeRules(**base, max_strike_change_deg=limit, max_dip_change_deg=0.0)
+        for c in mp.generate_stope_candidates(fw, r, _make_econ(), model).candidates:
+            assert "strike_change_exceeded" not in c.reject_reasons
+        for c in mp.generate_stope_candidates(curved, r, _make_econ(), model).candidates:
+            crosses = c.u_start_idx <= 1 < c.u_end_idx - 1
+            assert ("strike_change_exceeded" in c.reject_reasons) == (hits and crosses), c
+            assert "dip_change_exceeded" not in c.reject_reasons
+    with pytest.raises(mp.InvalidInput):
+        mp.StopeRules(**base, max_dip_change_deg=-1.0)
+
+
 def test_model_derived_needs_one_point_per_section():
     model = Blocks((4, 4, 4), size=(1.0, 1.0, 1.0), columns={"density": np.full(64, 2.7), "au": np.zeros(64)})
     with pytest.raises(mp.InvalidInput, match="u_count \\* v_count"):

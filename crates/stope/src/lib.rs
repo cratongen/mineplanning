@@ -20,7 +20,9 @@ pub use reserves::{
     select_and_evaluate_cvar,
 };
 pub use rules::{ObjectiveMode, RejectReason, StopeRules};
-pub use section_dp::{StopeCandidate, StopeCandidatePool, generate_stope_candidates};
+pub use section_dp::{
+    StopeCandidate, StopeCandidatePool, generate_stope_candidates, union_stope_pools,
+};
 pub use select::{
     CvarProblem, CvarSelection, MAX_FRONTIER_POINTS, Selection, cvar_frontier, lower_tail_cvar,
     select_stopes, solve_cvar_selection,

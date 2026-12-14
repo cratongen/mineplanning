@@ -30,6 +30,10 @@ pub struct CellStats {
     pub tonnes: f64,
     pub metal: f64,
     pub waste_tonnes: f64,
+    /// Volume inside the block model, rock or air.
+    pub volume: f64,
+    /// Volume times the exclusion fraction of each block.
+    pub excluded_volume: f64,
     /// Some volume lies outside the block model or on a block a masked model omits.
     pub outside: bool,
     /// A rock block has domain -1 or a domain outside `allowed_domains`.
@@ -61,6 +65,8 @@ impl CellStats {
         self.tonnes += other.tonnes;
         self.metal += other.metal;
         self.waste_tonnes += other.waste_tonnes;
+        self.volume += other.volume;
+        self.excluded_volume += other.excluded_volume;
         self.merge_flags(other);
     }
 }
@@ -74,17 +80,22 @@ pub struct PairEval {
     pub skin_metal: f64,
     pub diluted_metal: f64,
     pub diluted_waste_tonnes: f64,
+    pub diluted_volume: f64,
+    pub excluded_volume: f64,
     pub outside: bool,
     pub incompatible_domain: bool,
     pub first_domain: Option<i32>,
 }
 
-/// Prefix sums of tonnes, metal, and waste tonnes over a row of cells.
+/// Prefix sums of tonnes, metal, waste tonnes, volume, and excluded volume over a row of
+/// cells.
 #[derive(Clone, Debug)]
 struct Prefix {
     t: Vec<f64>,
     m: Vec<f64>,
     w: Vec<f64>,
+    v: Vec<f64>,
+    x: Vec<f64>,
 }
 
 impl Prefix {
@@ -93,11 +104,15 @@ impl Prefix {
             t: vec![0.0; cells.len() + 1],
             m: vec![0.0; cells.len() + 1],
             w: vec![0.0; cells.len() + 1],
+            v: vec![0.0; cells.len() + 1],
+            x: vec![0.0; cells.len() + 1],
         };
         for (c, s) in cells.iter().enumerate() {
             p.t[c + 1] = p.t[c] + s.tonnes;
             p.m[c + 1] = p.m[c] + s.metal;
             p.w[c + 1] = p.w[c] + s.waste_tonnes;
+            p.v[c + 1] = p.v[c] + s.volume;
+            p.x[c + 1] = p.x[c] + s.excluded_volume;
         }
         p
     }
@@ -131,6 +146,7 @@ impl SectionEvaluator {
         density: &[f64],
         grade: &[f64],
         domain: Option<&[i32]>,
+        exclusion: Option<&[f64]>,
         i_u: u32,
         i_v: u32,
     ) -> Self {
@@ -151,6 +167,7 @@ impl SectionEvaluator {
                 density,
                 grade,
                 domain,
+                exclusion,
                 i_u,
                 i_v,
                 v_range,
@@ -221,6 +238,8 @@ impl SectionEvaluator {
             skin_metal,
             diluted_metal: core.metal + skin_metal,
             diluted_waste_tonnes: all.waste_tonnes,
+            diluted_volume: all.volume,
+            excluded_volume: all.excluded_volume,
             outside: all.outside,
             incompatible_domain,
             first_domain: all.first_domain,
@@ -242,22 +261,27 @@ impl SectionEvaluator {
         let lo = self.pad_lo as f64;
         let xa = (w_a / dw + lo).clamp(0.0, n as f64);
         let xb = (w_b / dw + lo).clamp(0.0, n as f64);
+        let pre = &self.cells_pre;
         let at = |x: f64| {
             let i = (x.floor() as usize).min(n - 1);
             let frac = x - i as f64;
             let c = &self.cells[i];
-            (
-                self.cells_pre.t[i] + frac * c.tonnes,
-                self.cells_pre.m[i] + frac * c.metal,
-                self.cells_pre.w[i] + frac * c.waste_tonnes,
-            )
+            [
+                pre.t[i] + frac * c.tonnes,
+                pre.m[i] + frac * c.metal,
+                pre.w[i] + frac * c.waste_tonnes,
+                pre.v[i] + frac * c.volume,
+                pre.x[i] + frac * c.excluded_volume,
+            ]
         };
-        let (ta, ma, wa) = at(xa);
-        let (tb, mb, wb) = at(xb);
+        let [ta, ma, wa, va, xa_] = at(xa);
+        let [tb, mb, wb, vb, xb_] = at(xb);
         let mut out = CellStats {
             tonnes: tb - ta,
             metal: mb - ma,
             waste_tonnes: wb - wa,
+            volume: vb - va,
+            excluded_volume: xb_ - xa_,
             ..CellStats::default()
         };
         let first = (xa.floor() as usize).min(n - 1);
@@ -274,6 +298,8 @@ fn span_of(pre: &Prefix, cells: &[CellStats], a: usize, b: usize) -> CellStats {
         tonnes: pre.t[b] - pre.t[a],
         metal: pre.m[b] - pre.m[a],
         waste_tonnes: pre.w[b] - pre.w[a],
+        volume: pre.v[b] - pre.v[a],
+        excluded_volume: pre.x[b] - pre.x[a],
         ..CellStats::default()
     };
     for c in &cells[a..b] {
@@ -289,6 +315,7 @@ fn integrate_prism(
     density: &[f64],
     grade: &[f64],
     domain: Option<&[i32]>,
+    exclusion: Option<&[f64]>,
     i_u: u32,
     i_v: u32,
     v_range: (f64, f64),
@@ -324,6 +351,7 @@ fn integrate_prism(
                             density,
                             grade,
                             domain,
+                            exclusion,
                         ),
                         None => stats.outside = true,
                     }
@@ -350,9 +378,9 @@ fn integrate_prism(
                     .world_point(i_u, i_v, u, v, w)
                     .and_then(|pt| block_at(grid, pt));
                 match node {
-                    Some(node) => {
-                        accumulate_block(&mut stats, node, sub_vol, rules, density, grade, domain)
-                    }
+                    Some(node) => accumulate_block(
+                        &mut stats, node, sub_vol, rules, density, grade, domain, exclusion,
+                    ),
                     None => stats.outside = true,
                 }
             }
@@ -449,7 +477,12 @@ fn accumulate_block(
     density: &[f64],
     grade: &[f64],
     domain: Option<&[i32]>,
+    exclusion: Option<&[f64]>,
 ) {
+    stats.volume += vol;
+    if let Some(x) = exclusion {
+        stats.excluded_volume += vol * x[node];
+    }
     let rho = density[node];
     if !(rho > 0.0) {
         return;

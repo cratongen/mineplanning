@@ -592,6 +592,9 @@ pub(crate) mod tests {
             ObjectiveMode::TotalSubjectToCutoff,
             None,
             None,
+            None,
+            None,
+            None,
         )
         .unwrap()
     }

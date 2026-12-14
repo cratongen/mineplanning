@@ -308,3 +308,62 @@ def test_pit_and_shells_mass_metal_balance():
     assert len(tbl) == len(rfs)
     assert np.allclose(tbl["total_tonnes"], [s.total_tonnes for s in shells.shells], rtol=1e-12)
     assert len(upit.to_table()) == 1
+
+
+def test_expected_value_pit_over_realisations():
+    nx, ny, nz, s = 8, 8, 5, 6
+    n = nx * ny * nz
+    rng = np.random.default_rng(202612)
+    density = rng.uniform(2.5, 2.9, size=(n, s))
+    cu = rng.lognormal(mean=-1.2, sigma=0.9, size=(n, s))
+    probs = rng.uniform(0.5, 1.5, s)
+    probs /= probs.sum()
+    model = Blocks((nx, ny, nz), columns={"domain": np.ones(n, np.int32), "density": np.full(n, 2.7)})
+    slopes = mp.SlopeSectorTable([row(1, 0.0, 45.0)])
+    graph = mp.build_slope_precedence(model, slopes, max_bench_span=3)
+    econ = multi_dest_economics()
+    rfs = np.linspace(0.6, 1.4, 5)
+
+    # w_i(lambda) = sum_s p_s max_d f_d(a_{i,s}; lambda), one realisation at a time.
+    def direct(rf):
+        cols = [
+            mp.evaluate_economics(model, econ, density[:, k], {"cu": cu[:, k]}, revenue_factor=rf)
+            for k in range(s)
+        ]
+        return {
+            f: sum(p * getattr(v, f) for p, v in zip(probs, cols))
+            for f in ("value", "tonnes", "ore_tonnes", "contained_metal")
+        }
+
+    for rf in rfs:
+        ev = mp.evaluate_economics(model, econ, density, {"cu": cu}, revenue_factor=rf, probabilities=probs)
+        want = direct(rf)
+        for f, w in want.items():
+            np.testing.assert_allclose(getattr(ev, f), w, rtol=1e-12, atol=1e-12 * np.abs(w).max())
+
+    # The EV pit is the closure of the EV weights; shells nest and grow with lambda.
+    ev1 = mp.evaluate_economics(model, econ, density, {"cu": cu}, revenue_factor=1.0, probabilities=probs)
+    pit = mp.solve_ultimate_pit(model, graph, econ, density, {"cu": cu}, probabilities=probs)
+    assert np.array_equal(pit.mask, dinic_minimal_closure(graph, ev1.value))
+    assert pit.total_value == pytest.approx(float(ev1.value[pit.mask].sum()), rel=1e-12)
+    shells = mp.solve_nested_shells(
+        model, graph, econ, density, {"cu": cu}, revenue_factors=rfs, probabilities=probs
+    )
+    for a, b in zip(shells.shells, shells.shells[1:]):
+        assert not (a.mask & ~b.mask).any() and b.mask.sum() >= a.mask.sum()
+    for k, shell in enumerate(shells.shells):
+        val = direct(float(rfs[k]))
+        assert graph.is_closed(shell.mask)
+        assert shell.total_tonnes == pytest.approx(float(val["tonnes"][shell.mask].sum()), rel=1e-12)
+        assert shell.total_value == pytest.approx(float(val["value"][shell.mask].sum()), rel=1e-11)
+
+    # Equal weights by default; (N, S) is required, and probabilities must sum to 1.
+    flat = mp.evaluate_economics(model, econ, density, {"cu": cu})
+    np.testing.assert_allclose(flat.tonnes, density.mean(axis=1) * 1000.0, rtol=1e-12)
+    for bad in (probs[:-1], probs * 2.0, np.r_[probs[:-1] + probs[-1] + 0.1, -0.1]):
+        with pytest.raises(mp.InvalidInput):
+            mp.evaluate_economics(model, econ, density, {"cu": cu}, probabilities=bad)
+    with pytest.raises(mp.InvalidInput):
+        mp.evaluate_economics(model, econ, density, {"cu": cu[:, :3]})
+    with pytest.raises(mp.InvalidInput):
+        mp.evaluate_economics(model, econ, probabilities=[1.0])

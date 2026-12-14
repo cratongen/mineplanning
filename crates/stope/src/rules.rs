@@ -82,6 +82,15 @@ pub struct StopeRules {
     pub objective: ObjectiveMode,
     pub max_waste_fraction: Option<f64>,
     pub allowed_domains: Option<Vec<i32>>,
+    /// Largest change in framework dip between adjacent sections of a stope, in degrees.
+    #[serde(default)]
+    pub max_dip_change_deg: Option<f64>,
+    /// Largest change in framework strike between adjacent sections of a stope, in degrees.
+    #[serde(default)]
+    pub max_strike_change_deg: Option<f64>,
+    /// Largest fraction of the diluted volume that may lie in excluded blocks.
+    #[serde(default)]
+    pub max_exclusion_fraction: Option<f64>,
 }
 
 impl StopeRules {
@@ -95,6 +104,9 @@ impl StopeRules {
         objective: ObjectiveMode,
         max_waste_fraction: Option<f64>,
         allowed_domains: Option<Vec<i32>>,
+        max_dip_change_deg: Option<f64>,
+        max_strike_change_deg: Option<f64>,
+        max_exclusion_fraction: Option<f64>,
     ) -> Result<Self, MineplanningError> {
         if !(length_m.0.is_finite()
             && length_m.1.is_finite()
@@ -150,6 +162,25 @@ impl StopeRules {
                 "allowed_domains cannot be empty when specified".into(),
             ));
         }
+        for (name, val) in [
+            ("max_dip_change_deg", max_dip_change_deg),
+            ("max_strike_change_deg", max_strike_change_deg),
+        ] {
+            if let Some(v) = val
+                && !(v.is_finite() && (0.0..=180.0).contains(&v))
+            {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "{name} must be in [0, 180]; got {v}"
+                )));
+            }
+        }
+        if let Some(xf) = max_exclusion_fraction
+            && !(xf.is_finite() && (0.0..=1.0).contains(&xf))
+        {
+            return Err(MineplanningError::InvalidInput(format!(
+                "max_exclusion_fraction must be in [0, 1]; got {xf}"
+            )));
+        }
         Ok(Self {
             length_m,
             true_width_m,
@@ -160,6 +191,9 @@ impl StopeRules {
             objective,
             max_waste_fraction,
             allowed_domains,
+            max_dip_change_deg,
+            max_strike_change_deg,
+            max_exclusion_fraction,
         })
     }
 
@@ -180,6 +214,9 @@ impl StopeRules {
             parsed.objective,
             parsed.max_waste_fraction,
             parsed.allowed_domains,
+            parsed.max_dip_change_deg,
+            parsed.max_strike_change_deg,
+            parsed.max_exclusion_fraction,
         )
     }
 }

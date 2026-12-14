@@ -65,10 +65,24 @@ Lagrangian multiplier when the dollar-maximizing path falls below cut-off.
 Every candidate runs all admissibility checks without short-circuiting and
 records any failures (`"below_cutoff"`, `"non_positive_value"`,
 `"incompatible_domains"`, `"true_width_below_min"`, `"true_width_above_max"`,
-`"dip_out_of_range"`, `"waste_fraction_exceeded"`, `"evaluation_failed"`) in
+`"dip_out_of_range"`, `"waste_fraction_exceeded"`, `"dip_change_exceeded"`,
+`"strike_change_exceeded"`, `"exclusion_fraction_exceeded"`, `"evaluation_failed"`) in
 `candidate.reject_reasons` and `pool.rejection_summary()`. `"evaluation_failed"`
 means no wall path exists: every pair on a section leaves the model, or no path
 keeps each wall step within `wall_step_cells`.
+
+Three optional rules check a shape against its surroundings. `max_dip_change_deg` and
+`max_strike_change_deg` bound the change in mid-surface dip and strike between adjacent
+sections of the window, read from the section frames of a model-derived framework; a
+planar framework has one orientation and never trips them. `max_exclusion_fraction`
+bounds the share of the diluted volume that falls in excluded blocks, given by the
+`exclusion` argument of `generate_stope_candidates` as a fraction in `[0, 1]` per
+block (old workings, a crown pillar, a no-go zone).
+
+To cover grade uncertainty, generate pools on the E-type field and on quantile fields
+such as P10 and P90, then merge them with `union_stope_pools`. It keeps one copy of
+each shape (level, strike window and walls), the first viable one it meets, and
+renumbers the ids from 0.
 
 The bisection runs a fixed number of steps. It returns a cut-off-feasible path
 when one exists among the multipliers it tries, but a duality gap can hide a

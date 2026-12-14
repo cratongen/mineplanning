@@ -13,7 +13,8 @@ pub mod slope_table;
 pub mod table;
 
 pub use economics::{
-    BlockValuation, Destination, DestinationKind, EconomicModel, evaluate_economics,
+    BlockValuation, Destination, DestinationKind, EconomicModel, ScenarioAttributes,
+    evaluate_economics, evaluate_expected_economics,
 };
 pub use error::{MineplanningError, Severity, ValidationFinding, ValidationReport};
 pub use grid::{BlockGrid, Layout};

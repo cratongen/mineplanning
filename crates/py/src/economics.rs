@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use mineplanning_core::{
-    BlockValuation, Destination, DestinationKind, EconomicModel, evaluate_economics,
+    BlockValuation, Destination, DestinationKind, EconomicModel, ScenarioAttributes,
+    evaluate_economics, evaluate_expected_economics,
 };
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
@@ -249,13 +250,14 @@ impl PyEconomicModel {
     }
 
     /// Same as `mineplanning.evaluate_economics(model, self, ...)`.
-    #[pyo3(signature = (model, density = None, grades = None, *, revenue_factor = None))]
+    #[pyo3(signature = (model, density = None, grades = None, *, revenue_factor = None, probabilities = None))]
     fn evaluate<'py>(
         slf: &Bound<'py, Self>,
         model: &Bound<'py, PyAny>,
         density: Option<&Bound<'py, PyAny>>,
         grades: Option<&Bound<'py, PyAny>>,
         revenue_factor: Option<f64>,
+        probabilities: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
         let kwargs = PyDict::new(py);
@@ -264,6 +266,7 @@ impl PyEconomicModel {
         }
         kwargs.set_item("grades", grades)?;
         kwargs.set_item("revenue_factor", revenue_factor)?;
+        kwargs.set_item("probabilities", probabilities)?;
         py.import("mineplanning._protocol")?
             .getattr("evaluate_economics")?
             .call((model, slf), Some(&kwargs))
@@ -385,9 +388,21 @@ impl PyBlockValuation {
     }
 }
 
+/// Owned grade arrays of a binding call.
+pub(crate) fn owned_grades(
+    grades: &BTreeMap<String, PyReadonlyArray1<f64>>,
+) -> PyResult<BTreeMap<String, Vec<f64>>> {
+    let mut owned = BTreeMap::new();
+    for (name, values) in grades {
+        owned.insert(name.clone(), values.as_slice()?.to_vec());
+    }
+    Ok(owned)
+}
+
 /// Called by `mineplanning._protocol.evaluate_economics` after it reads the model.
+/// `n_scenarios` set means block-major realisation arrays and an expected-value valuation.
 #[pyfunction]
-#[pyo3(signature = (grid_args, econ, density, grades, revenue_factor = None))]
+#[pyo3(signature = (grid_args, econ, density, grades, revenue_factor = None, n_scenarios = None, probabilities = None))]
 fn _evaluate_economics(
     py: Python,
     grid_args: GridArgs,
@@ -395,16 +410,32 @@ fn _evaluate_economics(
     density: PyReadonlyArray1<f64>,
     grades: BTreeMap<String, PyReadonlyArray1<f64>>,
     revenue_factor: Option<f64>,
+    n_scenarios: Option<usize>,
+    probabilities: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<PyBlockValuation> {
     let grid = grid(grid_args)?;
     let density = density.as_slice()?;
-    let mut owned = BTreeMap::new();
-    for (name, values) in &grades {
-        owned.insert(name.clone(), values.as_slice()?.to_vec());
-    }
+    let owned = owned_grades(&grades)?;
+    let probs = match &probabilities {
+        Some(p) => Some(p.as_slice()?),
+        None => None,
+    };
     let model = econ.inner.clone();
     let val = py
-        .detach(|| evaluate_economics(&grid, &model, density, &owned, revenue_factor))
+        .detach(|| match n_scenarios {
+            None => evaluate_economics(&grid, &model, density, &owned, revenue_factor),
+            Some(n_scenarios) => evaluate_expected_economics(
+                &grid,
+                &model,
+                &ScenarioAttributes {
+                    density,
+                    grades: &owned,
+                    n_scenarios,
+                    probabilities: probs,
+                },
+                revenue_factor,
+            ),
+        })
         .map_err(to_py)?;
     let names = model
         .destinations()

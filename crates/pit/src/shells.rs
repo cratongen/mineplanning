@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
 
 use mineplanning_core::{
-    BlockGrid, Column, ColumnValues, EconomicModel, MineplanningError, Table, evaluate_economics,
+    BlockGrid, BlockValuation, Column, ColumnValues, EconomicModel, MineplanningError,
+    ScenarioAttributes, Table, evaluate_economics, evaluate_expected_economics,
 };
 use mineplanning_solver::{
     PrecedenceGraph, PseudoflowWorkspace, SelectionRule, pseudoflow::run_workspace,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::upit::{PitResult, pit_result_from_valuation};
+use crate::upit::{PitResult, check_nodes, pit_result_from_valuation};
 
 /// Default revenue factor count: 49 factors from 0.30 to 1.50 in steps of 0.025.
 pub const DEFAULT_REVENUE_FACTORS: usize = 49;
@@ -125,13 +126,38 @@ pub fn solve_nested_shells(
     warm_start: bool,
     rule: SelectionRule,
 ) -> Result<NestedShellsResult, MineplanningError> {
+    nested_shells(grid, graph, revenue_factors, warm_start, rule, |rf| {
+        evaluate_economics(grid, econ, density, grades, Some(rf))
+    })
+}
+
+/// Nested shells on expected-value weights over realisations ([`evaluate_expected_economics`]).
+/// Each weight is a probability-weighted sum of per-realisation best-destination values, each
+/// non-decreasing in the revenue factor, so the minimal closures stay nested.
+pub fn solve_nested_shells_expected(
+    grid: &BlockGrid,
+    graph: &PrecedenceGraph,
+    econ: &EconomicModel,
+    attrs: &ScenarioAttributes<'_>,
+    revenue_factors: Option<&[f64]>,
+    warm_start: bool,
+    rule: SelectionRule,
+) -> Result<NestedShellsResult, MineplanningError> {
+    nested_shells(grid, graph, revenue_factors, warm_start, rule, |rf| {
+        evaluate_expected_economics(grid, econ, attrs, Some(rf))
+    })
+}
+
+fn nested_shells(
+    grid: &BlockGrid,
+    graph: &PrecedenceGraph,
+    revenue_factors: Option<&[f64]>,
+    warm_start: bool,
+    rule: SelectionRule,
+    value_at: impl Fn(f64) -> Result<BlockValuation, MineplanningError>,
+) -> Result<NestedShellsResult, MineplanningError> {
+    check_nodes(grid, graph)?;
     let n = grid.n_blocks();
-    if graph.n_nodes() as usize != n {
-        return Err(MineplanningError::InvalidInput(format!(
-            "graph has {} nodes; the block model has {n} blocks",
-            graph.n_nodes()
-        )));
-    }
     let default_rfs;
     let rfs: &[f64] = match revenue_factors {
         Some(slice) => slice,
@@ -164,7 +190,7 @@ pub fn solve_nested_shells(
     let mut workspace: Option<PseudoflowWorkspace> = None;
 
     for &rf in rfs {
-        let val = evaluate_economics(grid, econ, density, grades, Some(rf))?;
+        let val = value_at(rf)?;
         let (mask, record) = if warm_start {
             if let Some(ws) = &mut workspace {
                 ws.warm_update(graph, &val.value)?;

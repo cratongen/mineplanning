@@ -349,6 +349,9 @@ impl PyStopeRules {
         objective = "total_subject_to_cutoff",
         max_waste_fraction = None,
         allowed_domains = None,
+        max_dip_change_deg = None,
+        max_strike_change_deg = None,
+        max_exclusion_fraction = None,
     ))]
     fn new(
         length_m: (f64, f64),
@@ -360,6 +363,9 @@ impl PyStopeRules {
         objective: &str,
         max_waste_fraction: Option<f64>,
         allowed_domains: Option<Vec<i32>>,
+        max_dip_change_deg: Option<f64>,
+        max_strike_change_deg: Option<f64>,
+        max_exclusion_fraction: Option<f64>,
     ) -> PyResult<Self> {
         if wall_step_cells < 0 || wall_step_cells > i64::from(u32::MAX) {
             return Err(invalid(format!(
@@ -377,6 +383,9 @@ impl PyStopeRules {
             obj,
             max_waste_fraction,
             allowed_domains,
+            max_dip_change_deg,
+            max_strike_change_deg,
+            max_exclusion_fraction,
         )
         .map(|inner| Self { inner })
         .map_err(to_py)
@@ -420,6 +429,24 @@ impl PyStopeRules {
     #[getter]
     fn max_waste_fraction(&self) -> Option<f64> {
         self.inner.max_waste_fraction
+    }
+
+    /// Largest framework dip change between adjacent sections of a stope, in degrees.
+    #[getter]
+    fn max_dip_change_deg(&self) -> Option<f64> {
+        self.inner.max_dip_change_deg
+    }
+
+    /// Largest framework strike change between adjacent sections of a stope, in degrees.
+    #[getter]
+    fn max_strike_change_deg(&self) -> Option<f64> {
+        self.inner.max_strike_change_deg
+    }
+
+    /// Largest fraction of the diluted volume that may lie in excluded blocks.
+    #[getter]
+    fn max_exclusion_fraction(&self) -> Option<f64> {
+        self.inner.max_exclusion_fraction
     }
 
     #[getter]
@@ -684,7 +711,7 @@ impl PyStopeCandidatePool {
 }
 
 #[pyfunction]
-#[pyo3(signature = (framework, rules, econ, density, grades, domain = None))]
+#[pyo3(signature = (framework, rules, econ, density, grades, domain = None, exclusion = None))]
 fn _generate_stope_candidates(
     py: Python,
     framework: PyRef<PyStopeFramework>,
@@ -693,6 +720,7 @@ fn _generate_stope_candidates(
     density: PyReadonlyArray1<f64>,
     grades: BTreeMap<String, PyReadonlyArray1<f64>>,
     domain: Option<PyReadonlyArray1<i32>>,
+    exclusion: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<PyStopeCandidatePool> {
     let fw = framework.inner.clone();
     let rl = rules.inner.clone();
@@ -706,13 +734,58 @@ fn _generate_stope_candidates(
         Some(d) => Some(d.as_slice()?),
         None => None,
     };
+    let excl = match &exclusion {
+        Some(x) => Some(x.as_slice()?),
+        None => None,
+    };
     let inner = py
-        .detach(|| generate_stope_candidates(&fw, &rl, &ec, rho, &owned_grades, dom_slice))
+        .detach(|| generate_stope_candidates(&fw, &rl, &ec, rho, &owned_grades, dom_slice, excl))
         .map_err(to_py)?;
     Ok(PyStopeCandidatePool { inner })
 }
 
+/// Deduplicated union of candidate pools generated on one framework and rules.
+///
+/// Generate one pool on the E-type grade of a set of realisations and one on each declared
+/// quantile field (for example P10 and P90), then pass the union to `build_pillar_conflicts`
+/// and `select_stopes_cvar`, which values every shape in every realisation. Two candidates
+/// are the same shape when their level, strike window and walls match. The first viable copy
+/// of a shape is kept (the first copy when none is viable), at the position where the shape
+/// first appears, and ids are renumbered from 0 in that order, so a pool unioned with
+/// itself comes back unchanged.
+///
+/// Parameters
+/// ----------
+/// pools
+///     The pools, in priority order: the E-type pool first.
+///
+/// Returns
+/// -------
+/// StopeCandidatePool
+///     One candidate per distinct shape. Tonnes, metal and value are those of the kept
+///     copy, measured on the field that generated it.
+///
+/// Raises
+/// ------
+/// InvalidInput
+///     When `pools` is empty.
+///
+/// Examples
+/// --------
+/// >>> pool = mp.union_stope_pools([etype_pool, p10_pool, p90_pool])  # doctest: +SKIP
+#[pyfunction]
+fn union_stope_pools(pools: Vec<PyRef<PyStopeCandidatePool>>) -> PyResult<PyStopeCandidatePool> {
+    if pools.is_empty() {
+        return Err(invalid("union_stope_pools needs at least one pool"));
+    }
+    let refs: Vec<&StopeCandidatePool> = pools.iter().map(|p| &p.inner).collect();
+    Ok(PyStopeCandidatePool {
+        inner: mineplanning_stope::union_stope_pools(&refs),
+    })
+}
+
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(union_stope_pools, m)?)?;
     m.add_class::<PyStopeFramework>()?;
     m.add_class::<PyStopeRules>()?;
     m.add_class::<PyStopeCandidate>()?;

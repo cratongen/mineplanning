@@ -49,6 +49,23 @@ nest strictly (`Pit(rf_k) <= Pit(rf_{k+1})`), and `shells.shell_of_block` tags
 each block with the index `0..m-1` of the smallest shell that mines it, or `-1`
 if it remains unmined.
 
+## Expected value over realisations
+
+Pass `(N, S)` grade arrays (block-major, one column per realisation) to
+`evaluate_economics`, `solve_ultimate_pit` or `solve_nested_shells`, and the
+block weight becomes the expected value
+
+$$w_i(\lambda) = \sum_s p_s \max_d f_d(a_{i,s}; \lambda)$$
+
+with the best destination chosen in each realisation. A `(N, S)` density array works
+the same way; a length-`N` density or grade applies to every realisation.
+`probabilities` sets $p_s$ (default $1/S$); they must be non-negative and sum to 1.
+Each realisation's best value is at least the value of any fixed destination, so
+$w_i$ is never below the value at the mean grade with the same density. The weights
+still rise with $\lambda$, so expected-value shells nest. `destination_idx` reports
+the destination with the largest probability mass, and tonnes, ore tonnes and metal
+are probability-weighted means.
+
 ## Example
 
 A 16 x 16 x 6 model with one copper body, valued at a revenue factor of 1:

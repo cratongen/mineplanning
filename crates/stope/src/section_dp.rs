@@ -171,6 +171,38 @@ impl StopeCandidatePool {
     }
 }
 
+/// Deduplicated union of candidate pools generated on one framework and rules from
+/// different value fields, such as the E-type and declared quantile fields of a set of
+/// realisations. Two candidates are the same shape when level, strike window, and walls
+/// match. The first viable copy of a shape is kept (the first copy when none is viable), at
+/// the position of its first appearance, and ids are renumbered `0..M` in that order.
+pub fn union_stope_pools(pools: &[&StopeCandidatePool]) -> StopeCandidatePool {
+    type Key = (i32, u32, u32, Vec<(u64, u64)>);
+    let mut slot: BTreeMap<Key, usize> = BTreeMap::new();
+    let mut out: Vec<StopeCandidate> = Vec::new();
+    for pool in pools {
+        for c in &pool.candidates {
+            let walls = c.walls.iter().map(|w| (w.0.to_bits(), w.1.to_bits()));
+            let key = (c.level, c.u_start_idx, c.u_end_idx, walls.collect());
+            match slot.get(&key) {
+                Some(&k) => {
+                    if !out[k].is_viable() && c.is_viable() {
+                        out[k] = c.clone();
+                    }
+                }
+                None => {
+                    slot.insert(key, out.len());
+                    out.push(c.clone());
+                }
+            }
+        }
+    }
+    for (k, c) in out.iter_mut().enumerate() {
+        c.id = k as u32;
+    }
+    StopeCandidatePool { candidates: out }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct EconParams {
     pub(crate) p_net: f64,
@@ -203,6 +235,8 @@ pub(crate) fn extract_econ_params(
 }
 
 /// Generate stope candidates across all levels and admissible strike windows via section DP.
+/// `exclusion` gives the excluded fraction of each block in `[0, 1]`, read against
+/// `rules.max_exclusion_fraction`.
 pub fn generate_stope_candidates(
     framework: &StopeFramework,
     rules: &StopeRules,
@@ -210,6 +244,7 @@ pub fn generate_stope_candidates(
     density: &[f64],
     grades: &BTreeMap<String, Vec<f64>>,
     domain: Option<&[i32]>,
+    exclusion: Option<&[f64]>,
 ) -> Result<StopeCandidatePool, MineplanningError> {
     let grid = framework.grid.to_block_grid()?;
     let n = grid.n_blocks();
@@ -244,6 +279,33 @@ pub fn generate_stope_candidates(
         return Err(MineplanningError::InvalidInput(
             "allowed_domains requires a domain column or array".into(),
         ));
+    }
+    match (exclusion, rules.max_exclusion_fraction) {
+        (Some(x), Some(_)) => {
+            if x.len() != n {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "exclusion length {} does not match the block count {n}",
+                    x.len()
+                )));
+            }
+            if let Some(i) = x.iter().position(|v| !(0.0..=1.0).contains(v)) {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "exclusion[{i}] must be in [0, 1]; got {}",
+                    x[i]
+                )));
+            }
+        }
+        (None, Some(_)) => {
+            return Err(MineplanningError::InvalidInput(
+                "max_exclusion_fraction requires an exclusion column or array".into(),
+            ));
+        }
+        (Some(_), None) => {
+            return Err(MineplanningError::InvalidInput(
+                "an exclusion array needs rules.max_exclusion_fraction".into(),
+            ));
+        }
+        (None, None) => {}
     }
 
     for i in 0..n {
@@ -295,7 +357,7 @@ pub fn generate_stope_candidates(
     for i_v in 0..framework.v_count {
         for i_u in 0..framework.u_count {
             evaluators.push(SectionEvaluator::build(
-                framework, &grid, rules, density, grade, domain, i_u, i_v,
+                framework, &grid, rules, density, grade, domain, exclusion, i_u, i_v,
             ));
         }
     }
@@ -466,6 +528,8 @@ fn solve_window(
         tables.push(tbl);
     }
 
+    let orientation_reasons = orientation_reasons(framework, rules, i_v, u_0, n_u);
+
     let delta = rules.wall_step_cells;
     let chosen = if any_empty {
         None
@@ -491,6 +555,7 @@ fn solve_window(
         if any_dip_invalid {
             reject_reasons.push(RejectReason::DipOutOfRange);
         }
+        reject_reasons.extend(orientation_reasons.iter().cloned());
         if any_outside {
             reject_reasons.push(RejectReason::EvaluationFailed {
                 detail: "every wall pair on a section reaches outside the block model".into(),
@@ -531,6 +596,8 @@ fn solve_window(
     let mut skin_metal = 0.0;
     let mut diluted_metal = 0.0;
     let mut diluted_waste_tonnes = 0.0;
+    let mut diluted_volume = 0.0;
+    let mut excluded_volume = 0.0;
     let mut incompatible_domain = false;
     let mut window_first_domain: Option<i32> = None;
 
@@ -546,6 +613,8 @@ fn solve_window(
         skin_metal += pe.skin_metal;
         diluted_metal += pe.diluted_metal;
         diluted_waste_tonnes += pe.diluted_waste_tonnes;
+        diluted_volume += pe.diluted_volume;
+        excluded_volume += pe.excluded_volume;
         incompatible_domain |= pe.incompatible_domain;
         if rules.allowed_domains.is_none()
             && let Some(d) = pe.first_domain
@@ -587,6 +656,7 @@ fn solve_window(
     if any_dip_invalid {
         reject_reasons.push(RejectReason::DipOutOfRange);
     }
+    reject_reasons.extend(orientation_reasons);
     if let Some(max_wf) = rules.max_waste_fraction {
         let wf = if diluted_tonnes > 0.0 {
             diluted_waste_tonnes / diluted_tonnes
@@ -595,6 +665,16 @@ fn solve_window(
         };
         if wf > max_wf + 1e-12 {
             reject_reasons.push(RejectReason::WasteFractionExceeded);
+        }
+    }
+    if let Some(max_xf) = rules.max_exclusion_fraction {
+        let xf = if diluted_volume > 0.0 {
+            excluded_volume / diluted_volume
+        } else {
+            0.0
+        };
+        if xf > max_xf + 1e-12 {
+            reject_reasons.push(RejectReason::ExclusionFractionExceeded);
         }
     }
 
@@ -616,6 +696,42 @@ fn solve_window(
         lattice_bound_loss,
         reject_reasons,
     }
+}
+
+/// `dip_change_exceeded` and `strike_change_exceeded` from the framework orientation of
+/// adjacent sections `u_0..u_0 + n_u` on level `i_v`. Strike changes wrap at 360 degrees.
+fn orientation_reasons(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    i_v: u32,
+    u_0: u32,
+    n_u: u32,
+) -> Vec<RejectReason> {
+    let (mut dip, mut strike) = (0.0_f64, 0.0_f64);
+    let mut prev: Option<(f64, f64)> = None;
+    for i_u in u_0..u_0 + n_u {
+        let Some(o) = framework.section_orientation(i_u, i_v) else {
+            prev = None;
+            continue;
+        };
+        if let Some(p) = prev {
+            dip = dip.max((o.0 - p.0).abs());
+            let d = (o.1 - p.1).rem_euclid(360.0);
+            strike = strike.max(d.min(360.0 - d));
+        }
+        prev = Some(o);
+    }
+    let mut out = Vec::new();
+    if rules.max_dip_change_deg.is_some_and(|m| dip > m + 1e-9) {
+        out.push(RejectReason::DipChangeExceeded);
+    }
+    if rules
+        .max_strike_change_deg
+        .is_some_and(|m| strike > m + 1e-9)
+    {
+        out.push(RejectReason::StrikeChangeExceeded);
+    }
+    out
 }
 
 fn path_metrics(
@@ -877,6 +993,9 @@ mod tests {
             ObjectiveMode::NetAboveCutoff,
             None,
             None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         let econ = test_econ();
@@ -898,7 +1017,8 @@ mod tests {
         let mut grades = BTreeMap::new();
         grades.insert("au".into(), au);
 
-        let pool = generate_stope_candidates(&fw, &rules, &econ, &density, &grades, None).unwrap();
+        let pool =
+            generate_stope_candidates(&fw, &rules, &econ, &density, &grades, None, None).unwrap();
         assert!(!pool.viable_candidates().is_empty());
         assert!(pool.candidates.iter().all(|c| !c.walls.is_empty()));
         for c in &pool.candidates {
@@ -908,5 +1028,213 @@ mod tests {
                 assert!((2.0 - 1e-9..=4.0 + 1e-9).contains(&tw));
             }
         }
+
+        // Exclusion: blocks of the first strike column (x index 0) are excluded, so every
+        // window starting at section 0 holds excluded volume and no other window does.
+        let exclusion: Vec<f64> = (0..n).map(|b| f64::from(b % nu as usize == 0)).collect();
+        let strict = StopeRules {
+            max_exclusion_fraction: Some(0.0),
+            ..rules.clone()
+        };
+        let pool_x = generate_stope_candidates(
+            &fw,
+            &strict,
+            &econ,
+            &density,
+            &grades,
+            None,
+            Some(&exclusion),
+        )
+        .unwrap();
+        for (c, c0) in pool_x.candidates.iter().zip(&pool.candidates) {
+            let flagged = c
+                .reject_reasons
+                .contains(&RejectReason::ExclusionFractionExceeded);
+            assert_eq!(flagged, c.u_start_idx == 0, "{c:?}");
+            let others: Vec<_> = c
+                .reject_reasons
+                .iter()
+                .filter(|r| **r != RejectReason::ExclusionFractionExceeded)
+                .collect();
+            assert_eq!(others, c0.reject_reasons.iter().collect::<Vec<_>>());
+        }
+        assert!(
+            pool_x
+                .rejection_counts()
+                .contains(&("exclusion_fraction_exceeded", 4))
+        );
+        let loose = StopeRules {
+            max_exclusion_fraction: Some(1.0),
+            ..rules.clone()
+        };
+        let all = vec![1.0; n];
+        let pool_all =
+            generate_stope_candidates(&fw, &loose, &econ, &density, &grades, None, Some(&all))
+                .unwrap();
+        assert_eq!(pool_all, pool);
+        for bad in [Some(&all[..]), None] {
+            let rl = if bad.is_some() { &rules } else { &strict };
+            assert!(
+                generate_stope_candidates(&fw, rl, &econ, &density, &grades, None, bad).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn dip_and_strike_changes_between_sections_reject_the_window() {
+        let grid = GridSpec {
+            origin: [0.0, 0.0, 0.0],
+            size: [2.0, 2.0, 10.0],
+            count: [8, 8, 2],
+            rotation: [0.0, 0.0, 0.0],
+            index: None,
+            crs: None,
+            length_unit: Some("m".into()),
+        };
+        // Section normals: dip 60, 60, 75, 75 and strike 0, 0, 0, 30 degrees.
+        let normal = |dip: f64, strike: f64| {
+            let (d, s) = (dip.to_radians(), strike.to_radians());
+            // Strike azimuth s points along (sin s, cos s); the dip direction is s + 90.
+            [d.sin() * s.cos(), -d.sin() * s.sin(), d.cos()]
+        };
+        let normals = vec![
+            normal(60.0, 0.0),
+            normal(60.0, 0.0),
+            normal(75.0, 0.0),
+            normal(75.0, 30.0),
+        ];
+        let coords = vec![
+            [4.0, 2.0, 10.0],
+            [4.0, 6.0, 10.0],
+            [4.0, 10.0, 10.0],
+            [4.0, 14.0, 10.0],
+        ];
+        let fw = StopeFramework::model_derived(grid, coords, normals, 4.0, 20.0, 1.0, 4, 1, 4, 0)
+            .unwrap();
+        for (i_u, (dip, strike)) in [(0, (60.0, 0.0)), (2, (75.0, 0.0)), (3, (75.0, 30.0))] {
+            let (d, s) = fw.section_orientation(i_u, 0).unwrap();
+            assert!(
+                (d - dip).abs() < 1e-9 && (s - strike).abs() < 1e-9,
+                "{d} {s}"
+            );
+        }
+        let rules = |dip: Option<f64>, strike: Option<f64>| {
+            StopeRules::new(
+                (4.0, 16.0),
+                (1.0, 4.0),
+                (0.0, 0.0, 0.0, 0.0),
+                0.0,
+                "au".into(),
+                1,
+                ObjectiveMode::TotalSubjectToCutoff,
+                None,
+                None,
+                dip,
+                strike,
+                None,
+            )
+            .unwrap()
+        };
+        let both = rules(Some(10.0), Some(20.0));
+        let codes = |u_0: u32, n_u: u32| {
+            orientation_reasons(&fw, &both, 0, u_0, n_u)
+                .iter()
+                .map(RejectReason::code)
+                .collect::<Vec<_>>()
+        };
+        assert!(codes(0, 2).is_empty());
+        assert_eq!(codes(1, 2), ["dip_change_exceeded"]);
+        assert_eq!(codes(2, 2), ["strike_change_exceeded"]);
+        assert_eq!(
+            codes(0, 4),
+            ["dip_change_exceeded", "strike_change_exceeded"]
+        );
+        // The limits are inclusive, and no limit means no check.
+        assert!(orientation_reasons(&fw, &rules(Some(15.0), Some(30.0)), 0, 0, 4).is_empty());
+        assert!(orientation_reasons(&fw, &rules(None, None), 0, 0, 4).is_empty());
+        // Strike changes wrap: 350 to 10 degrees is a change of 20.
+        let wrap = StopeFramework::model_derived(
+            fw.grid.clone(),
+            vec![[4.0, 2.0, 10.0], [4.0, 6.0, 10.0]],
+            vec![normal(60.0, 350.0), normal(60.0, 10.0)],
+            4.0,
+            20.0,
+            1.0,
+            2,
+            1,
+            4,
+            0,
+        )
+        .unwrap();
+        assert!(orientation_reasons(&wrap, &rules(None, Some(20.0)), 0, 0, 2).is_empty());
+        assert_eq!(
+            orientation_reasons(&wrap, &rules(None, Some(19.0)), 0, 0, 2).len(),
+            1
+        );
+        assert!(
+            StopeRules::new(
+                (4.0, 16.0),
+                (1.0, 4.0),
+                (0.0, 0.0, 0.0, 0.0),
+                0.0,
+                "au".into(),
+                1,
+                ObjectiveMode::TotalSubjectToCutoff,
+                None,
+                None,
+                Some(-1.0),
+                None,
+                Some(1.5),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn union_of_pools_keeps_one_copy_of_each_shape_preferring_viable_ones() {
+        let shape = |id: u32, u0: u32, f: f64, value: f64, viable: bool| StopeCandidate {
+            id,
+            level: 0,
+            u_start_idx: u0,
+            u_end_idx: u0 + 2,
+            walls: vec![(f, f + 2.0); 2],
+            true_widths: vec![2.0; 2],
+            designed_tonnes: 1.0,
+            skin_tonnes: 0.0,
+            diluted_tonnes: 1.0,
+            designed_metal: value,
+            skin_metal: 0.0,
+            diluted_metal: value,
+            diluted_grade: value,
+            value,
+            lattice_bound_loss: 0.0,
+            reject_reasons: if viable {
+                Vec::new()
+            } else {
+                vec![RejectReason::BelowCutoff]
+            },
+        };
+        let etype = StopeCandidatePool {
+            candidates: vec![shape(0, 0, 1.0, 5.0, true), shape(1, 2, 1.0, -1.0, false)],
+        };
+        let p90 = StopeCandidatePool {
+            candidates: vec![
+                shape(0, 0, 1.0, 9.0, true),
+                shape(1, 2, 1.0, 3.0, true),
+                shape(2, 2, 2.0, 4.0, true),
+            ],
+        };
+        let union = union_stope_pools(&[&etype, &p90]);
+        let got: Vec<(u32, u32, f64, bool)> = union
+            .candidates
+            .iter()
+            .map(|c| (c.id, c.u_start_idx, c.value, c.is_viable()))
+            .collect();
+        assert_eq!(
+            got,
+            [(0, 0, 5.0, true), (1, 2, 3.0, true), (2, 2, 4.0, true)]
+        );
+        assert_eq!(union_stope_pools(&[&etype]), etype);
+        assert_eq!(union_stope_pools(&[&etype, &etype]), etype);
     }
 }
