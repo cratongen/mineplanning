@@ -496,8 +496,9 @@ def test_acceptance_is_advisory_and_unresolved_pof_bound_warns():
     count that resolves it, and does not pass the sector.
 
     Design note: individual DomainStrength / StrengthUncertainty constructors validate
-    eagerly at creation time and raise InvalidInput, whereas SlopeSectorTable accumulates
-    all row errors in one ValidationReport.
+    eagerly at creation time and raise InvalidInput; validate_slope_inputs and
+    check_pit_slopes accumulate every input error in one pass (see
+    test_input_errors_accumulate_in_one_pass).
     """
     # 1. Acceptance miss on FoS produces a warning and never an error.
     facing = np.array([[0.0, 35.0], [30.0, 35.0], [50.0, 25.0], [70.0, 25.0]])
@@ -562,6 +563,59 @@ def test_acceptance_is_advisory_and_unresolved_pof_bound_warns():
     assert all(pit_res.by_sector["pof_is_upper_bound"])
     assert not any(pit_res.by_sector["passes"])
     assert any(sev == "warning" and "PoF" in msg for sev, msg in pit_res.validation)
+
+
+def test_input_errors_accumulate_in_one_pass():
+    """Five bad inputs give five errors in one pass (blueprint 05 check 6).
+
+    The oracle is the blueprint's own case: domains fresh, oxide and transition have slope
+    sectors; oxide has four out-of-range values and transition has no strength row.
+    """
+    slopes = mp.SlopeSectorTable([mp.SlopeSectorRow(d, 0.0, 70.0, 10.0, 6.0, 4.0) for d in (1, 2, 3)])
+    fresh = {"domain": 1, "unit_weight_kn_m3": 26.0, "cohesion_kpa": 150.0, "friction_deg": 38.0}
+    oxide = {"domain": 2, "unit_weight_kn_m3": 0.0, "cohesion_kpa": -1.0, "friction_deg": 95.0, "ru": 1.2}
+    errs = mp.validate_slope_inputs([fresh, oxide], slopes=slopes)
+    assert len(errs) == 5 and all(sev == "error" for sev, _ in errs), errs
+    assert sum("domain 2" in m for _, m in errs) == 4
+    assert any("no strength declared for domain 3" in m for _, m in errs)
+    only_fresh = mp.SlopeSectorTable([mp.SlopeSectorRow(1, 0.0, 70.0, 10.0, 6.0, 4.0)])
+    assert mp.validate_slope_inputs([fresh], slopes=only_fresh) == []
+    # built objects and dict rows mix; uncertainty and acceptance rows accumulate too
+    built = mp.DomainStrength.mohr_coulomb(1, **{k: v for k, v in fresh.items() if k != "domain"})
+    hb = {
+        "model": "hoek_brown",
+        "domain": 4,
+        "unit_weight_kn_m3": 26.0,
+        "sigma_ci_kpa": 5e4,
+        "gsi": 50.0,
+        "mi": 10.0,
+    }
+    errs = mp.validate_slope_inputs(
+        [built, hb],
+        uncertainty=[
+            {
+                "domain": 1,
+                "cohesion_mean": 150.0,
+                "cohesion_sd": -1.0,
+                "friction_mean_deg": 38.0,
+                "friction_sd_deg": 2.0,
+                "rho_c_phi": 1.0,
+            },
+            {
+                "domain": 4,
+                "cohesion_mean": 1.0,
+                "cohesion_sd": 0.1,
+                "friction_mean_deg": 30.0,
+                "friction_sd_deg": 1.0,
+            },
+        ],
+        acceptance=[{"scale": "overall", "fos_min": 0.0, "pof_max": 2.0, "source": " "}],
+    )
+    assert len(errs) == 6 and all(sev == "error" for sev, _ in errs), errs
+    assert any("Mohr-Coulomb domains only" in m for _, m in errs)
+    # a malformed row is one error, not an exception
+    errs = mp.validate_slope_inputs([{"domain": 1, "unit_weight_kn_m3": 20.0, "cohesion": 1.0}, 5])
+    assert len(errs) == 2 and "missing" in errs[0][1] and "expected" in errs[1][1], errs
 
 
 def test_mc_adaptive_loop_stops_at_cov_target():

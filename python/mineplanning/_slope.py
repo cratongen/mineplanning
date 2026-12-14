@@ -83,6 +83,7 @@ def check_pit_slopes(
     params: _ext.SlopeCheckParams | None = None,
     uncertainty: Sequence[_ext.StrengthUncertainty] = (),
     acceptance: Sequence[_ext.SlopeAcceptance] = (),
+    phreatic_surface: Any = None,
 ) -> _ext.SlopeCheckResult:
     """Limit-equilibrium checks on sections cut normal to each designed wall sector.
 
@@ -95,6 +96,16 @@ def check_pit_slopes(
     block-model domain under each point of the section plane. The check is advisory: it
     never changes the design or the slope table.
 
+    Every input error is gathered before any solve and raised as one ``InvalidInput``
+    that lists them all: each bad strength, uncertainty or acceptance value, every domain
+    met on a section with no strength, and every section a phreatic surface does not
+    cover. :func:`validate_slope_inputs` runs the row checks on their own.
+
+    A critical surface with interslice tension (``E < 0``) or tension at a slice base
+    (``N - u l < 0``) adds a warning that names the slices and quotes the Rankine crack
+    depth ``z_c = (2 c' / gamma) tan(45 + phi' / 2)``. No crack is inserted; enter the
+    depth as ``SlopeCheckParams(tension_crack_depth_m=...)`` to model one.
+
     Parameters
     ----------
     designed_pit : DesignedPit
@@ -104,8 +115,8 @@ def check_pit_slopes(
     slopes : SlopeSectorTable
         Slope table the design used.
     strengths : sequence of DomainStrength
-        One strength per domain met on a section. Pore pressure must use ``ru``; piezometric lines
-        are section coordinates and are refused here.
+        One strength per domain met on a section. Pore pressure uses ``ru`` or
+        ``phreatic_surface``; piezometric lines are section coordinates and are refused here.
     domain : str or array of int, default "domain"
         Domain column name or per-block codes. Blocks outside the model, outside a
         masked layout, coded ``-1``, or above the ground take the domain of the wall
@@ -116,6 +127,12 @@ def check_pit_slopes(
         Mohr-Coulomb domains to sample for the probability of failure.
     acceptance : sequence of SlopeAcceptance, default ()
         Caller-stated FoS and PoF limits per scale. No default limits exist.
+    phreatic_surface : mesh, optional
+        3D water table as a protocol ``mesh`` (metres, triangles that do not overlap in
+        plan). Each section takes its trace along the section line as the piezometric line
+        of every domain, so pore pressure at a slice base is
+        ``9.81 * max(0, z_water - y_base)`` kPa. Every strength must then have ``ru = 0``, and
+        the surface must cover every section line.
 
     Returns
     -------
@@ -126,8 +143,9 @@ def check_pit_slopes(
     Raises
     ------
     InvalidInput
-        If a domain met on a section has no strength, or a strength uses a
-        piezometric line.
+        Listing every input error: a domain met on a section with no strength, a strength
+        with a piezometric line (or with ``ru > 0`` beside a phreatic surface), an
+        out-of-range value, or a section the phreatic surface does not cover.
 
     Examples
     --------
@@ -135,9 +153,10 @@ def check_pit_slopes(
     >>> check = mp.check_pit_slopes(pit, model, slopes, [rock])  # doctest: +SKIP
     >>> check.by_sector["fos_morgenstern_price"]  # doctest: +SKIP
     """
-    from mineplanning._pit_design import _design_inputs
+    from mineplanning._pit_design import _design_inputs, _topography
 
     _, grid, dom = _design_inputs(model, slopes, domain, "check_pit_slopes")
+    phreatic = _topography(phreatic_surface, "phreatic_surface")
     strings, recipe = _strings(designed_pit)
     return _ext._check_pit_slopes(
         strings,
@@ -149,4 +168,5 @@ def check_pit_slopes(
         uncertainty=list(uncertainty),
         acceptance=list(acceptance),
         recipe=recipe,
+        phreatic=phreatic,
     )

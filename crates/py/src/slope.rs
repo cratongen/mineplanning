@@ -2,16 +2,16 @@ use mineplanning_slope::gle::{EvalParams, Section, Slip, evaluate_surface};
 use mineplanning_slope::montecarlo::{StrengthUncertainty, run_monte_carlo};
 use mineplanning_slope::search::{
     SearchMode, SectionSlopeResult, SlopeAcceptance, SlopeCheckParams, SlopeCheckResult, Window,
-    check_pit_slopes, check_section, judge,
+    check_pit_slopes, check_section, judge, validate_slope_inputs,
 };
 use mineplanning_slope::section::{SectionCut, cut_slope_sections};
 use mineplanning_slope::strength::{DomainStrength, StrengthModel};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::{PyDict, PyString, PyTuple};
 
 use crate::pit::table_to_py;
-use crate::pit_design::{PyBenchString, PyDesignRecipe};
+use crate::pit_design::{PyBenchString, PyDesignRecipe, topography_of};
 use crate::slope_table::PySlopeSectorTable;
 use crate::{invalid, to_py};
 
@@ -501,6 +501,11 @@ impl PySlopeAcceptance {
 ///     Target coefficient of variation of the PoF estimate.
 /// seed : int, default 42
 ///     Seed of the per-trial random streams.
+/// research : bool, default False
+///     Search the critical slip surface again in every Monte Carlo trial, under that
+///     trial's strengths, instead of solving the deterministic critical surface. Each
+///     trial then costs one full search; trials without an admissible surface count as
+///     failures. Needs a search, so `solve_gle_surface` refuses it.
 #[pyclass(
     module = "mineplanning",
     name = "SlopeCheckParams",
@@ -516,7 +521,7 @@ pub struct PySlopeCheckParams {
 #[pymethods]
 impl PySlopeCheckParams {
     #[new]
-    #[pyo3(signature = (*, n_slices = 50, section_spacing_m = 100.0, search_mode = "entry_exit", search_counts = (20, 20, 10), non_circular = true, m_alpha_min = 0.2, fos_tol = 1e-4, lambda_max = 3.0, tension_crack_depth_m = None, tension_crack_water_m = 0.0, mc_n0 = 2000, mc_n_max = 100000, mc_cov_target = 0.10, seed = 42))]
+    #[pyo3(signature = (*, n_slices = 50, section_spacing_m = 100.0, search_mode = "entry_exit", search_counts = (20, 20, 10), non_circular = true, m_alpha_min = 0.2, fos_tol = 1e-4, lambda_max = 3.0, tension_crack_depth_m = None, tension_crack_water_m = 0.0, mc_n0 = 2000, mc_n_max = 100000, mc_cov_target = 0.10, seed = 42, research = false))]
     fn new(
         n_slices: usize,
         section_spacing_m: f64,
@@ -532,6 +537,7 @@ impl PySlopeCheckParams {
         mc_n_max: usize,
         mc_cov_target: f64,
         seed: u64,
+        research: bool,
     ) -> PyResult<Self> {
         let inner = SlopeCheckParams {
             n_slices,
@@ -548,6 +554,7 @@ impl PySlopeCheckParams {
             mc_n_max,
             mc_cov_target,
             seed,
+            research,
         };
         inner.validate().map_err(to_py)?;
         Ok(Self { inner })
@@ -610,6 +617,10 @@ impl PySlopeCheckParams {
     fn seed(&self) -> u64 {
         self.inner.seed
     }
+    #[getter]
+    fn research(&self) -> bool {
+        self.inner.research
+    }
 
     fn to_json(&self) -> PyResult<String> {
         serde_json::to_string(&self.inner).map_err(crate::invalid)
@@ -626,12 +637,13 @@ impl PySlopeCheckParams {
     fn __repr__(&self) -> String {
         let p = &self.inner;
         format!(
-            "SlopeCheckParams(n_slices={}, search_mode={:?}, search_counts={:?}, non_circular={}, seed={})",
+            "SlopeCheckParams(n_slices={}, search_mode={:?}, search_counts={:?}, non_circular={}, seed={}, research={})",
             p.n_slices,
             p.search_mode.as_str(),
             p.search_counts,
             p.non_circular,
-            p.seed
+            p.seed,
+            p.research
         )
     }
 }
@@ -1164,7 +1176,18 @@ fn solve_gle_surface(
     let mut r = SectionSlopeResult::from_surface(&sec, &profile, &sr, None, Default::default());
     let unc: Vec<StrengthUncertainty> = uncertainty.iter().map(|u| u.inner.clone()).collect();
     let mc = py
-        .detach(|| run_monte_carlo(&sec, &sr.slices, sr.moment_point, sr.mp.lambda, &unc, &p, 0))
+        .detach(|| {
+            run_monte_carlo(
+                &sec,
+                &sr.slices,
+                sr.moment_point,
+                sr.mp.lambda,
+                &unc,
+                &p,
+                0,
+                None,
+            )
+        })
         .map_err(to_py)?;
     if let Some(mc) = mc {
         r.pof = Some(mc.pof);
@@ -1208,7 +1231,7 @@ fn cut_sections_py(
 }
 
 #[pyfunction]
-#[pyo3(name = "_check_pit_slopes", signature = (strings, grid_args, domain, slopes, strengths, *, params = None, uncertainty = Vec::new(), acceptance = Vec::new(), recipe = None))]
+#[pyo3(name = "_check_pit_slopes", signature = (strings, grid_args, domain, slopes, strengths, *, params = None, uncertainty = Vec::new(), acceptance = Vec::new(), recipe = None, phreatic = None))]
 #[allow(clippy::too_many_arguments)]
 fn check_pit_py<'py>(
     py: Python<'py>,
@@ -1221,8 +1244,10 @@ fn check_pit_py<'py>(
     uncertainty: Vec<PyRef<PyStrengthUncertainty>>,
     acceptance: Vec<PyRef<PySlopeAcceptance>>,
     recipe: Option<PyRef<PyDesignRecipe>>,
+    phreatic: Option<(PyReadonlyArray2<'py, f64>, PyReadonlyArray2<'py, i64>)>,
 ) -> PyResult<PySlopeCheckResult> {
     let topo = recipe.and_then(|r| r.inner.params.topography.clone());
+    let water = topography_of(phreatic)?;
     let p = params_of(params);
     let s: Vec<_> = strings.iter().map(|b| b.inner.clone()).collect();
     let mats: Vec<DomainStrength> = strengths.iter().map(|m| m.inner.clone()).collect();
@@ -1241,10 +1266,254 @@ fn check_pit_py<'py>(
             &unc,
             &acc,
             topo.as_ref(),
+            water.as_ref(),
         )
     })
     .map(|inner| PySlopeCheckResult { inner })
     .map_err(to_py)
+}
+
+/// Value of `key` in a row dict, `Err` naming the key when it has the wrong type.
+fn row_value<'py, T>(row: &Bound<'py, PyDict>, key: &str) -> Result<Option<T>, String>
+where
+    T: for<'a> FromPyObject<'a, 'py>,
+{
+    match row.get_item(key) {
+        Ok(Some(v)) if !v.is_none() => v
+            .extract::<T>()
+            .map(Some)
+            .map_err(|_| format!("{key:?} has the wrong type")),
+        _ => Ok(None),
+    }
+}
+
+fn row_required<'py, T>(row: &Bound<'py, PyDict>, key: &str) -> Result<T, String>
+where
+    T: for<'a> FromPyObject<'a, 'py>,
+{
+    row_value(row, key)?.ok_or_else(|| format!("missing {key:?}"))
+}
+
+fn row_keys(row: &Bound<PyDict>, allowed: &[&str]) -> Result<(), String> {
+    for k in row.keys() {
+        let name = k
+            .cast::<PyString>()
+            .map(|s| s.to_string())
+            .map_err(|_| "keys must be strings".to_string())?;
+        if !allowed.contains(&name.as_str()) {
+            return Err(format!("unknown key {name:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// A strength row built from the keyword arguments of the matching
+/// `DomainStrength` constructor, with `model` naming it; not yet validated.
+fn strength_row(row: &Bound<PyDict>) -> Result<DomainStrength, String> {
+    let model_name: String = row_value(row, "model")?.unwrap_or_else(|| "mohr_coulomb".to_string());
+    let common = [
+        "model",
+        "domain",
+        "unit_weight_kn_m3",
+        "ru",
+        "piezometric_xy",
+    ];
+    let (model, extra): (StrengthModel, &[&str]) = match model_name.as_str() {
+        "mohr_coulomb" => (
+            StrengthModel::MohrCoulomb {
+                cohesion_kpa: row_required(row, "cohesion_kpa")?,
+                friction_deg: row_required(row, "friction_deg")?,
+            },
+            &["cohesion_kpa", "friction_deg"],
+        ),
+        "hoek_brown" => (
+            StrengthModel::HoekBrown {
+                sigma_ci_kpa: row_required(row, "sigma_ci_kpa")?,
+                gsi: row_required(row, "gsi")?,
+                mi: row_required(row, "mi")?,
+                disturbance: row_value(row, "disturbance")?.unwrap_or(0.0),
+            },
+            &["sigma_ci_kpa", "gsi", "mi", "disturbance"],
+        ),
+        "bedding_anisotropic" => {
+            let knots: Vec<(f64, f64, f64)> = row_required(row, "knots_delta_c_phi")?;
+            (
+                StrengthModel::Bedding {
+                    dip_deg: row_required(row, "dip_deg")?,
+                    dip_dir_deg: row_required(row, "dip_dir_deg")?,
+                    knots: knots.into_iter().map(|k| [k.0, k.1, k.2]).collect(),
+                },
+                &["dip_deg", "dip_dir_deg", "knots_delta_c_phi"],
+            )
+        }
+        other => {
+            return Err(format!(
+                "model {other:?} is not mohr_coulomb, hoek_brown or bedding_anisotropic"
+            ));
+        }
+    };
+    let allowed: Vec<&str> = common.iter().chain(extra).copied().collect();
+    row_keys(row, &allowed)?;
+    let piezometric = match row_value::<PyReadonlyArray2<f64>>(row, "piezometric_xy")? {
+        Some(a) => Some(read_xy(&a, "piezometric_xy").map_err(|e| e.to_string())?),
+        None => None,
+    };
+    Ok(DomainStrength {
+        domain: row_required(row, "domain")?,
+        unit_weight_kn_m3: row_required(row, "unit_weight_kn_m3")?,
+        model,
+        ru: row_value(row, "ru")?.unwrap_or(0.0),
+        piezometric,
+    })
+}
+
+fn uncertainty_row(row: &Bound<PyDict>) -> Result<StrengthUncertainty, String> {
+    row_keys(
+        row,
+        &[
+            "domain",
+            "cohesion_mean",
+            "cohesion_sd",
+            "friction_mean_deg",
+            "friction_sd_deg",
+            "cohesion_dist",
+            "friction_dist",
+            "rho_c_phi",
+        ],
+    )?;
+    let dist_of = |key: &str| -> Result<bool, String> {
+        let name: String = row_value(row, key)?.unwrap_or_else(|| "normal".to_string());
+        dist(&name).map_err(|_| format!("{key} {name:?} is not normal or lognormal"))
+    };
+    Ok(StrengthUncertainty {
+        domain: row_required(row, "domain")?,
+        cohesion_lognormal: dist_of("cohesion_dist")?,
+        cohesion_mean: row_required(row, "cohesion_mean")?,
+        cohesion_sd: row_required(row, "cohesion_sd")?,
+        friction_lognormal: dist_of("friction_dist")?,
+        friction_mean_deg: row_required(row, "friction_mean_deg")?,
+        friction_sd_deg: row_required(row, "friction_sd_deg")?,
+        rho_c_phi: row_value(row, "rho_c_phi")?.unwrap_or(0.0),
+    })
+}
+
+fn acceptance_row(row: &Bound<PyDict>) -> Result<SlopeAcceptance, String> {
+    row_keys(row, &["scale", "fos_min", "pof_max", "source"])?;
+    let name: String = row_required(row, "scale")?;
+    Ok(SlopeAcceptance {
+        overall: scale(&name)
+            .map_err(|_| format!("scale {name:?} is not inter_ramp or overall"))?,
+        fos_min: row_required(row, "fos_min")?,
+        pof_max: row_required(row, "pof_max")?,
+        source: row_required(row, "source")?,
+    })
+}
+
+/// Each item as a built object, or a dict row parsed by `parse`; a dict that
+/// cannot be parsed adds one error and is left out.
+fn rows_of<T: Clone, P: pyo3::PyClass>(
+    items: &[Bound<PyAny>],
+    what: &str,
+    inner: impl Fn(&P) -> T,
+    parse: impl Fn(&Bound<PyDict>) -> Result<T, String>,
+    errors: &mut Vec<String>,
+) -> Vec<T> {
+    let mut out = Vec::with_capacity(items.len());
+    for (k, item) in items.iter().enumerate() {
+        if let Ok(obj) = item.cast::<P>() {
+            out.push(inner(&obj.borrow()));
+        } else if let Ok(row) = item.cast::<PyDict>() {
+            match parse(row) {
+                Ok(v) => out.push(v),
+                Err(e) => errors.push(format!("{what} row {k}: {e}")),
+            }
+        } else {
+            errors.push(format!(
+                "{what} row {k}: expected a {what} object or a dict of its keyword arguments"
+            ));
+        }
+    }
+    out
+}
+
+/// Validate every slope-check input in one pass and list every error.
+///
+/// Construction of `DomainStrength`, `StrengthUncertainty` and `SlopeAcceptance` stops
+/// at the first bad value. This function takes the same inputs as dicts of their keyword
+/// arguments (for example rows read from a geotechnical spreadsheet), or as built objects,
+/// and reports every problem at once: each out-of-range value in each row, each domain of
+/// `slopes` with no strength row, and each uncertainty on a domain that is not
+/// Mohr-Coulomb. `check_pit_slopes` runs the same checks before it solves anything.
+///
+/// Parameters
+/// ----------
+/// strengths : sequence of DomainStrength or dict
+///     Strength rows. A dict holds the keyword arguments of `DomainStrength.mohr_coulomb`,
+///     `hoek_brown` or `bedding_anisotropic` plus `"domain"`, with `"model"` naming the
+///     constructor (default `"mohr_coulomb"`).
+/// slopes : SlopeSectorTable, optional
+///     Slope table whose domains each need a strength row.
+/// uncertainty : sequence of StrengthUncertainty or dict, default ()
+///     Uncertainty rows; a dict holds the `StrengthUncertainty` keyword arguments and
+///     `"domain"`.
+/// acceptance : sequence of SlopeAcceptance or dict, default ()
+///     Acceptance rows; a dict holds the `SlopeAcceptance` keyword arguments.
+///
+/// Returns
+/// -------
+/// list of (str, str)
+///     `("error", message)` pairs, one per problem, in input order; empty when every
+///     input is valid.
+///
+/// Examples
+/// --------
+/// >>> rows = [{"domain": 1, "unit_weight_kn_m3": 0.0, "cohesion_kpa": -1.0, "friction_deg": 95.0}]
+/// >>> len(mp.validate_slope_inputs(rows))
+/// 3
+#[pyfunction]
+#[pyo3(name = "validate_slope_inputs", signature = (strengths, *, slopes = None, uncertainty = Vec::new(), acceptance = Vec::new()))]
+fn validate_slope_inputs_py(
+    strengths: Vec<Bound<PyAny>>,
+    slopes: Option<PyRef<PySlopeSectorTable>>,
+    uncertainty: Vec<Bound<PyAny>>,
+    acceptance: Vec<Bound<PyAny>>,
+) -> Vec<(&'static str, String)> {
+    let mut errors = Vec::new();
+    let s = rows_of(
+        &strengths,
+        "DomainStrength",
+        |o: &PyDomainStrength| o.inner.clone(),
+        strength_row,
+        &mut errors,
+    );
+    let u = rows_of(
+        &uncertainty,
+        "StrengthUncertainty",
+        |o: &PyStrengthUncertainty| o.inner.clone(),
+        uncertainty_row,
+        &mut errors,
+    );
+    let a = rows_of(
+        &acceptance,
+        "SlopeAcceptance",
+        |o: &PySlopeAcceptance| o.inner.clone(),
+        acceptance_row,
+        &mut errors,
+    );
+    let domains: Vec<i32> = slopes
+        .map(|t| t.inner.rows().iter().map(|r| r.domain).collect())
+        .unwrap_or_default();
+    let report = validate_slope_inputs(&domains, &s, &u, &a);
+    errors
+        .into_iter()
+        .map(|m| ("error", m))
+        .chain(
+            report
+                .findings
+                .into_iter()
+                .map(|f| (f.severity.as_str(), f.message)),
+        )
+        .collect()
 }
 
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
@@ -1259,5 +1528,6 @@ pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_gle_surface, m)?)?;
     m.add_function(wrap_pyfunction!(cut_sections_py, m)?)?;
     m.add_function(wrap_pyfunction!(check_pit_py, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_slope_inputs_py, m)?)?;
     Ok(())
 }

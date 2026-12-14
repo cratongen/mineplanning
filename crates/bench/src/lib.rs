@@ -873,6 +873,7 @@ pub fn slope_check(
             &uncertainty,
             &acceptance,
             None,
+            None,
         )
     };
     let res = check()?;

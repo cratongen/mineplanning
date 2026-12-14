@@ -3,8 +3,20 @@ sector 0: 1 sections, FoS MP 1.50, Spencer 1.51, PoF <= 0.0008, passes True
 sector 1: 1 sections, FoS MP 1.50, Spencer 1.51, PoF <= 0.0008, passes True
 sector 2: 1 sections, FoS MP 1.50, Spencer 1.51, PoF <= 0.0008, passes True
 sector 3: 1 sections, FoS MP 1.50, Spencer 1.51, PoF <= 0.0008, passes True
-0 warnings
+4 warnings, first: section 0 (sector 1, domain 1, wall azimuth 180.0, overall): tension on the critical surface (E < 0 or N - u l < 0) in slices 0 to 4 of 50 (slice_table rows from 0); no crack is inserted. The Rankine depth z_c = (2 c' / gamma) tan(45 + phi' / 2) at the entry slice (domain 1, c' 90.00 kPa, phi' 34.00 deg, gamma 24.00 kN/m3) is 14.105 m; enter it as tension_crack_depth_m to model the crack
 worst section 0: 50 slices, 27366 kN/m sliding mass
+5 input errors in one pass:
+  no strength declared for domain 3
+  domain 2: unit_weight_kn_m3 must be positive and finite
+  domain 2: ru must lie in [0, 1)
+  domain 2: cohesion must be >= 0 and finite
+  domain 2: friction angle must lie in [0, 90)
+water table, sector 1: FoS MP 1.60, 37 of 50 slices below the water
+water table, sector 0: FoS MP 1.57, 39 of 50 slices below the water
+water table, sector 3: FoS MP 1.60, 37 of 50 slices below the water
+water table, sector 2: FoS MP 1.63, 36 of 50 slices below the water
+layered slope, research=False: reliability index none (F is the same in every trial)
+layered slope, research=True: reliability index 2.00
 sector 1: tallest wall 38.46 m, daylight at (269.2, 132.7, 38.46)
 sector 0: tallest wall 39.11 m, daylight at (282.2, 192.0, 39.11)
 sector 3: tallest wall 38.30 m, daylight at (266.1, 250.2, 38.30)

@@ -188,6 +188,26 @@ impl Ground {
     }
 }
 
+/// Trace of a surface (a phreatic surface, say) along the line of a section,
+/// as a polyline in profile `x` with `x` strictly increasing over the whole
+/// profile; `None` where the surface does not cover the section line.
+pub fn project_surface(surface: &Ground, cut: &SectionCut) -> Option<Vec<[f64; 2]>> {
+    let (x0, x1) = (cut.profile[0][0], cut.profile[cut.profile.len() - 1][0]);
+    let b = cut.back_offset_m;
+    // plan position of profile x is origin + (b - x) * direction
+    let trace = surface
+        .profile(cut.origin, cut.direction, b - x1, b - x0)
+        .ok()?;
+    let mut line: Vec<[f64; 2]> = Vec::with_capacity(trace.len());
+    for &(s, z) in trace.iter().rev() {
+        let x = b - s;
+        if line.last().is_none_or(|q| x > q[0]) {
+            line.push([x, z]);
+        }
+    }
+    (line.len() >= 2).then_some(line)
+}
+
 fn sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     [a[0] - b[0], a[1] - b[1]]
 }

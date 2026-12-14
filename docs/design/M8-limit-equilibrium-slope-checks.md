@@ -16,7 +16,14 @@
 > `F_x = N sin(alpha) - S cos(alpha)`, and the `lambda f_i` term of the slice normal
 > force enters the denominator as `-lambda f_i (sin(alpha) - m cos(alpha))`; the tests
 > check both against lever-arm and force-ratio oracles. Pit checks take `ru` pore
-> pressure only.
+> pressure or a 3D phreatic surface (`phreatic_surface`, a mesh whose trace along each
+> section line becomes the piezometric line of every domain); 2D piezometric lines stay
+> section-only. `validate_slope_inputs` and `check_pit_slopes` accumulate every input
+> error (each strength, uncertainty and acceptance value, every domain with no strength)
+> into one report before solving. The critical surface gets an advisory warning that
+> names the slices with `E < 0` or `N - u l < 0` and quotes the Rankine depth of the
+> entry slice; no crack is inserted. `SlopeCheckParams(research=True)` re-searches the
+> critical surface in every Monte Carlo trial.
 
 ## 1. Purpose and User-Facing Workflow
 

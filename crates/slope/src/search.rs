@@ -13,8 +13,8 @@ use crate::gle::{
     EvalParams, Method, Section, Slices, Slip, SurfaceResult, evaluate_surface, solve_method,
 };
 use crate::montecarlo::{StrengthUncertainty, run_monte_carlo};
-use crate::section::{block_section_grid, cut_slope_sections};
-use crate::strength::DomainStrength;
+use crate::section::{Ground, block_section_grid, cut_slope_sections, project_surface};
+use crate::strength::{DomainStrength, StrengthModel};
 use mineplanning_design::topo::Topography;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +59,9 @@ pub struct SlopeCheckParams {
     pub mc_n_max: usize,
     pub mc_cov_target: f64,
     pub seed: u64,
+    /// Re-search the critical slip surface in every Monte Carlo trial.
+    #[serde(default)]
+    pub research: bool,
 }
 
 impl Default for SlopeCheckParams {
@@ -78,6 +81,7 @@ impl Default for SlopeCheckParams {
             mc_n_max: 100_000,
             mc_cov_target: 0.10,
             seed: 42,
+            research: false,
         }
     }
 }
@@ -673,9 +677,64 @@ impl SectionSlopeResult {
             pof_is_upper_bound: false,
             reliability_index: None,
             mc_samples: 0,
-            findings: Vec::new(),
+            findings: tension_finding(sec, sr).into_iter().collect(),
         }
     }
+}
+
+/// Advisory warning when the Morgenstern-Price solution has interslice
+/// tension (`E < 0` on an inner slice boundary) or tension at a slice base
+/// (`N - u l < 0`). Names the slices and quotes the Rankine crack depth
+/// `z_c = (2 c' / gamma) tan(45 deg + phi' / 2)` of the entry slice, where a
+/// declared crack would start. The surface is left as it is.
+fn tension_finding(sec: &Section, sr: &SurfaceResult) -> Option<ValidationFinding> {
+    let (sl, d) = (&sr.slices, &sr.mp.detail);
+    let n = sl.n();
+    // e[0] is the crack water thrust and e[n] the closing residual, so only
+    // the inner boundaries 1..n carry an interslice force to judge.
+    let inner_tension = |k: usize| k > 0 && k < n && d.e[k] < 0.0;
+    let hit: Vec<usize> = (0..n)
+        .filter(|&i| {
+            inner_tension(i) || inner_tension(i + 1) || d.normal[i] - sl.u[i] * sl.len[i] < 0.0
+        })
+        .collect();
+    if hit.is_empty() {
+        return None;
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for &i in &hit {
+        match ranges.last_mut() {
+            Some(r) if r.1 + 1 == i => r.1 = i,
+            _ => ranges.push((i, i)),
+        }
+    }
+    let ranges = ranges
+        .iter()
+        .map(|&(a, b)| {
+            if a == b {
+                a.to_string()
+            } else {
+                format!("{a} to {b}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let m = &sec.materials[sl.mat[0]];
+    let (c, phi) = (sr.mp.c[0], sr.mp.tphi[0].atan());
+    let zc = 2.0 * c / m.unit_weight_kn_m3 * (std::f64::consts::FRAC_PI_4 + 0.5 * phi).tan();
+    Some(finding(
+        Severity::Warning,
+        format!(
+            "tension on the critical surface (E < 0 or N - u l < 0) in slices {ranges} of {n} \
+             (slice_table rows from 0); no crack is inserted. The Rankine depth \
+             z_c = (2 c' / gamma) tan(45 + phi' / 2) at the entry slice (domain {}, c' {c:.2} kPa, \
+             phi' {:.2} deg, gamma {:.2} kN/m3) is {zc:.3} m; enter it as tension_crack_depth_m \
+             to model the crack",
+            m.domain,
+            phi.to_degrees(),
+            m.unit_weight_kn_m3
+        ),
+    ))
 }
 
 /// Acceptance criterion the caller states for one scale.
@@ -694,22 +753,76 @@ impl SlopeAcceptance {
         pof_max: f64,
         source: String,
     ) -> Result<Self, MineplanningError> {
-        if !(fos_min > 0.0 && fos_min.is_finite()) {
-            return Err(invalid("fos_min must be positive"));
-        }
-        if !(0.0..=1.0).contains(&pof_max) {
-            return Err(invalid("pof_max must lie in [0, 1]"));
-        }
-        if source.trim().is_empty() {
-            return Err(invalid("acceptance source must name the project reference"));
-        }
-        Ok(Self {
+        let a = Self {
             overall,
             fos_min,
             pof_max,
             source,
-        })
+        };
+        let mut report = ValidationReport::default();
+        a.check(&mut report);
+        report.into_result()?;
+        Ok(a)
     }
+
+    /// Appends every input error of this criterion to `report` instead of
+    /// stopping at the first.
+    pub fn check(&self, report: &mut ValidationReport) {
+        let scale = scale_name(self.overall);
+        if !(self.fos_min > 0.0 && self.fos_min.is_finite()) {
+            report.push_error(format!("{scale} acceptance: fos_min must be positive"));
+        }
+        if !(0.0..=1.0).contains(&self.pof_max) {
+            report.push_error(format!("{scale} acceptance: pof_max must lie in [0, 1]"));
+        }
+        if self.source.trim().is_empty() {
+            report.push_error(format!(
+                "{scale} acceptance: source must name the project reference"
+            ));
+        }
+    }
+}
+
+/// Every input error of a slope check in one report: each strength,
+/// uncertainty, and acceptance row, each domain in `sector_domains` with no
+/// strength, and each uncertainty on a domain whose strength is not
+/// Mohr-Coulomb. Nothing stops at the first error.
+pub fn validate_slope_inputs(
+    sector_domains: &[i32],
+    strengths: &[DomainStrength],
+    uncertainty: &[StrengthUncertainty],
+    acceptance: &[SlopeAcceptance],
+) -> ValidationReport {
+    let mut report = ValidationReport::default();
+    let mut missing: Vec<i32> = sector_domains
+        .iter()
+        .copied()
+        .filter(|d| !strengths.iter().any(|s| s.domain == *d))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    for d in missing {
+        report.push_error(format!("no strength declared for domain {d}"));
+    }
+    for s in strengths {
+        s.check(&mut report);
+    }
+    for u in uncertainty {
+        u.check(&mut report);
+        if strengths
+            .iter()
+            .any(|s| s.domain == u.domain && !matches!(s.model, StrengthModel::MohrCoulomb { .. }))
+        {
+            report.push_error(format!(
+                "domain {}: strength uncertainty applies to Mohr-Coulomb domains only",
+                u.domain
+            ));
+        }
+    }
+    for a in acceptance {
+        a.check(&mut report);
+    }
+    report
 }
 
 fn scale_name(overall: bool) -> &'static str {
@@ -789,6 +902,7 @@ pub fn check_section(
         uncertainty,
         p,
         key,
+        Some(win),
     )? {
         r.pof = Some(mc.pof);
         r.pof_is_upper_bound = mc.upper_bound;
@@ -905,7 +1019,14 @@ impl SlopeCheckResult {
 
 /// Cuts sections normal to every wall sector of a designed pit and checks
 /// each overall and inter-ramp window. Strictly advisory: the slope table and
-/// the design are never changed.
+/// the design are never changed. Every input error (each strength,
+/// uncertainty, and acceptance row, every domain met on a section with no
+/// strength, a section the phreatic surface does not cover) is gathered
+/// before any solve and raised together as one `InvalidInput`.
+///
+/// `phreatic`, when given, is a 3D water table: each section takes the
+/// trace of it along its line as the piezometric line of every domain, so
+/// the strengths must then have `ru = 0`.
 #[allow(clippy::too_many_arguments)]
 pub fn check_pit_slopes(
     strings: &[BenchString],
@@ -916,28 +1037,68 @@ pub fn check_pit_slopes(
     uncertainty: &[StrengthUncertainty],
     acceptance: &[SlopeAcceptance],
     topography: Option<&Topography>,
+    phreatic: Option<&Topography>,
 ) -> Result<SlopeCheckResult, MineplanningError> {
     p.validate()?;
-    if strengths.iter().any(|s| s.piezometric.is_some()) {
-        return Err(invalid(
-            "check_pit_slopes takes ru pore pressure only; piezometric lines are section coordinates",
+    let (cuts, warnings) = cut_slope_sections(strings, slopes, p.section_spacing_m, topography)?;
+    let grids = cuts
+        .iter()
+        .map(|cut| {
+            model
+                .map(|(grid, domain)| block_section_grid(grid, domain, cut, cut.domain))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let met: Vec<i32> = cuts
+        .iter()
+        .zip(&grids)
+        .flat_map(|(cut, g)| {
+            std::iter::once(cut.domain).chain(g.iter().flat_map(|(_, codes)| codes.iter().copied()))
+        })
+        .collect();
+    let mut errors = validate_slope_inputs(&met, strengths, uncertainty, acceptance);
+    for s in strengths.iter().filter(|s| s.piezometric.is_some()) {
+        errors.push_error(format!(
+            "domain {}: check_pit_slopes takes ru or a phreatic surface; piezometric lines are section coordinates",
+            s.domain
         ));
     }
-    let (cuts, warnings) = cut_slope_sections(strings, slopes, p.section_spacing_m, topography)?;
+    let mut lines: Vec<Option<Vec<[f64; 2]>>> = vec![None; cuts.len()];
+    if let Some(surface) = phreatic {
+        for s in strengths.iter().filter(|s| s.ru > 0.0) {
+            errors.push_error(format!(
+                "domain {}: declare either ru or a phreatic surface, not both",
+                s.domain
+            ));
+        }
+        let ground = Ground::new(surface);
+        for (i, cut) in cuts.iter().enumerate() {
+            lines[i] = project_surface(&ground, cut);
+            if lines[i].is_none() {
+                errors.push_error(format!(
+                    "the phreatic surface does not cover section {i} (sector {}, wall azimuth {:.1})",
+                    cut.sector, cut.wall_azimuth_deg
+                ));
+            }
+        }
+    }
+    errors.into_result()?;
     let mut report = ValidationReport::default();
     for w in warnings {
         report.findings.push(finding(Severity::Warning, w));
     }
     let mut sections = Vec::new();
-    for (i, cut) in cuts.iter().enumerate() {
+    for (i, (cut, grid)) in cuts.iter().zip(grids).enumerate() {
         let strength_of = |d: i32| {
-            strengths
+            let mut s = strengths
                 .iter()
                 .find(|s| s.domain == d)
                 .cloned()
-                .ok_or_else(|| {
-                    invalid(format!("no strength declared for domain {d} (section {i})"))
-                })
+                .expect("validated: every domain met on a section has a strength");
+            if lines[i].is_some() {
+                s.piezometric.clone_from(&lines[i]);
+            }
+            s
         };
         let az = (-cut.direction[0])
             .atan2(-cut.direction[1])
@@ -946,16 +1107,12 @@ pub fn check_pit_slopes(
         let mut sec = Section::new(
             cut.profile.clone(),
             vec![],
-            vec![strength_of(cut.domain)?],
+            vec![strength_of(cut.domain)],
             None,
             az,
         )?;
-        if let Some((grid, domain)) = model {
-            let (g, codes) = block_section_grid(grid, domain, cut, cut.domain)?;
-            let mats = codes
-                .iter()
-                .map(|&d| strength_of(d))
-                .collect::<Result<Vec<_>, _>>()?;
+        if let Some((g, codes)) = grid {
+            let mats = codes.iter().map(|&d| strength_of(d)).collect();
             sec = sec.with_grid(g, mats)?;
         }
         for (w, win) in cut.windows.iter().enumerate() {
@@ -979,6 +1136,9 @@ pub fn check_pit_slopes(
                     r.sector = cut.sector;
                     r.domain = cut.domain;
                     r.azimuth_deg = Some(cut.wall_azimuth_deg);
+                    for f in &mut r.findings {
+                        f.message = format!("{label}: {}", f.message);
+                    }
                     judge(&mut r, &label, acceptance);
                     report.findings.extend(r.findings.iter().cloned());
                     sections.push(r);

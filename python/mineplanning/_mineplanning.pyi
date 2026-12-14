@@ -1437,6 +1437,7 @@ class SlopeCheckParams:
         mc_n_max: int = 100000,
         mc_cov_target: float = 0.10,
         seed: int = 42,
+        research: bool = False,
     ) -> None: ...
     @property
     def n_slices(self) -> int: ...
@@ -1466,6 +1467,8 @@ class SlopeCheckParams:
     def mc_cov_target(self) -> float: ...
     @property
     def seed(self) -> int: ...
+    @property
+    def research(self) -> bool: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> SlopeCheckParams: ...
@@ -1612,4 +1615,12 @@ def _check_pit_slopes(
     uncertainty: Sequence[StrengthUncertainty] = (),
     acceptance: Sequence[SlopeAcceptance] = (),
     recipe: DesignRecipe | None = None,
+    phreatic: tuple[NDArray[np.float64], NDArray[np.int64]] | None = None,
 ) -> SlopeCheckResult: ...
+def validate_slope_inputs(
+    strengths: Sequence[DomainStrength | dict[str, Any]],
+    *,
+    slopes: SlopeSectorTable | None = None,
+    uncertainty: Sequence[StrengthUncertainty | dict[str, Any]] = (),
+    acceptance: Sequence[SlopeAcceptance | dict[str, Any]] = (),
+) -> list[tuple[str, str]]: ...

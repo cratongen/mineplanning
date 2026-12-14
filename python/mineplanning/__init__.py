@@ -57,6 +57,7 @@ from mineplanning._mineplanning import (
     solve_mip,
     stope_block_fractions,
     union_stope_pools,
+    validate_slope_inputs,
 )
 from mineplanning._pit_design import (
     DesignedPit,
@@ -230,4 +231,5 @@ __all__ = [
     "stope_block_fractions",
     "stope_cvar_frontier",
     "union_stope_pools",
+    "validate_slope_inputs",
 ]

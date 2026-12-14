@@ -1,4 +1,4 @@
-use mineplanning_core::MineplanningError;
+use mineplanning_core::{MineplanningError, ValidationReport};
 use serde::{Deserialize, Serialize};
 
 /// Unit weight of water (kN/m3).
@@ -49,28 +49,43 @@ impl DomainStrength {
         ru: f64,
         piezometric: Option<Vec<[f64; 2]>>,
     ) -> Result<Self, MineplanningError> {
-        let d = domain;
-        if !(unit_weight_kn_m3 > 0.0 && unit_weight_kn_m3.is_finite()) {
-            return Err(invalid(format!(
-                "domain {d}: unit_weight_kn_m3 must be positive and finite"
-            )));
+        let s = Self {
+            domain,
+            unit_weight_kn_m3,
+            model,
+            ru,
+            piezometric,
+        };
+        let mut report = ValidationReport::default();
+        s.check(&mut report);
+        report.into_result()?;
+        Ok(s)
+    }
+
+    /// Appends every input error of this row to `report` instead of stopping
+    /// at the first.
+    pub fn check(&self, report: &mut ValidationReport) {
+        let d = self.domain;
+        let mut bad = |m: String| report.push_error(format!("domain {d}: {m}"));
+        if !(self.unit_weight_kn_m3 > 0.0 && self.unit_weight_kn_m3.is_finite()) {
+            bad("unit_weight_kn_m3 must be positive and finite".into());
         }
-        if !(0.0..1.0).contains(&ru) {
-            return Err(invalid(format!("domain {d}: ru must lie in [0, 1)")));
+        if !(0.0..1.0).contains(&self.ru) {
+            bad("ru must lie in [0, 1)".into());
         }
-        if let Some(line) = &piezometric {
-            if ru > 0.0 {
-                return Err(invalid(format!(
-                    "domain {d}: declare either ru or a piezometric line, not both"
-                )));
+        if let Some(line) = &self.piezometric {
+            if self.ru > 0.0 {
+                bad("declare either ru or a piezometric line, not both".into());
             }
-            check_polyline(line, &format!("domain {d} piezometric line"))?;
+            if let Err(e) = check_polyline(line, "piezometric line") {
+                bad(message(e));
+            }
         }
-        match &model {
+        match &self.model {
             StrengthModel::MohrCoulomb {
                 cohesion_kpa,
                 friction_deg,
-            } => check_c_phi(d, *cohesion_kpa, *friction_deg)?,
+            } => check_c_phi(*cohesion_kpa, *friction_deg, &mut bad),
             StrengthModel::HoekBrown {
                 sigma_ci_kpa,
                 gsi,
@@ -78,20 +93,16 @@ impl DomainStrength {
                 disturbance,
             } => {
                 if !(*sigma_ci_kpa > 0.0 && sigma_ci_kpa.is_finite()) {
-                    return Err(invalid(format!(
-                        "domain {d}: sigma_ci_kpa must be positive"
-                    )));
+                    bad("sigma_ci_kpa must be positive".into());
                 }
                 if !(*gsi > 0.0 && *gsi <= 100.0) {
-                    return Err(invalid(format!("domain {d}: gsi must lie in (0, 100]")));
+                    bad("gsi must lie in (0, 100]".into());
                 }
                 if !(*mi > 0.0 && mi.is_finite()) {
-                    return Err(invalid(format!("domain {d}: mi must be positive")));
+                    bad("mi must be positive".into());
                 }
                 if !(0.0..=1.0).contains(disturbance) {
-                    return Err(invalid(format!(
-                        "domain {d}: disturbance must lie in [0, 1]"
-                    )));
+                    bad("disturbance must lie in [0, 1]".into());
                 }
             }
             StrengthModel::Bedding {
@@ -100,39 +111,23 @@ impl DomainStrength {
                 knots,
             } => {
                 if !(0.0..=90.0).contains(dip_deg) || !dip_dir_deg.is_finite() {
-                    return Err(invalid(format!(
-                        "domain {d}: bedding dip must lie in [0, 90] and dip direction be finite"
-                    )));
+                    bad("bedding dip must lie in [0, 90] and dip direction be finite".into());
                 }
                 if knots.len() < 2 {
-                    return Err(invalid(format!(
-                        "domain {d}: bedding needs at least two (delta, c, phi) knots"
-                    )));
+                    bad("bedding needs at least two (delta, c, phi) knots".into());
+                    return;
                 }
                 if knots[0][0] != 0.0 || knots[knots.len() - 1][0] != 90.0 {
-                    return Err(invalid(format!(
-                        "domain {d}: bedding knots must run from delta 0 to delta 90 degrees"
-                    )));
+                    bad("bedding knots must run from delta 0 to delta 90 degrees".into());
                 }
-                for w in knots.windows(2) {
-                    if !(w[1][0] > w[0][0]) {
-                        return Err(invalid(format!(
-                            "domain {d}: bedding knot deltas must increase strictly"
-                        )));
-                    }
+                if knots.windows(2).any(|w| !(w[1][0] > w[0][0])) {
+                    bad("bedding knot deltas must increase strictly".into());
                 }
                 for k in knots {
-                    check_c_phi(d, k[1], k[2])?;
+                    check_c_phi(k[1], k[2], &mut bad);
                 }
             }
         }
-        Ok(Self {
-            domain,
-            unit_weight_kn_m3,
-            model,
-            ru,
-            piezometric,
-        })
     }
 
     pub fn is_hoek_brown(&self) -> bool {
@@ -186,18 +181,20 @@ impl DomainStrength {
     }
 }
 
-fn check_c_phi(d: i32, c: f64, phi: f64) -> Result<(), MineplanningError> {
+fn check_c_phi(c: f64, phi: f64, bad: &mut impl FnMut(String)) {
     if !(c >= 0.0 && c.is_finite()) {
-        return Err(invalid(format!(
-            "domain {d}: cohesion must be >= 0 and finite"
-        )));
+        bad("cohesion must be >= 0 and finite".into());
     }
     if !(0.0..90.0).contains(&phi) {
-        return Err(invalid(format!(
-            "domain {d}: friction angle must lie in [0, 90)"
-        )));
+        bad("friction angle must lie in [0, 90)".into());
     }
-    Ok(())
+}
+
+fn message(e: MineplanningError) -> String {
+    match e {
+        MineplanningError::InvalidInput(m) => m,
+        other => other.to_string(),
+    }
 }
 
 pub fn check_polyline_pub(line: &[[f64; 2]], what: &str) -> Result<(), MineplanningError> {

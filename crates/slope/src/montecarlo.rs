@@ -1,10 +1,10 @@
-use mineplanning_core::MineplanningError;
 use mineplanning_core::rng::Xoshiro256PlusPlus;
+use mineplanning_core::{MineplanningError, ValidationReport};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::gle::{Method, Section, Slices, solve_method};
-use crate::search::SlopeCheckParams;
+use crate::search::{SlopeCheckParams, Window, search_section};
 use crate::strength::StrengthModel;
 
 /// Normal or lognormal marginals of one Mohr-Coulomb domain's `(c', phi')`,
@@ -32,31 +32,7 @@ impl StrengthUncertainty {
         friction_sd_deg: f64,
         rho_c_phi: f64,
     ) -> Result<Self, MineplanningError> {
-        let bad = |m: String| {
-            Err(MineplanningError::InvalidInput(format!(
-                "domain {domain}: {m}"
-            )))
-        };
-        for (name, mean, sd, log) in [
-            ("cohesion", cohesion_mean, cohesion_sd, cohesion_lognormal),
-            (
-                "friction",
-                friction_mean_deg,
-                friction_sd_deg,
-                friction_lognormal,
-            ),
-        ] {
-            if !(mean.is_finite() && sd.is_finite() && sd >= 0.0) {
-                return bad(format!("{name} mean must be finite and its sd >= 0"));
-            }
-            if log && !(mean > 0.0) {
-                return bad(format!("a lognormal {name} needs a positive mean"));
-            }
-        }
-        if !(rho_c_phi > -1.0 && rho_c_phi < 1.0) {
-            return bad("rho_c_phi must lie in (-1, 1)".into());
-        }
-        Ok(Self {
+        let u = Self {
             domain,
             cohesion_lognormal,
             cohesion_mean,
@@ -65,7 +41,41 @@ impl StrengthUncertainty {
             friction_mean_deg,
             friction_sd_deg,
             rho_c_phi,
-        })
+        };
+        let mut report = ValidationReport::default();
+        u.check(&mut report);
+        report.into_result()?;
+        Ok(u)
+    }
+
+    /// Appends every input error of this row to `report` instead of stopping
+    /// at the first.
+    pub fn check(&self, report: &mut ValidationReport) {
+        let d = self.domain;
+        let mut bad = |m: String| report.push_error(format!("domain {d}: {m}"));
+        for (name, mean, sd, log) in [
+            (
+                "cohesion",
+                self.cohesion_mean,
+                self.cohesion_sd,
+                self.cohesion_lognormal,
+            ),
+            (
+                "friction",
+                self.friction_mean_deg,
+                self.friction_sd_deg,
+                self.friction_lognormal,
+            ),
+        ] {
+            if !(mean.is_finite() && sd.is_finite() && sd >= 0.0) {
+                bad(format!("{name} mean must be finite and its sd >= 0"));
+            } else if log && !(mean > 0.0) {
+                bad(format!("a lognormal {name} needs a positive mean"));
+            }
+        }
+        if !(self.rho_c_phi > -1.0 && self.rho_c_phi < 1.0) {
+            bad("rho_c_phi must lie in (-1, 1)".into());
+        }
     }
 }
 
@@ -116,6 +126,8 @@ pub struct McResult {
 
 /// Morgenstern-Price `F*` on the fixed critical slices for each trial, with
 /// adaptive doubling from `mc_n0` to `mc_n_max` until `CoV(p) <= target`.
+/// With `p.research`, each trial instead searches `window` again under its own
+/// strengths and takes the Morgenstern-Price `F*` of its critical surface.
 /// Trial `t` draws from its own stream, so results do not depend on threads.
 /// Trials without an admissible solution count as failures.
 pub fn run_monte_carlo(
@@ -126,7 +138,17 @@ pub fn run_monte_carlo(
     uncertainty: &[StrengthUncertainty],
     p: &SlopeCheckParams,
     key: u64,
+    window: Option<&Window>,
 ) -> Result<Option<McResult>, MineplanningError> {
+    let research = match (p.research, window) {
+        (false, _) => None,
+        (true, Some(w)) => Some(w),
+        (true, None) => {
+            return Err(MineplanningError::InvalidInput(
+                "research re-searches the slip surface, so it needs a search window; a single given surface has none".into(),
+            ));
+        }
+    };
     let mut active = Vec::new();
     for u in uncertainty {
         for (mi, m) in sec.materials.iter().enumerate() {
@@ -173,6 +195,13 @@ pub fn run_monte_carlo(
                 friction_deg: phi,
             };
         }
+        if let Some(win) = research {
+            let mut trial_sec = sec.clone();
+            trial_sec.materials = mats;
+            return search_section(&trial_sec, win, p)
+                .ok()
+                .map(|(sr, _, _)| sr.mp.fos);
+        }
         let mut s = sl.clone();
         s.set_strengths(sec, &mats, None);
         solve_method(sec, &mats, &s, Method::MorgensternPrice, o, lam0, &ep)
@@ -196,7 +225,10 @@ pub fn run_monte_carlo(
     let n = values.len();
     let k = values.iter().filter(|v| v.is_none_or(|f| f < 1.0)).count();
     let solved: Vec<f64> = values.iter().filter_map(|v| *v).collect();
-    let beta = if solved.len() >= 2 {
+    // Equal F in every trial has no spread; the rounding of the mean must not
+    // turn that into a huge reliability index.
+    let constant = solved.windows(2).all(|w| w[0] == w[1]);
+    let beta = if solved.len() >= 2 && !constant {
         let m = solved.iter().sum::<f64>() / solved.len() as f64;
         let var = solved.iter().map(|f| (f - m).powi(2)).sum::<f64>() / (solved.len() - 1) as f64;
         (var > 0.0).then(|| (m - 1.0) / var.sqrt())

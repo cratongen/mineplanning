@@ -40,7 +40,40 @@ Slice materials come from the block model. The section plane breaks where its tr
 crosses block edges in plan and at every block elevation, and each piece takes the
 domain of the block it lies in. Pieces outside the model, outside a masked layout,
 coded `-1`, or above the ground take the domain of the crest segment. Every domain
-met on a section needs a `DomainStrength`, or the check raises `InvalidInput`.
+met on a section needs a `DomainStrength`.
+
+## Input errors
+
+`check_pit_slopes` checks its inputs before it solves anything and raises one
+`InvalidInput` that lists every problem it found: each out-of-range strength,
+uncertainty or acceptance value, each domain met on a section with no strength, and
+each section a phreatic surface does not cover. The constructors `DomainStrength`,
+`StrengthUncertainty` and `SlopeAcceptance` stop at the first bad value, so a table
+with several bad rows would take several runs to clean up. `validate_slope_inputs`
+takes the rows as dicts of the constructor keyword arguments (a `"model"` key picks
+`mohr_coulomb`, `hoek_brown` or `bedding_anisotropic`), or as built objects, and
+returns every error at once. Pass `slopes=` to flag each slope-table domain that has
+no strength row.
+
+```python
+import mineplanning as mp
+
+slopes = mp.SlopeSectorTable([mp.SlopeSectorRow(d, 0.0, 70.0, 10.0, 6.0, 4.0) for d in (1, 2, 3)])
+rows = [
+    {"domain": 1, "unit_weight_kn_m3": 26.0, "cohesion_kpa": 150.0, "friction_deg": 38.0},
+    {"domain": 2, "unit_weight_kn_m3": 0.0, "cohesion_kpa": -1.0, "friction_deg": 95.0, "ru": 1.2},
+]
+for severity, message in mp.validate_slope_inputs(rows, slopes=slopes):
+    print(severity, message)
+```
+
+```text
+error no strength declared for domain 3
+error domain 2: unit_weight_kn_m3 must be positive and finite
+error domain 2: ru must lie in [0, 1)
+error domain 2: cohesion must be >= 0 and finite
+error domain 2: friction angle must lie in [0, 90)
+```
 
 ## Strength and pore pressure
 
@@ -54,8 +87,12 @@ met on a section needs a `DomainStrength`, or the check raises `InvalidInput`.
   slice base and that dip.
 
 Pore pressure is `u = ru W / b` or `u = gamma_w (h - y)` under a piezometric line,
-never both. Pit checks take `ru` only, since a piezometric line lives in the
-coordinates of one section.
+never both. A piezometric line lives in the coordinates of one section, so
+`check_pit_slopes` refuses it. For a pit, pass the water table as a 3D surface:
+`check_pit_slopes(..., phreatic_surface=mesh)` takes a protocol `mesh` in metres
+whose triangles do not overlap in plan. Each section takes the trace of that surface
+along its line as the piezometric line of every domain, so every strength needs
+`ru = 0`, and the surface must cover the whole section line.
 
 ## The slice march
 
@@ -73,6 +110,14 @@ exactly and brackets each root inside it. It scans `lambda` outward from a start
 last solution during a search) in steps of 0.05 up to `lambda_max` until the force and moment roots cross, then refines
 the bracket. A solution with any slice denominator `m_alpha` below `m_alpha_min` is
 rejected.
+
+Soil and jointed rock carry no tension. When the Morgenstern-Price solution on the
+critical surface has `E < 0` on an inner slice boundary, or a base with
+`N - u l < 0`, the result gets a warning that names those slices (rows of
+`slice_table`, counted from 0) and quotes the Rankine crack depth
+`z_c = (2 c' / gamma) tan(45 + phi' / 2)` of the entry slice. The check inserts no
+crack and leaves the surface as it is. To model the crack, enter that depth as
+`SlopeCheckParams(tension_crack_depth_m=...)` and run again.
 
 Bishop simplified is the moment root at `lambda = 0` about the circle centre, and
 Janbu simplified is the force root at `lambda = 0`, corrected by Janbu's `f_0` from
@@ -109,7 +154,18 @@ result does not depend on thread count. Draws with `c' < 0` or `phi'` outside
 The sample count starts at `mc_n0` and doubles until the coefficient of variation of
 the PoF reaches `mc_cov_target` or the count reaches `mc_n_max`. With no failures the
 PoF is the rule-of-three bound `3 / n` and `pof_is_upper_bound` is true. The
-reliability index is `(mean(F) - 1) / sd(F)`.
+reliability index is `(mean(F) - 1) / sd(F)`, and `None` when every trial gives the
+same `F`.
+
+The critical surface found with the mean strengths can miss a mechanism that a weak
+draw opens up: a deep surface through a lower layer, for example. With
+`SlopeCheckParams(research=True)` each trial runs the full search again under its own
+strengths and takes the Morgenstern-Price `F` of the surface it finds. A trial then
+costs one search instead of one solve, so keep `mc_n0`, `mc_n_max` and
+`search_counts` small. Trials whose search finds no admissible surface count as
+failures. The trials keep their own random streams and the search is deterministic,
+so the result still does not depend on thread count. `solve_gle_surface` evaluates
+one given surface and refuses `research=True`.
 
 ## Acceptance
 
@@ -138,7 +194,19 @@ to at least that count.
 - The Hoek-Brown tangent touches the Mohr circles of the envelope, and long slabs
   match the infinite-slope closed form for Hoek-Brown and bedding strength.
 - The Monte Carlo PoF of a cohesionless slab matches `Phi((beta - mu) / sigma)` within
-  four standard errors and is bit-identical with 1, 2, and 8 threads.
+  four standard errors and is bit-identical with 1, 2, and 8 threads, with and without
+  `research`.
+- With `research`, a layer the fixed critical surface never touches changes `F`
+  from trial to trial; with zero spread both modes agree.
+- A tension warning appears exactly when the slice table shows `E < 0` or
+  `N - u l < 0`, names those slices, and quotes the Rankine depth written from its
+  formula, and the surface stays the one given.
+- Under a planar phreatic surface every slice of every pit section has
+  `u = 9.81 max(0, z_w - y_base)` with `z_w` evaluated at the plan position of the
+  slice base.
+
+`python/tests/test_conformance.py` checks that five bad inputs give five errors in one
+pass (blueprint check 6).
 
 Run time: not measured.
 

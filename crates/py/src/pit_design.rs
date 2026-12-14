@@ -1156,7 +1156,7 @@ impl PyPitDesignCore {
 type PinArg = (u32, String, Vec<u32>, Vec<(f64, f64)>);
 type OverrideArg = (u32, u32, Option<f64>, Option<f64>);
 
-fn topography_of(
+pub(crate) fn topography_of(
     topo: Option<(PyReadonlyArray2<'_, f64>, PyReadonlyArray2<'_, i64>)>,
 ) -> PyResult<Option<Topography>> {
     let Some((v, t)) = topo else { return Ok(None) };

@@ -34,7 +34,7 @@ def _shell_mask(m: Any, shell: Any) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=bool)
 
 
-def _topography(obj: Any) -> tuple[np.ndarray, np.ndarray] | None:
+def _topography(obj: Any, what: str = "topography") -> tuple[np.ndarray, np.ndarray] | None:
     """Vertices and triangles of a protocol ``mesh`` (or ``None``)."""
     if obj is None:
         return None
@@ -43,16 +43,16 @@ def _topography(obj: Any) -> tuple[np.ndarray, np.ndarray] | None:
     elif hasattr(obj, "__minetypes__"):
         d = obj.__minetypes__()
     else:
-        raise InvalidInput(f"topography must be a protocol mesh; got {type(obj).__name__}")
+        raise InvalidInput(f"{what} must be a protocol mesh; got {type(obj).__name__}")
     if d.get("kind") != "mesh":
-        raise InvalidInput(f"topography of kind {d.get('kind')!r} is not a mesh")
+        raise InvalidInput(f"{what} of kind {d.get('kind')!r} is not a mesh")
     unit = d.get("length_unit")
     if unit not in (None, "m"):
-        raise InvalidInput(f"topography lengths must be in metres; got {unit!r}")
+        raise InvalidInput(f"{what} lengths must be in metres; got {unit!r}")
     v = np.ascontiguousarray(d["coords"], dtype=np.float64)
     t = np.ascontiguousarray(d["triangles"], dtype=np.int64)
     if v.ndim != 2 or v.shape[1] != 3 or t.ndim != 2 or t.shape[1] != 3:
-        raise InvalidInput("topography needs (n, 3) coordinates and (m, 3) triangles")
+        raise InvalidInput(f"{what} needs (n, 3) coordinates and (m, 3) triangles")
     return v, t
 
 

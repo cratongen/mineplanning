@@ -709,3 +709,155 @@ def test_invalid_inputs_raise():
     p = mp.SlopeCheckParams(seed=3)
     assert mp.SlopeCheckParams.from_json(p.to_json()) == p
     assert pickle.loads(pickle.dumps(ACADS_SOIL)) == ACADS_SOIL
+
+
+def tension_ranges(t):
+    """Slice rows with E < 0 on an inner boundary or N - u l < 0, as "a to b" runs."""
+    e = np.r_[t["e_left_kn"], t["e_right_kn"][-1]]
+    n = len(t["weight_kn"])
+    inner = np.zeros(n + 1, bool)
+    inner[1:n] = e[1:n] < 0.0
+    hit = np.flatnonzero(
+        inner[:-1] | inner[1:] | (t["normal_kn"] - t["pore_pressure_kpa"] * t["base_length_m"] < 0.0)
+    )
+    runs = []
+    for i in hit:
+        if runs and runs[-1][1] + 1 == i:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    return ", ".join(str(a) if a == b else f"{a} to {b}" for a, b in runs)
+
+
+@pytest.mark.parametrize(
+    ("c", "phi", "gamma"), [(20.0, 10.0, 20.0), (40.0, 5.0, 18.0), (3.0, 19.6, 20.0), (0.0, 30.0, 20.0)]
+)
+def test_tension_warns_with_the_rankine_depth_and_leaves_the_surface(c, phi, gamma):
+    soil = mp.DomainStrength.mohr_coulomb(1, unit_weight_kn_m3=gamma, cohesion_kpa=c, friction_deg=phi)
+    slip = np.array([[22.0, 35.0], [30.0, 29.0], [40.0, 25.5], [48.0, 24.0], [56.0, 25.0]])
+    r = mp.solve_gle_surface(FACING, [soil], slip_xy=slip)
+    t = r.slice_table
+    ranges = tension_ranges(t)
+    found = [m for sev, m in r.validation if sev == "warning" and "tension" in m]
+    if not ranges:
+        assert not found, found
+        return
+    assert len(found) == 1, r.validation
+    # Rankine depth of the entry slice, written here from the formula
+    zc = 2.0 * c / gamma * math.tan(math.radians(45.0 + phi / 2.0))
+    assert f"in slices {ranges} of {len(t['weight_kn'])}" in found[0]
+    assert f"is {zc:.3f} m" in found[0]
+    # advisory only: the surface, its entry, and the slices are the ones given
+    cs = r.critical_slip_xy
+    np.testing.assert_allclose(cs[:, 1], np.interp(cs[:, 0], slip[:, 0], slip[:, 1]), rtol=0.0, atol=1e-12)
+    np.testing.assert_array_equal(cs[[0, -1]], slip[[0, -1]])
+    assert r.tension_crack_x is None and r.water_thrust_kn == 0.0
+    assert t["x_left"][0] == slip[0, 0] and t["x_right"][-1] == slip[-1, 0]
+    assert all(sev != "error" for sev, _ in r.validation)
+
+
+def test_check_pit_slopes_labels_tension_and_lists_every_missing_domain(box_pit, box_model_fixture):
+    weak = mp.DomainStrength.mohr_coulomb(1, unit_weight_kn_m3=26.0, cohesion_kpa=80.0, friction_deg=33.0)
+    params = mp.SlopeCheckParams(search_counts=(6, 6, 5), non_circular=False)
+    res = mp.check_pit_slopes(box_pit, box_model_fixture, BOX_SLOPES, [weak], params=params)
+    for s in res.sections:
+        tension = [m for sev, m in res.validation if f"section {s.section} " in m and "tension" in m]
+        assert bool(tension) == bool(tension_ranges(s.slice_table))
+    # "geotech" holds domains 1 and 2: both missing strengths are named in one error
+    with pytest.raises(mp.InvalidInput) as err:
+        mp.check_pit_slopes(box_pit, box_model_fixture, BOX_SLOPES, [], domain="geotech", params=params)
+    assert "domain 1" in str(err.value) and "domain 2" in str(err.value)
+
+
+def layered_mc(research, *, sd=(8.0, 10.0), seed=5, n=100):
+    """Upper soil over a lower layer at y = 24 that the critical surface does not reach;
+    only the lower layer is uncertain."""
+    upper = mp.DomainStrength.mohr_coulomb(1, unit_weight_kn_m3=20.0, cohesion_kpa=8.0, friction_deg=25.0)
+    lower = mp.DomainStrength.mohr_coulomb(2, unit_weight_kn_m3=20.0, cohesion_kpa=10.0, friction_deg=25.0)
+    unc = mp.StrengthUncertainty(
+        2, cohesion_mean=10.0, cohesion_sd=sd[0], friction_mean_deg=25.0, friction_sd_deg=sd[1]
+    )
+    params = mp.SlopeCheckParams(
+        search_counts=(6, 6, 4), non_circular=False, mc_n0=100, mc_n_max=100, research=research, seed=seed
+    )
+    contact = np.array([[0.0, 24.0], [70.0, 24.0]])
+    return mp.check_section_2d(
+        ACADS, [upper, lower], layer_boundaries_xy=[contact], bottom_y=15.0, params=params, uncertainty=[unc]
+    )
+
+
+def test_monte_carlo_research_follows_layers_the_fixed_surface_misses():
+    fixed, again = layered_mc(False), layered_mc(True)
+    assert fixed.fos_morgenstern_price == again.fos_morgenstern_price
+    assert set(fixed.slice_table["domain"]) == {1}
+    # the fixed surface never touches domain 2, so every trial has the same F: no spread
+    assert fixed.reliability_index is None and fixed.pof_is_upper_bound and fixed.pof == 3.0 / 100
+    # re-searching under each trial's strengths finds surfaces through domain 2
+    assert again.reliability_index is not None and again.mc_samples == 100
+    # with no spread, every re-search repeats the deterministic search: same F in every trial
+    a, b = layered_mc(False, sd=(0.0, 0.0)), layered_mc(True, sd=(0.0, 0.0))
+    assert (a.pof, a.pof_is_upper_bound, a.reliability_index) == (
+        b.pof,
+        b.pof_is_upper_bound,
+        b.reliability_index,
+    )
+    assert mp.SlopeCheckParams.from_json(mp.SlopeCheckParams(research=True).to_json()).research
+    with pytest.raises(mp.InvalidInput, match="research"):
+        mp.solve_gle_surface(
+            FACING, [ACADS_SOIL], circle=(38.0, 52.0, 26.0), params=mp.SlopeCheckParams(research=True)
+        )
+
+
+def test_monte_carlo_research_is_bit_identical_across_thread_counts():
+    code = (
+        f"import json, sys; sys.path.insert(0, {os.path.dirname(__file__)!r}); "
+        "import test_m8_slope_stability as t; r = t.layered_mc(True, seed=9, n=32); "
+        "print(json.dumps([r.pof, r.reliability_index, r.mc_samples, r.rejected_counts]))"
+    )
+    outs = set()
+    for threads in ("1", "2", "8"):
+        env = dict(os.environ, RAYON_NUM_THREADS=threads)
+        out = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+        )
+        outs.add(out.stdout.strip())
+    assert len(outs) == 1, outs
+    assert json.loads(outs.pop())[1] is not None
+
+
+def test_phreatic_surface_sets_pore_pressure_on_every_section(box_pit, box_model_fixture):
+    rock = mp.DomainStrength.mohr_coulomb(1, unit_weight_kn_m3=26.0, cohesion_kpa=80.0, friction_deg=33.0)
+    params = mp.SlopeCheckParams(search_counts=(6, 6, 5), non_circular=False)
+
+    def plane(x, y):
+        return 10.0 + 0.02 * (x - 200.0) + 0.01 * (y - 200.0)
+
+    corners = np.array([[x, y, plane(x, y)] for y in (-500.0, 900.0) for x in (-500.0, 900.0)])
+    water = {"kind": "mesh", "coords": corners, "triangles": np.array([[0, 1, 3], [0, 3, 2]])}
+    dry = mp.check_pit_slopes(box_pit, box_model_fixture, BOX_SLOPES, [rock], params=params)
+    wet = mp.check_pit_slopes(
+        box_pit, box_model_fixture, BOX_SLOPES, [rock], params=params, phreatic_surface=water
+    )
+    cuts = mp.cut_slope_sections(box_pit, BOX_SLOPES, section_spacing_m=params.section_spacing_m)
+    assert len(wet.sections) == len(dry.sections) == len(cuts)
+    for s, d in zip(wet.sections, dry.sections, strict=True):
+        t = s.slice_table
+        xm = 0.5 * (t["x_left"] + t["x_right"])
+        ym = 0.5 * (t["y_base_left"] + t["y_base_right"])
+        # oracle: the plane evaluated at the plan position of each slice base
+        q = cuts[s.section].plan_xy(list(xm))
+        u = GAMMA_W * np.maximum(0.0, plane(q[:, 0], q[:, 1]) - ym)
+        np.testing.assert_allclose(t["pore_pressure_kpa"], u, rtol=0.0, atol=1e-9)
+        assert (u > 0.0).any()
+        assert s.fos_morgenstern_price < d.fos_morgenstern_price
+        check_equilibrium(s, cuts[s.section].wall_height_m)
+    wet_ru = mp.DomainStrength.mohr_coulomb(
+        1, unit_weight_kn_m3=26.0, cohesion_kpa=80.0, friction_deg=33.0, ru=0.1
+    )
+    small = dict(water, coords=corners * np.array([0.05, 0.05, 1.0]) + np.array([200.0, 200.0, 0.0]))
+    with pytest.raises(mp.InvalidInput) as err:
+        mp.check_pit_slopes(
+            box_pit, box_model_fixture, BOX_SLOPES, [wet_ru], params=params, phreatic_surface=small
+        )
+    text = str(err.value)
+    assert "either ru or a phreatic surface" in text and text.count("does not cover section") == len(cuts)

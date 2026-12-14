@@ -18,6 +18,7 @@ pub use montecarlo::{McResult, StrengthUncertainty, run_monte_carlo};
 pub use search::{
     SearchMode, SectionSlopeResult, SliceTable, SlopeAcceptance, SlopeCheckParams,
     SlopeCheckResult, Window, check_pit_slopes, check_section, search_section,
+    validate_slope_inputs,
 };
-pub use section::{SectionCut, block_section_grid, cut_slope_sections};
+pub use section::{SectionCut, block_section_grid, cut_slope_sections, project_surface};
 pub use strength::{DomainStrength, GAMMA_W, HoekBrown, StrengthModel};
