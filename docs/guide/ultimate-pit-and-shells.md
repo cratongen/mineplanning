@@ -31,6 +31,10 @@ returns a `PitResult` with the closure `mask`, `total_tonnes`, `ore_tonnes`,
 `waste_tonnes`, `strip_ratio`, `total_value`, per-block `destination_idx`, and
 a `SolveRecord`.
 
+On a large model, build the graph with `seeds=value > 0` at the largest revenue
+factor. The pits are the same and the graph is smaller. See
+[Slope precedence](value-and-precedence.md#slope-precedence).
+
 `solve_nested_shells` evaluates an increasing or decreasing sequence of revenue
 factors (defaulting to 49 factors from `0.30` to `1.50` in steps of `0.025`).
 When `warm_start=True`, the solver retains the normalized pseudoflow forest,

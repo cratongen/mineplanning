@@ -379,18 +379,26 @@ performance and efficiency cores), 128 GB RAM, Windows 11 Business 10.0.26200, R
 1.97.1 (`x86_64-pc-windows-gnullvm`), `cargo bench` release profile, 3 rounds,
 `RAYON_NUM_THREADS` unset. No other job was started on the machine; the CPU load during
 the run was not recorded. No external baseline was run, and the MineLib instances are not
-measured. The slope-cone, ultimate pit and nested shell rows were measured before slope cones
-steeper than 45 degrees were corrected, which changes the arc counts; they are not measured since.
+measured. The slope-cone, ultimate pit and nested shell rows were measured later the same day, after slope
+cones steeper than 45 degrees were corrected and the precedence builder became parallel: one round
+of 10 samples for the first two (criterion's 95 % interval in brackets) and one run for the nested
+shells. The corrected cones of this 46 degree slope table hold 12 times the arcs of the old ones.
 
 | Workload | Dataset | `mineplanning` | External baseline |
 | --- | --- | --- | --- |
-| Slope-cone transitive reduction (M1) | $400 \times 400 \times 60$ blocks ($9.6 \times 10^6$), 8 sectors, `max_bench_span` 8; 84,677,036 arcs | 39.8 s [35.3 s to 42.3 s] | not measured |
-| Ultimate pit pseudoflow solve (M3) | $200 \times 200 \times 25$ synthetic copper model ($10^6$ blocks, 8,582,496 arcs), `race` rule; MineLib `zuck_small` / `marvin` not measured | 0.69 s [0.54 s to 0.77 s] | not measured |
-| Warm-started nested shells, 48 factors (M3) | the same $10^6$-block model, revenue factors 0.300 to 1.475 | 11.4 s [7.9 s to 11.6 s] | not measured |
+| Slope-cone transitive reduction (M1) | $400 \times 400 \times 60$ blocks ($9.6 \times 10^6$), 8 sectors, `max_bench_span` 8; 1,210,175,384 arcs | 15.4 s [15.0 s to 15.8 s] | not measured |
+| Ultimate pit pseudoflow solve (M3) | $200 \times 200 \times 25$ synthetic copper model ($10^6$ blocks, 106,503,804 arcs), `race` rule; MineLib `zuck_small` / `marvin` not measured | 4.42 s [4.31 s to 4.51 s] | not measured |
+| Warm-started nested shells, 48 factors (M3) | the same $10^6$-block model, revenue factors 0.300 to 1.475 | 79.6 s, one run | not measured |
 | Section-DP stope generation + clique selection (M2/M4) | 20 levels $\times$ 50 sections, 30 cells across a vein dipping 76 degrees: 3,720 candidates, 263,624 pillar conflicts, exact MIP | 9.6 s [9.0 s to 9.7 s] | not measured |
 | 3D graded Dubins decline layout (M6) | 15-level vein, 85 selected stopes on 8 levels as keep-out solids | 0.38 s [0.38 s to 0.43 s] | not measured |
 | Parametric pit design with spiral ramp (M7) | 30-bench cone shell ($122 \times 122 \times 30$ blocks), 20 m ramp at 10 %, 2 switchbacks | 8.3 s [8.3 s to 8.8 s] | not measured |
 | 2D limit-equilibrium search + Monte Carlo PoF (M8) | 6-bench pit, 8 wall sectors, one section each, 4,000 trial surfaces per section, 1,000 to 4,000 Monte Carlo trials | 10.7 s [10.6 s to 11.7 s] | not measured |
+
+One ultimate pit on a larger model, `mise run bench:large`: $800 \times 500 \times 130$ cells of 2 m
+(52,000,000), a thin dipping lens with 256,000 cells of positive value, and 7 slope domains at 57 and
+35 degrees. The graph is built with `seeds`, so it holds the positive cells and the rock above them:
+11,579,556 cells and 773,472,943 arcs. One run on the same machine, with 5 % CPU load before it:
+precedence 17.1 s, block value and pit 252.9 s, peak memory 37.7 GB. The limiter is not profiled.
 
 CVaR stope selection with `method="coupled"` against `method="benders"` (M4): the same
 bench, filtered with `mise run bench cvar`. Each case takes the viable candidates and

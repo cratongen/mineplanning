@@ -21,11 +21,26 @@ pub struct BlockGrid {
     pub layout: Layout,
     /// Parent linear index of each masked row. Empty when `layout` is regular.
     index: Vec<u64>,
-    /// Parent linear index to node id. `None` when the layout is regular.
-    lookup: Option<HashMap<u64, u32>>,
+    lookup: Lookup,
     pub crs: Option<String>,
     pub length_unit: Option<String>,
 }
+
+/// Parent linear index to node id.
+#[derive(Clone, Debug)]
+enum Lookup {
+    /// A regular layout: the node id is the parent index.
+    Identity,
+    /// One entry per parent cell, `ABSENT` where the mask has no block.
+    Dense(Vec<u32>),
+    Sparse(HashMap<u64, u32>),
+}
+
+const ABSENT: u32 = u32::MAX;
+
+/// Parent cells per masked block up to which the 4-byte dense table is no bigger than the hash
+/// map, whose 16-byte entries fill at most 7/8 of the slots.
+const DENSE_RATIO: u64 = 4;
 
 impl BlockGrid {
     pub fn regular(
@@ -50,7 +65,7 @@ impl BlockGrid {
             rotation,
             layout: Layout::Regular,
             index: Vec::new(),
-            lookup: None,
+            lookup: Lookup::Identity,
             crs,
             length_unit,
         })
@@ -73,7 +88,11 @@ impl BlockGrid {
                 index.len()
             )));
         }
-        let mut lookup = HashMap::with_capacity(index.len());
+        let mut lookup = if parent_n / DENSE_RATIO <= index.len() as u64 {
+            Lookup::Dense(vec![ABSENT; parent_n as usize])
+        } else {
+            Lookup::Sparse(HashMap::with_capacity(index.len()))
+        };
         let mut prev: Option<u64> = None;
         for (row, &parent) in index.iter().enumerate() {
             if parent >= parent_n {
@@ -89,7 +108,13 @@ impl BlockGrid {
                 )));
             }
             prev = Some(parent);
-            lookup.insert(parent, row as u32);
+            match &mut lookup {
+                Lookup::Dense(table) => table[parent as usize] = row as u32,
+                Lookup::Sparse(map) => {
+                    map.insert(parent, row as u32);
+                }
+                Lookup::Identity => {}
+            }
         }
         Ok(Self {
             origin,
@@ -98,7 +123,7 @@ impl BlockGrid {
             rotation,
             layout: Layout::Masked,
             index,
-            lookup: Some(lookup),
+            lookup,
             crs,
             length_unit,
         })
@@ -178,8 +203,9 @@ impl BlockGrid {
         }
         let parent = self.parent_linear(ix, iy, iz);
         match &self.lookup {
-            None => Some(parent as u32),
-            Some(map) => map.get(&parent).copied(),
+            Lookup::Identity => Some(parent as u32),
+            Lookup::Dense(table) => Some(table[parent as usize]).filter(|&node| node != ABSENT),
+            Lookup::Sparse(map) => map.get(&parent).copied(),
         }
     }
 }
@@ -382,6 +408,28 @@ mod tests {
         assert_eq!(grid.node_at(0, 0, 0), Some(0));
         assert_eq!(grid.node_at(1, 0, 0), None);
         assert_eq!(grid.node_at(1, 1, 0), Some(1));
+    }
+
+    #[test]
+    fn dense_and_sparse_lookups_agree_with_the_index() {
+        for step in [1u64, 2, 9] {
+            let index: Vec<u64> = (0..6 * 5 * 4).step_by(step as usize).collect();
+            let grid = BlockGrid::masked(
+                [0.0; 3],
+                [1.0; 3],
+                [6, 5, 4],
+                [0.0; 3],
+                index.clone(),
+                None,
+                None,
+            )
+            .unwrap();
+            for parent in 0..6 * 5 * 4 {
+                let (x, y, z) = grid.ijk(parent);
+                let want = index.binary_search(&parent).ok().map(|row| row as u32);
+                assert_eq!(grid.node_at(x as i32, y as i32, z as i32), want);
+            }
+        }
     }
 
     #[test]

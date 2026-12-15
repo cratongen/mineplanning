@@ -187,6 +187,8 @@ assert dev.min_stope_clearance_m >= 10.0 - 1e-6
 - **No stored EBV column.** Pass `mp.EconomicModel` with grades and density. `mp.evaluate_economics`,
   `mp.solve_ultimate_pit`, and `mp.solve_nested_shells` compute block values on the fly. Use
   `mp.pseudoflow_max_closure` only when you already hold raw node weights.
+- **Large models.** Pass `seeds=value > 0` to `mp.build_slope_precedence`, valued at the largest revenue
+  factor (over realisations, positive in any of them). The pits are the same on a smaller graph.
 - **Keyword-only options and immutability.** Pass optional parameters by keyword as `_mineplanning.pyi`
   declares them. Result and rule objects are immutable; use `with_*` methods (such as
   `econ.with_revenue_factor(0.8)` or `pit_design.with_pinned_string(...)`) to create modified copies.

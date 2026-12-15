@@ -50,6 +50,10 @@ run = "actionlint"
 description = "criterion scale benchmarks on seeded synthetic models, one per row of the README performance table; MP_BENCH_ROUNDS sets the interleaved rounds (default 3)"
 run = "cargo bench -p mineplanning-bench --bench scale"
 
+[tasks."bench:large"]
+description = "One ultimate pit on a synthetic model of 2 m cells, with step times and peak memory; pass nx ny nz (default 800 500 130)"
+run = "cargo run --release -p mineplanning-bench --bin large_pit --"
+
 [tasks.verify]
 depends = ["lint", "lint-ci", "test"]
 

@@ -88,7 +88,8 @@ pub fn scaled_tie_threshold(weights: &[f64]) -> f64 {
     1e-9 * max_abs
 }
 
-fn validate_weights(n_nodes: usize, weights: &[f64]) -> Result<(), MineplanningError> {
+fn validate_weights(graph: &PrecedenceGraph, weights: &[f64]) -> Result<(), MineplanningError> {
+    let n_nodes = graph.n_nodes() as usize;
     if weights.len() != n_nodes {
         return Err(MineplanningError::InvalidInput(format!(
             "weights length {} does not match graph node count {n_nodes}",
@@ -102,7 +103,9 @@ fn validate_weights(n_nodes: usize, weights: &[f64]) -> Result<(), MineplanningE
             )));
         }
     }
-    Ok(())
+    // Every node of a minimal maximum closure is a positive node or above one, so coverage of the
+    // positive nodes is coverage of the answer.
+    graph.check_covers(|i| weights[i] > 0.0)
 }
 
 fn build_in_arc_idx(graph: &PrecedenceGraph) -> Vec<u32> {
@@ -135,7 +138,7 @@ impl PseudoflowWorkspace {
         tie_threshold: f64,
     ) -> Result<Self, MineplanningError> {
         let n = graph.n_nodes() as usize;
-        validate_weights(n, weights)?;
+        validate_weights(graph, weights)?;
         if graph.n_arcs() > ARC_MASK as usize {
             return Err(MineplanningError::InvalidInput(format!(
                 "pseudoflow supports at most {ARC_MASK} arcs; the graph has {}",
@@ -623,11 +626,11 @@ impl PseudoflowWorkspace {
     /// [`Self::warm_update`] with an explicit tie threshold.
     pub fn warm_update_with(
         &mut self,
-        _graph: &PrecedenceGraph,
+        graph: &PrecedenceGraph,
         new_weights: &[f64],
         tie_threshold: f64,
     ) -> Result<(), MineplanningError> {
-        validate_weights(self.n_nodes, new_weights)?;
+        validate_weights(graph, new_weights)?;
         let monotone_increasing = new_weights
             .iter()
             .zip(&self.weights)

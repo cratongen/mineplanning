@@ -1,7 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mineplanning_core::{BlockGrid, MemoryBudget, MineplanningError, SlopeSectorTable};
 use mineplanning_solver::PrecedenceGraph;
+use rayon::prelude::*;
+
+/// Fixed chunk length. Parallel sweeps split on this size, not on the thread count.
+const CHUNK: usize = 1024;
+
+/// Cone slot of an air block.
+const AIR: u32 = u32::MAX;
 
 /// Knobs for [`build_slope_precedence`]. `memory_budget_bytes` `None` uses 70% of available RAM.
 #[derive(Clone, Debug)]
@@ -23,8 +32,11 @@ struct Offset {
 }
 
 struct DomainCone {
+    code: i32,
     full: Vec<Offset>,
     reduced: Vec<Offset>,
+    /// Whether the cone holds each offset of the pool.
+    member: Vec<bool>,
 }
 
 struct Reach {
@@ -78,14 +90,28 @@ impl Reach {
 /// rock of the same domain uses the lattice template; every other block
 /// reduces its own cone against the already-built upper benches so a missing,
 /// air, or cross-domain intermediate cannot delete a needed direct arc.
+///
+/// `seeds` marks the blocks a pit may be dug for, the ones with a positive value. Only the seeds
+/// and the blocks above them in their cones then get arcs, and the graph covers no other rock
+/// (see [`PrecedenceGraph::covers`]). A minimal maximum closure lies inside that set, so the
+/// pit is the one of the whole graph.
 pub fn build_slope_precedence(
     grid: &BlockGrid,
     domain: &[i32],
     density: Option<&[f64]>,
     slopes: &SlopeSectorTable,
+    seeds: Option<&[bool]>,
     build: &PrecedenceBuild,
 ) -> Result<PrecedenceGraph, MineplanningError> {
     let n = grid.n_blocks();
+    if let Some(seeds) = seeds
+        && seeds.len() != n
+    {
+        return Err(MineplanningError::InvalidInput(format!(
+            "seeds length {} does not match the block count {n}",
+            seeds.len()
+        )));
+    }
     if domain.len() != n {
         return Err(MineplanningError::InvalidInput(format!(
             "domain length {} does not match the block count {n}",
@@ -142,27 +168,29 @@ pub fn build_slope_precedence(
         beta_min,
         azimuth0,
     )?;
-    let mut cones: BTreeMap<i32, DomainCone> = BTreeMap::new();
+    let mut cones: Vec<DomainCone> = Vec::with_capacity(used.len());
     for code in used {
         check_span(grid, slopes, code, build, azimuth0)?;
+        let mut member = Vec::with_capacity(pool.len());
+        for o in &pool {
+            let beta = slopes.inter_ramp_angle(code, o.theta, build.use_ramp_allowance)?;
+            member.push(in_cone(o, beta, grid.size[2]));
+        }
         let full: Vec<Offset> = pool
             .iter()
-            .copied()
-            .filter(|o| {
-                let beta = slopes
-                    .inter_ramp_angle(code, o.theta, build.use_ramp_allowance)
-                    .expect("domain was checked");
-                in_cone(o, beta, grid.size[2])
-            })
+            .zip(&member)
+            .filter_map(|(o, &inside)| inside.then_some(*o))
             .collect();
         let reduced = reduce_template(&full, k);
-        cones.insert(code, DomainCone { full, reduced });
+        cones.push(DomainCone {
+            code,
+            full,
+            reduced,
+            member,
+        });
     }
-
-    let budget = MemoryBudget::resolve(build.memory_budget_bytes);
-    let n_u = n as u64;
     let per_block = cones
-        .values()
+        .iter()
         .map(|c| {
             if build.reduce {
                 c.reduced.len()
@@ -172,117 +200,320 @@ pub fn build_slope_precedence(
         })
         .max()
         .unwrap_or(0) as u64;
-    let arcs_est = n_u.saturating_mul(per_block);
-    let bytes = n_u
+    let slot_of: BTreeMap<i32, u32> = (0..).zip(&cones).map(|(s, c)| (c.code, s)).collect();
+    let slot: Vec<u32> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            if is_air(density, i) {
+                AIR
+            } else {
+                slot_of[&domain[i]]
+            }
+        })
+        .collect();
+    let sweep = Sweep {
+        grid,
+        slot,
+        pool,
+        cones,
+        reduce: build.reduce,
+        k,
+    };
+
+    let covered = seeds.map(|seeds| sweep.coverage(seeds));
+    let sources = match &covered {
+        None => n,
+        Some(c) => c.par_iter().filter(|&&on| on).count(),
+    } as u64;
+    let bytes = (n as u64)
         .saturating_mul(8)
-        .saturating_add(arcs_est.saturating_mul(8));
-    budget.ensure(
+        .saturating_add(sources.saturating_mul(per_block).saturating_mul(8));
+    MemoryBudget::resolve(build.memory_budget_bytes).ensure(
         bytes,
-        "the slope cone is wider than the memory budget; lower max_bench_span or pass a larger memory_budget_bytes",
+        "the slope cone is wider than the memory budget; pass seeds, lower max_bench_span or pass a larger memory_budget_bytes",
     )?;
 
-    let mut by_bench: Vec<Vec<usize>> = vec![Vec::new(); grid.nz() as usize];
-    for node in 0..n {
-        if !is_air(density, node) {
-            let (_, _, iz) = grid.ijk_of_node(node);
-            by_bench[iz as usize].push(node);
+    let mut benches: Vec<Bench> = Vec::with_capacity(grid.nz() as usize);
+    for iz in (0..grid.nz()).rev() {
+        let bench = sweep.bench_arcs(iz, &benches, covered.as_deref());
+        benches.push(bench);
+    }
+    let lists = benches
+        .into_iter()
+        .rev()
+        .map(|b| (b.lengths, b.targets))
+        .collect();
+    // Air blocks have no arcs by definition, so the graph covers them.
+    let covered = covered.map(|mut c| {
+        for (on, &slot) in c.iter_mut().zip(&sweep.slot) {
+            *on |= slot == AIR;
+        }
+        c
+    });
+    PrecedenceGraph::from_ascending_lists(n as u32, lists, covered)
+}
+
+/// The arcs of one bench. Node ids rise with the bench, so a bench is one run of ids.
+struct Bench {
+    first: usize,
+    lengths: Vec<u32>,
+    offsets: Vec<usize>,
+    targets: Vec<u32>,
+}
+
+impl Bench {
+    fn predecessors(&self, node: u32) -> &[u32] {
+        let i = node as usize - self.first;
+        &self.targets[self.offsets[i]..self.offsets[i + 1]]
+    }
+}
+
+/// Visit marks over the box of the flattest cone. No chain of arcs inside `max_bench_span`
+/// benches leaves that box, because each arc keeps to the flattest angle.
+struct Window {
+    stamp: Vec<u32>,
+    token: u32,
+    stack: Vec<u32>,
+    half: [i32; 2],
+}
+
+impl Window {
+    fn new(pool: &[Offset], k: i32) -> Self {
+        let mx = pool.iter().map(|o| o.dix.abs()).max().unwrap_or(0);
+        let my = pool.iter().map(|o| o.diy.abs()).max().unwrap_or(0);
+        Self {
+            stamp: vec![0; (2 * mx + 1) as usize * (2 * my + 1) as usize * k as usize],
+            token: 0,
+            stack: Vec::new(),
+            half: [mx, my],
         }
     }
 
-    let mut out_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let mut stamp: Vec<u32> = vec![0; n];
-    let mut token: u32 = 0;
-    let mut dfs_stack: Vec<u32> = Vec::new();
+    fn clear(&mut self) {
+        self.token = self.token.wrapping_add(1);
+        if self.token == 0 {
+            self.stamp.fill(0);
+            self.token = 1;
+        }
+    }
 
-    for iz_idx in (0..grid.nz() as usize).rev() {
-        for &node in &by_bench[iz_idx] {
-            let code = domain[node];
-            let (ix, iy, iz) = grid.ijk_of_node(node);
-            let cone = &cones[&code];
-            if cone_is_clear(grid, domain, density, ix, iy, iz, code, &cone.full) {
-                let src = if build.reduce {
-                    &cone.reduced
+    /// Mark the cell at offset `(x, y, z)`, `z >= 1`; false when it was marked before.
+    fn mark(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let [mx, my] = self.half;
+        debug_assert!(x.abs() <= mx && y.abs() <= my && z >= 1);
+        let (w, h) = ((2 * mx + 1) as usize, (2 * my + 1) as usize);
+        let at = (x + mx) as usize + w * ((y + my) as usize + h * (z - 1) as usize);
+        let fresh = self.stamp[at] != self.token;
+        self.stamp[at] = self.token;
+        fresh
+    }
+}
+
+struct Sweep<'a> {
+    grid: &'a BlockGrid,
+    /// Index of each block's cone in `cones`, or [`AIR`].
+    slot: Vec<u32>,
+    /// Offsets of the flattest cone, in `offset_ord` order.
+    pool: Vec<Offset>,
+    cones: Vec<DomainCone>,
+    reduce: bool,
+    k: i32,
+}
+
+impl Sweep<'_> {
+    fn ijk(&self, node: usize) -> [i32; 3] {
+        let (ix, iy, iz) = self.grid.ijk_of_node(node);
+        [ix as i32, iy as i32, iz as i32]
+    }
+
+    /// The rock block at `at + (dx, dy, dz)` and its cone slot.
+    fn rock(&self, at: [i32; 3], d: [i32; 3]) -> Option<(u32, u32)> {
+        let to = self
+            .grid
+            .node_at(at[0] + d[0], at[1] + d[1], at[2] + d[2])?;
+        let slot = self.slot[to as usize];
+        (slot != AIR).then_some((to, slot))
+    }
+
+    fn bench_nodes(&self, iz: u32) -> Range<usize> {
+        let n = self.grid.n_blocks();
+        let first = |iz: u32| {
+            let (mut lo, mut hi) = (0, n);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if self.grid.ijk_of_node(mid).2 < iz {
+                    lo = mid + 1;
                 } else {
-                    &cone.full
-                };
-                let mut targets = Vec::with_capacity(src.len());
-                for o in src {
-                    if let Some(to) =
-                        grid.node_at(ix as i32 + o.dix, iy as i32 + o.diy, iz as i32 + o.diz)
-                        && !is_air(density, to as usize)
-                    {
-                        targets.push(to);
-                    }
-                }
-                out_adj[node] = targets;
-            } else {
-                let cands = contact_candidates(
-                    grid,
-                    domain,
-                    density,
-                    slopes,
-                    &cones,
-                    ix,
-                    iy,
-                    iz,
-                    code,
-                    build.use_ramp_allowance,
-                )?;
-                if build.reduce {
-                    token = token.wrapping_add(1);
-                    if token == 0 {
-                        stamp.fill(0);
-                        token = 1;
-                    }
-                    let iz_max = iz.saturating_add(build.max_bench_span);
-                    let mut targets = Vec::new();
-                    for o in &cands {
-                        let Some(to) =
-                            grid.node_at(ix as i32 + o.dix, iy as i32 + o.diy, iz as i32 + o.diz)
-                        else {
-                            continue;
-                        };
-                        if is_air(density, to as usize) || stamp[to as usize] == token {
-                            continue;
-                        }
-                        targets.push(to);
-                        stamp[to as usize] = token;
-                        dfs_stack.push(to);
-                        while let Some(curr) = dfs_stack.pop() {
-                            for &next in &out_adj[curr as usize] {
-                                let (_, _, next_iz) = grid.ijk_of_node(next as usize);
-                                if next_iz <= iz_max && stamp[next as usize] != token {
-                                    stamp[next as usize] = token;
-                                    dfs_stack.push(next);
-                                }
-                            }
-                        }
-                    }
-                    out_adj[node] = targets;
-                } else {
-                    let mut targets = Vec::with_capacity(cands.len());
-                    for o in &cands {
-                        if let Some(to) =
-                            grid.node_at(ix as i32 + o.dix, iy as i32 + o.diy, iz as i32 + o.diz)
-                            && !is_air(density, to as usize)
-                        {
-                            targets.push(to);
-                        }
-                    }
-                    out_adj[node] = targets;
+                    hi = mid;
                 }
             }
-        }
+            lo
+        };
+        first(iz)..first(iz + 1)
     }
 
-    let total_arcs: usize = out_adj.iter().map(Vec::len).sum();
-    let mut arcs: Vec<(u32, u32)> = Vec::with_capacity(total_arcs);
-    for (from, targets) in out_adj.into_iter().enumerate() {
-        for to in targets {
-            arcs.push((from as u32, to));
-        }
+    /// Whether the cone of a block sits on rock of its own domain with no contact beside it.
+    fn cone_is_clear(&self, at: [i32; 3], slot: u32) -> bool {
+        // The far end of the cone is the likeliest to leave the domain or the grid.
+        self.cones[slot as usize].full.iter().rev().all(|o| {
+            self.rock(at, [o.dix, o.diy, o.diz])
+                .is_some_and(|(_, s)| s == slot)
+        }) && ring().all(|d| self.rock(at, d).is_none_or(|(_, s)| s == slot))
     }
-    PrecedenceGraph::from_arcs(n as u32, arcs)
+
+    /// Put the blocks above `node` into `out`, nearest bench first. Returns whether the list is
+    /// already reduced: a clear cone takes its lattice template.
+    fn candidates(&self, node: usize, use_template: bool, out: &mut Vec<u32>) -> bool {
+        out.clear();
+        let slot = self.slot[node];
+        let at = self.ijk(node);
+        let cone = &self.cones[slot as usize];
+        if use_template && self.cone_is_clear(at, slot) {
+            out.extend(
+                cone.reduced
+                    .iter()
+                    .filter_map(|o| Some(self.rock(at, [o.dix, o.diy, o.diz])?.0)),
+            );
+            return true;
+        }
+        let mut touching: Vec<u32> = Vec::new();
+        for d in cone
+            .full
+            .iter()
+            .map(|o| [o.dix, o.diy, o.diz])
+            .chain(ring())
+        {
+            if let Some((_, s)) = self.rock(at, d)
+                && s != slot
+                && !touching.contains(&s)
+            {
+                touching.push(s);
+            }
+        }
+        // An arc across a contact takes the flatter of the two angles, and the flatter cone
+        // holds the steeper one, so the pair's cone is the union of both.
+        for (p, o) in self.pool.iter().enumerate() {
+            let own = cone.member[p];
+            if !own && !touching.iter().any(|&s| self.cones[s as usize].member[p]) {
+                continue;
+            }
+            if let Some((to, s)) = self.rock(at, [o.dix, o.diy, o.diz])
+                && (own || self.cones[s as usize].member[p])
+            {
+                out.push(to);
+            }
+        }
+        false
+    }
+
+    /// The seeds that are rock and every block above them.
+    fn coverage(&self, seeds: &[bool]) -> Vec<bool> {
+        let covered: Vec<AtomicBool> = seeds
+            .par_iter()
+            .zip(&self.slot)
+            .map(|(&on, &slot)| AtomicBool::new(on && slot != AIR))
+            .collect();
+        for iz in 0..self.grid.nz() {
+            // Arcs climb, so this bench is final once the benches below it are done.
+            self.bench_nodes(iz)
+                .into_par_iter()
+                .with_min_len(CHUNK)
+                .for_each_init(Vec::new, |out, node| {
+                    if covered[node].load(Ordering::Relaxed) {
+                        self.candidates(node, true, out);
+                        for &to in out.iter() {
+                            covered[to as usize].store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+        }
+        covered.into_iter().map(AtomicBool::into_inner).collect()
+    }
+
+    /// Arcs of bench `iz`. `above` holds the benches over it, top bench first.
+    fn bench_arcs(&self, iz: u32, above: &[Bench], covered: Option<&[bool]>) -> Bench {
+        let nodes = self.bench_nodes(iz);
+        let first = nodes.start;
+        let parts: Vec<(Vec<u32>, Vec<u32>)> = nodes
+            .clone()
+            .into_par_iter()
+            .step_by(CHUNK)
+            .map_init(
+                || (Window::new(&self.pool, self.k), Vec::new()),
+                |(window, cands), start| {
+                    let (mut lengths, mut targets) = (Vec::with_capacity(CHUNK), Vec::new());
+                    for node in start..(start + CHUNK).min(nodes.end) {
+                        let from = targets.len();
+                        if self.slot[node] != AIR && covered.is_none_or(|c| c[node]) {
+                            let reduced = self.candidates(node, self.reduce, cands);
+                            if self.reduce && !reduced {
+                                self.drop_implied(node, cands, above, window);
+                            }
+                            targets.extend_from_slice(cands);
+                            targets[from..].sort_unstable();
+                        }
+                        lengths.push((targets.len() - from) as u32);
+                    }
+                    (lengths, targets)
+                },
+            )
+            .collect();
+        let mut bench = Bench {
+            first,
+            lengths: Vec::with_capacity(nodes.len()),
+            offsets: Vec::with_capacity(nodes.len() + 1),
+            targets: Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum()),
+        };
+        bench.offsets.push(0);
+        for (lengths, targets) in parts {
+            for &len in &lengths {
+                bench
+                    .offsets
+                    .push(bench.offsets[bench.offsets.len() - 1] + len as usize);
+            }
+            bench.lengths.extend(lengths);
+            bench.targets.extend(targets);
+        }
+        bench
+    }
+
+    /// Drop each candidate that an earlier one already reaches through the benches above.
+    fn drop_implied(
+        &self,
+        node: usize,
+        cands: &mut Vec<u32>,
+        above: &[Bench],
+        window: &mut Window,
+    ) {
+        window.clear();
+        let at = self.ijk(node);
+        let top = self.grid.nz() as i32 - 1;
+        let offset = |to: u32| {
+            let [x, y, z] = self.ijk(to as usize);
+            [x - at[0], y - at[1], z - at[2]]
+        };
+        cands.retain(|&to| {
+            let [x, y, z] = offset(to);
+            if !window.mark(x, y, z) {
+                return false;
+            }
+            window.stack.push(to);
+            while let Some(curr) = window.stack.pop() {
+                let z = self.ijk(curr as usize)[2];
+                for &next in above[(top - z) as usize].predecessors(curr) {
+                    let [x, y, z] = offset(next);
+                    // Predecessors are sorted, so the rest lie on this bench or higher.
+                    if z > self.k {
+                        break;
+                    }
+                    if window.mark(x, y, z) {
+                        window.stack.push(next);
+                    }
+                }
+            }
+            true
+        });
+    }
 }
 
 fn is_air(density: Option<&[f64]>, node: usize) -> bool {
@@ -297,104 +528,10 @@ fn is_air(density: Option<&[f64]>, node: usize) -> bool {
 
 /// The 8 neighbours one bench up. They only detect a nearby domain contact, which a steep cone
 /// can miss; whether an arc exists is decided by [`in_cone`] alone.
-fn ring(ix: u32, iy: u32, iz: u32) -> impl Iterator<Item = (i32, i32, i32)> {
+fn ring() -> impl Iterator<Item = [i32; 3]> {
     (-1..=1)
-        .flat_map(|dx| (-1..=1).map(move |dy| (dx, dy)))
-        .filter(|&d| d != (0, 0))
-        .map(move |(dx, dy)| (ix as i32 + dx, iy as i32 + dy, iz as i32 + 1))
-}
-
-fn cone_is_clear(
-    grid: &BlockGrid,
-    domain: &[i32],
-    density: Option<&[f64]>,
-    ix: u32,
-    iy: u32,
-    iz: u32,
-    code: i32,
-    full: &[Offset],
-) -> bool {
-    for o in full {
-        let Some(to) = grid.node_at(ix as i32 + o.dix, iy as i32 + o.diy, iz as i32 + o.diz) else {
-            return false;
-        };
-        if is_air(density, to as usize) || domain[to as usize] != code {
-            return false;
-        }
-    }
-    ring(ix, iy, iz).all(|(x, y, z)| {
-        grid.node_at(x, y, z)
-            .is_none_or(|to| is_air(density, to as usize) || domain[to as usize] == code)
-    })
-}
-
-fn contact_candidates(
-    grid: &BlockGrid,
-    domain: &[i32],
-    density: Option<&[f64]>,
-    slopes: &SlopeSectorTable,
-    cones: &BTreeMap<i32, DomainCone>,
-    ix: u32,
-    iy: u32,
-    iz: u32,
-    code: i32,
-    use_ramp: bool,
-) -> Result<Vec<Offset>, MineplanningError> {
-    let dz = grid.size[2];
-    let mut touching = BTreeSet::new();
-    let own = cones[&code]
-        .full
-        .iter()
-        .map(|o| (ix as i32 + o.dix, iy as i32 + o.diy, iz as i32 + o.diz));
-    for (x, y, z) in own.chain(ring(ix, iy, iz)) {
-        let Some(to) = grid.node_at(x, y, z) else {
-            continue;
-        };
-        if is_air(density, to as usize) {
-            continue;
-        }
-        let other = domain[to as usize];
-        if other != code {
-            touching.insert(other);
-        }
-    }
-    if touching.is_empty() {
-        let mut cands = Vec::new();
-        for o in &cones[&code].full {
-            if grid
-                .node_at(ix as i32 + o.dix, iy as i32 + o.diy, iz as i32 + o.diz)
-                .is_some_and(|to| !is_air(density, to as usize))
-            {
-                cands.push(*o);
-            }
-        }
-        return Ok(cands);
-    }
-
-    let mut seen = BTreeSet::new();
-    let mut cands = Vec::new();
-    for dom in std::iter::once(code).chain(touching) {
-        for o in &cones[&dom].full {
-            if !seen.insert((o.dix, o.diy, o.diz)) {
-                continue;
-            }
-            let Some(to) = grid.node_at(ix as i32 + o.dix, iy as i32 + o.diy, iz as i32 + o.diz)
-            else {
-                continue;
-            };
-            if is_air(density, to as usize) {
-                continue;
-            }
-            let other = domain[to as usize];
-            let beta_i = slopes.inter_ramp_angle(code, o.theta, use_ramp)?;
-            let beta_j = slopes.inter_ramp_angle(other, o.theta, use_ramp)?;
-            if in_cone(o, beta_i.min(beta_j), dz) {
-                cands.push(*o);
-            }
-        }
-    }
-    cands.sort_by(offset_ord);
-    Ok(cands)
+        .flat_map(|dx| (-1..=1).map(move |dy| [dx, dy, 1]))
+        .filter(|&d| d != [0, 0, 1])
 }
 
 /// Grid azimuth in degrees. Wall azimuths are world azimuths, so a grid turned
@@ -620,9 +757,10 @@ mod tests {
             memory_budget_bytes: None,
         };
         let dense =
-            build_slope_precedence(&grid, &domain, Some(&density), &slopes, &build).unwrap();
+            build_slope_precedence(&grid, &domain, Some(&density), &slopes, None, &build).unwrap();
         build.reduce = true;
-        let red = build_slope_precedence(&grid, &domain, Some(&density), &slopes, &build).unwrap();
+        let red =
+            build_slope_precedence(&grid, &domain, Some(&density), &slopes, None, &build).unwrap();
         closures_match(&dense, &red);
     }
 
@@ -653,9 +791,10 @@ mod tests {
             memory_budget_bytes: None,
         };
         let dense =
-            build_slope_precedence(&grid, &domain, Some(&density), &slopes, &build).unwrap();
+            build_slope_precedence(&grid, &domain, Some(&density), &slopes, None, &build).unwrap();
         build.reduce = true;
-        let red = build_slope_precedence(&grid, &domain, Some(&density), &slopes, &build).unwrap();
+        let red =
+            build_slope_precedence(&grid, &domain, Some(&density), &slopes, None, &build).unwrap();
         closures_match(&dense, &red);
     }
 
@@ -686,6 +825,7 @@ mod tests {
             &domain,
             None,
             &slopes,
+            None,
             &PrecedenceBuild {
                 max_bench_span: 2,
                 use_ramp_allowance: true,

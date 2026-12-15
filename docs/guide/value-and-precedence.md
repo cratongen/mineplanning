@@ -41,6 +41,14 @@ degree table angle gives 58.0 degrees along the grid axes and 59.5 degrees along
 the diagonals. Shorter spans give steeper walls. A span that never reaches the
 next block sideways raises `InvalidInput` with the smallest span that does.
 
+On a large model, pass `seeds`, the blocks with a positive value. Only those blocks and the
+blocks above them in their cones get arcs. An ultimate pit never leaves that set, so the
+pit is the same and the graph is smaller. The graph keeps one node per block, so
+masks and shells line up with the model as before. Take the seeds at the largest
+revenue factor you will solve. Over grade realisations, take the blocks that are positive
+in any of them. If a block outside the set turns out to have a positive value, the
+solver raises `InvalidInput`. It never mines a block whose overburden it does not know.
+
 A grid turned about the vertical adds its azimuth to the wall azimuths, so the
 table stays in world azimuths. A grid with dip or rake raises `InvalidInput`.
 

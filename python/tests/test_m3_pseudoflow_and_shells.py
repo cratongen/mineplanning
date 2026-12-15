@@ -478,6 +478,70 @@ def test_realisation_pits_probability_shells_and_shell_risk():
         mp.solve_realisation_pits(model, graph, econ, grades={"cu": bad_cu})
 
 
+@pytest.mark.parametrize("layout", ["regular", "masked"])
+def test_graph_of_the_positive_blocks_gives_the_same_pits(layout):
+    nx, ny, nz = 26, 24, 12
+    n = nx * ny * nz
+    rng = np.random.default_rng(20261215)
+    ix, iy, iz = np.arange(n) % nx, np.arange(n) // nx % ny, np.arange(n) // (nx * ny)
+    lens = np.abs(iz - (2 + 0.25 * ix)) + 0.4 * np.abs(iy - 12) < 2.5
+    columns = {
+        "density": np.where(iz > 9 + np.sin(ix / 4.0), 0.0, 2.7),
+        "cu": np.where(lens, rng.lognormal(0.3, 0.6, n), 0.0),
+        "domain": 1 + (ix + iz) // 9 % 3,
+    }
+    extra = {}
+    if layout == "masked":
+        keep = np.flatnonzero((columns["density"] > 0) & (rng.random(n) > 0.02))
+        columns = {name: values[keep] for name, values in columns.items()}
+        extra = {"layout": "masked", "index": keep}
+    model = Blocks((nx, ny, nz), columns=columns, **extra)
+    slopes = mp.SlopeSectorTable([row(1, 0.0, 57.0), row(2, 0.0, 38.0), row(3, 0.0, 45.0)])
+    econ = multi_dest_economics()
+    factors = [0.4, 0.7, 1.0]
+    value = mp.evaluate_economics(model, econ).value
+    whole = mp.build_slope_precedence(model, slopes)
+    part = mp.build_slope_precedence(model, slopes, seeds=value > 0)
+    assert part.n_nodes == whole.n_nodes and part.n_arcs < whole.n_arcs
+    air = columns["density"] == 0.0
+    assert np.array_equal(part.covered, whole.closure_of(value > 0) | air)
+    assert whole.covered.all() and not part.covered.all()
+    kept = part.covered[whole.arcs[:, 0]]
+    assert np.array_equal(part.arcs, whole.arcs[kept])
+
+    pit = mp.solve_ultimate_pit(model, whole, econ)
+    assert 0 < pit.mask.sum() < part.covered.sum()
+    assert np.array_equal(mp.solve_ultimate_pit(model, part, econ).mask, pit.mask)
+    shells, again = (mp.solve_nested_shells(model, g, econ, revenue_factors=factors) for g in (whole, part))
+    assert np.array_equal(shells.shell_of_block, again.shell_of_block)
+    rules = mp.PushbackRules(num_phases=2, min_mining_width_m=20.0, min_pushback_width_m=20.0)
+    phases = [mp.select_pushbacks(model, g, econ, rules, shells=shells).phase_of_block for g in (whole, part)]
+    assert np.array_equal(*phases)
+
+    # A block the graph does not cover must never be mined without its overburden.
+    outside = np.flatnonzero(~part.covered)[0]
+    weights = value.copy()
+    weights[outside] = 1.0
+    mask = np.zeros(part.n_nodes, dtype=bool)
+    mask[outside] = True
+    times = np.where(mask, 1.0, np.nan)
+    one = mp.build_slope_precedence(model, slopes, seeds=np.arange(len(value)) == value.argmax())
+    for call in (
+        lambda: mp.pseudoflow_max_closure(part, weights),
+        lambda: mp.solve_ultimate_pit(model, one, econ),
+        lambda: mp.solve_nested_shells(model, one, econ, revenue_factors=factors),
+        lambda: mp.select_pushbacks(model, part, econ, rules, extraction_time=times),
+        lambda: part.closure_of(mask),
+        lambda: part.is_closed(mask),
+        lambda: part.predecessors_of(int(outside)),
+    ):
+        with pytest.raises(mp.InvalidInput, match="outside the closure of the seeds"):
+            call()
+    assert pickle.loads(pickle.dumps(part)) == part != whole
+    with pytest.raises(mp.InvalidInput, match="seeds must be boolean"):
+        mp.build_slope_precedence(model, slopes, seeds=value)
+
+
 def test_expected_value_reads_columns_shared_by_every_realisation_block_by_block():
     nx, ny, nz = 6, 5, 4
     n, n_real = nx * ny * nz, 4

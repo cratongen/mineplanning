@@ -284,6 +284,7 @@ fn ordering(
             }
         }
     }
+    graph.check_covers(|b| key[b].is_some())?;
     for b in 0..n {
         let Some(kb) = key[b] else { continue };
         for &p in graph.predecessors(b as u32) {

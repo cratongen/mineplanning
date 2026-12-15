@@ -803,6 +803,7 @@ def build_slope_precedence(
     domain: Any = "domain",
     max_bench_span: int = 8,
     density: Any = "density",
+    seeds: Any = None,
     use_ramp_allowance: bool = True,
     reduce: bool = True,
     memory_budget_bytes: int | None = None,
@@ -826,6 +827,13 @@ def build_slope_precedence(
     density
         Column name, array, or None. Zero or NaN marks air: air blocks get no
         arcs and no block depends on them.
+    seeds
+        Column name or boolean array of the blocks with a positive value, or None for every
+        block. Only the seeds and the blocks above them in their cones get arcs. An ultimate
+        pit never leaves that set, so it is the same pit on a smaller graph. Take the seeds
+        at the largest revenue factor you solve, and over realisations take the blocks that
+        are positive in any of them. A solver raises ``InvalidInput`` when a block with a
+        positive value is outside the set.
     use_ramp_allowance
         Use each row's flatter ramp allowance angle where it has one.
     reduce
@@ -836,11 +844,22 @@ def build_slope_precedence(
     Returns
     -------
     PrecedenceGraph
-        Checked acyclic with Tarjan's strongly connected components.
+        One node per block of ``model``, with or without ``seeds``. Every arc climbs, so the
+        graph has no cycle. ``covered`` marks the blocks whose arcs it holds.
+
+    Examples
+    --------
+    >>> value = mp.evaluate_economics(model, econ).value  # doctest: +SKIP
+    >>> graph = mp.build_slope_precedence(model, slopes, seeds=value > 0)  # doctest: +SKIP
     """
     m = read_model(model)
     dom = codes(column(m, domain, "domain"), "domain")
     rho = None if density is None else floats(column(m, density, "density"), "density")
+    if seeds is not None:
+        seeds = column(m, seeds, "seeds")
+        if seeds.dtype.kind != "b":
+            raise InvalidInput(f"seeds must be boolean; got dtype {seeds.dtype}")
+        seeds = np.ascontiguousarray(seeds)
     if isinstance(max_bench_span, bool) or int(max_bench_span) != max_bench_span:
         raise InvalidInput(f"max_bench_span must be an integer; got {max_bench_span!r}")
     if not 1 <= max_bench_span <= np.iinfo(np.int32).max:
@@ -852,6 +871,7 @@ def build_slope_precedence(
         slopes,
         dom,
         rho,
+        seeds,
         int(max_bench_span),
         bool(use_ramp_allowance),
         bool(reduce),

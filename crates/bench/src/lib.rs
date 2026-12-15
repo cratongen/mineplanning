@@ -42,6 +42,17 @@ pub struct Workload {
     pub run: Box<dyn Fn() -> usize>,
 }
 
+/// Trimmed output of a PowerShell command, or `None` where it cannot run.
+pub fn powershell(command: &str) -> Option<String> {
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", command])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 fn fail<T>(message: String) -> Res<T> {
     Err(MineplanningError::InvalidInput(format!(
         "benchmark check failed: {message}"
@@ -97,7 +108,7 @@ pub fn precedence(nx: u32, ny: u32, nz: u32) -> Res<Workload> {
     let n = g.n_blocks();
     let domain = vec![1; n];
     let slopes = eight_sector_slopes()?;
-    let graph = build_slope_precedence(&g, &domain, None, &slopes, &build(8))?;
+    let graph = build_slope_precedence(&g, &domain, None, &slopes, None, &build(8))?;
     if graph.n_nodes() as usize != n || graph.n_arcs() == 0 {
         return fail(format!(
             "precedence has {} nodes for {n} blocks",
@@ -110,14 +121,15 @@ pub fn precedence(nx: u32, ny: u32, nz: u32) -> Res<Workload> {
         dataset: format!("{nx} x {ny} x {nz} blocks, 8 sectors, max_bench_span 8"),
         summary,
         run: Box::new(move || {
-            build_slope_precedence(&g, &domain, None, &slopes, &build(8))
+            build_slope_precedence(&g, &domain, None, &slopes, None, &build(8))
                 .unwrap()
                 .n_arcs()
         }),
     })
 }
 
-fn copper_econ() -> Res<EconomicModel> {
+/// Waste, leach and mill destinations on a copper grade in percent.
+pub fn copper_econ() -> Res<EconomicModel> {
     let cu = |name: &str, recovery: f64, processing: f64| {
         Destination::new(
             name.into(),
@@ -176,7 +188,14 @@ pub fn pit_model(nx: u32, ny: u32, nz: u32) -> Res<PitModel> {
             0.5 * (0.5 + u[node]) * (-0.5 * (dx * dx + dy * dy)).exp() * (1.0 + depth)
         })
         .collect();
-    let graph = build_slope_precedence(&g, &vec![1; n], None, &eight_sector_slopes()?, &build(8))?;
+    let graph = build_slope_precedence(
+        &g,
+        &vec![1; n],
+        None,
+        &eight_sector_slopes()?,
+        None,
+        &build(8),
+    )?;
     Ok(PitModel {
         grid: g,
         density: vec![2.75; n],
@@ -941,12 +960,13 @@ mod tests {
         let g = grid([0.0; 3], [10.0; 3], [14, 14, 5]).unwrap();
         let n = g.n_blocks();
         let slopes = eight_sector_slopes().unwrap();
-        let reduced = build_slope_precedence(&g, &vec![1; n], None, &slopes, &build(8)).unwrap();
+        let reduced =
+            build_slope_precedence(&g, &vec![1; n], None, &slopes, None, &build(8)).unwrap();
         let full = PrecedenceBuild {
             reduce: false,
             ..build(8)
         };
-        let full = build_slope_precedence(&g, &vec![1; n], None, &slopes, &full).unwrap();
+        let full = build_slope_precedence(&g, &vec![1; n], None, &slopes, None, &full).unwrap();
         assert!(reduced.n_arcs() < full.n_arcs());
         for node in (0..n).step_by(7) {
             let mut mask = vec![false; n];

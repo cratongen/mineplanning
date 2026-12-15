@@ -139,6 +139,7 @@ def build_slope_precedence(
     domain: NDArray[np.int32] | NDArray[np.uint32] | str = "domain",
     max_bench_span: int = 8,
     density: NDArray[np.float64] | str | None = "density",
+    seeds: NDArray[np.bool_] | str | None = None,
     use_ramp_allowance: bool = True,
     memory_budget_bytes: int | None = None,
 ) -> PrecedenceGraph: ...
@@ -269,7 +270,7 @@ For a block grid with spacing $(\Delta x, \Delta y, \Delta z)$ and maximum verti
 
 ### 3.4 Tarjan Strongly Connected Components Cycle Check
 
-Every `PrecedenceGraph` runs Tarjan's iterative strongly connected components algorithm upon construction (to avoid stack overflow on deep graphs):
+The slope-cone builder only writes arcs that climb, which rules out cycles, and it checks that order. Every other `PrecedenceGraph` runs Tarjan's iterative strongly connected components algorithm upon construction (to avoid stack overflow on deep graphs):
 - Maintain `index: Vec<u32>`, `lowlink: Vec<u32>`, `on_stack: Vec<bool>`, an explicit DFS call stack `Vec<(u32, usize)>`, and the component stack `Vec<u32>`.
 - Because all slope-cone arcs strictly satisfy $i_z(i) < i_z(j)$, any valid slope precedence graph is a DAG. If a user-supplied custom arc array contains a cycle (an SCC with $> 1$ node or a self-loop $i \to i$), construction immediately returns `MineplanningError::PrecedenceCycle` listing the cycle nodes.
 - **Complexity**: $O(V + E)$ time and $O(V)$ auxiliary memory.

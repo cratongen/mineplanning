@@ -3,6 +3,7 @@
 The deposit is a 24 x 24 x 10 grid of 10 m blocks routed across waste, leach,
 and mill destinations. Warm-started pseudoflow evaluates 13 revenue factors
 from 0.40 to 1.30 and checks the mass and metal balance across the shell slices.
+A second graph, built only for the blocks with a positive value, gives the same shells.
 The last part values every block over 16 grade realisations, each sent to its best
 destination realisation by realisation, and solves the expected-value pit and shells. It then
 solves one pit per realisation, draws probability shells from the mining probability of each
@@ -99,6 +100,16 @@ for k, s in enumerate(shells.shells):
     assert np.isclose(s.total_value, val.value[s.mask].sum(), rtol=1e-11)
     if k + 1 < len(rfs):
         assert np.all(s.mask <= shells.shells[k + 1].mask)
+
+# Blocks that are worthless at the largest factor only enter a pit as overburden, so a graph of
+# the positive blocks and their cones gives the same shells.
+top_value = mp.evaluate_economics(model, econ, revenue_factor=float(rfs[-1])).value
+small = mp.build_slope_precedence(model, slopes, max_bench_span=4, seeds=top_value > 0)
+small_shells = mp.solve_nested_shells(model, small, econ, revenue_factors=rfs)
+print(
+    f"graph of the {(top_value > 0).sum()} positive blocks: {small.n_arcs} of {graph.n_arcs} arcs, same shells"
+)
+assert np.array_equal(small_shells.shell_of_block, shells.shell_of_block)
 
 largest = shells.shells[-1]
 val_top = mp.evaluate_economics(model, econ, revenue_factor=float(rfs[-1]))
