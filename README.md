@@ -374,25 +374,22 @@ round. Rounds interleave the workloads, and `MP_BENCH_ROUNDS` sets their count (
 3). The `mineplanning` column gives the median of the round medians and, in brackets,
 the lowest and highest round median.
 
-Test machine and run (2026-12-14): Intel Core Ultra 9 275HX (24 cores, hybrid
+Test machine and run (2026-12-15): Intel Core Ultra 9 275HX (24 cores, hybrid
 performance and efficiency cores), 128 GB RAM, Windows 11 Business 10.0.26200, Rust
 1.97.1 (`x86_64-pc-windows-gnullvm`), `cargo bench` release profile, 3 rounds,
-`RAYON_NUM_THREADS` unset. CPU load, sampled every 60 s during the run
-(`Win32_Processor.LoadPercentage`), had a median of 19 % and ranged from 0 to 79 %;
-desktop applications and another build ran beside the benchmark. The single-threaded
-precedence build took 87.5 s in round 1 and 36.7 s to 39.4 s in rounds 2 and 3; the
-cause of that spread is not measured. No external baseline was run, and the MineLib
-instances are not measured.
+`RAYON_NUM_THREADS` unset. No other job was started on the machine; the CPU load during
+the run was not recorded. No external baseline was run, and the MineLib instances are not
+measured.
 
 | Workload | Dataset | `mineplanning` | External baseline |
 | --- | --- | --- | --- |
-| Slope-cone transitive reduction (M1) | $400 \times 400 \times 60$ blocks ($9.6 \times 10^6$), 8 sectors, `max_bench_span` 8; 84,677,036 arcs | 39.4 s [36.7 s to 87.5 s] | not measured |
-| Ultimate pit pseudoflow solve (M3) | $200 \times 200 \times 25$ synthetic copper model ($10^6$ blocks, 8,582,496 arcs), `race` rule; MineLib `zuck_small` / `marvin` not measured | 0.76 s [0.71 s to 1.08 s] | not measured |
-| Warm-started nested shells, 48 factors (M3) | the same $10^6$-block model, revenue factors 0.300 to 1.475 | 16.0 s [11.3 s to 16.0 s] | not measured |
-| Section-DP stope generation + clique selection (M2/M4) | 20 levels $\times$ 50 sections, 30 cells across a vein dipping 76 degrees: 3,720 candidates, 263,624 pillar conflicts, exact MIP | 9.9 s [9.7 s to 24.2 s] | not measured |
-| 3D graded Dubins decline layout (M6) | 15-level vein, 86 selected stopes on 8 levels as keep-out solids | 0.43 s [0.42 s to 1.01 s] | not measured |
-| Parametric pit design with spiral ramp (M7) | 30-bench cone shell ($122 \times 122 \times 30$ blocks), 20 m ramp at 10 %, 2 switchbacks | 8.2 s [7.9 s to 8.5 s] | not measured |
-| 2D limit-equilibrium search + Monte Carlo PoF (M8) | 6-bench pit, 8 wall sectors, one section each, 4,000 trial surfaces per section, 1,000 to 4,000 Monte Carlo trials | 11.4 s [11.0 s to 11.6 s] | not measured |
+| Slope-cone transitive reduction (M1) | $400 \times 400 \times 60$ blocks ($9.6 \times 10^6$), 8 sectors, `max_bench_span` 8; 84,677,036 arcs | 39.8 s [35.3 s to 42.3 s] | not measured |
+| Ultimate pit pseudoflow solve (M3) | $200 \times 200 \times 25$ synthetic copper model ($10^6$ blocks, 8,582,496 arcs), `race` rule; MineLib `zuck_small` / `marvin` not measured | 0.69 s [0.54 s to 0.77 s] | not measured |
+| Warm-started nested shells, 48 factors (M3) | the same $10^6$-block model, revenue factors 0.300 to 1.475 | 11.4 s [7.9 s to 11.6 s] | not measured |
+| Section-DP stope generation + clique selection (M2/M4) | 20 levels $\times$ 50 sections, 30 cells across a vein dipping 76 degrees: 3,720 candidates, 263,624 pillar conflicts, exact MIP | 9.6 s [9.0 s to 9.7 s] | not measured |
+| 3D graded Dubins decline layout (M6) | 15-level vein, 85 selected stopes on 8 levels as keep-out solids | 0.38 s [0.38 s to 0.43 s] | not measured |
+| Parametric pit design with spiral ramp (M7) | 30-bench cone shell ($122 \times 122 \times 30$ blocks), 20 m ramp at 10 %, 2 switchbacks | 8.3 s [8.3 s to 8.8 s] | not measured |
+| 2D limit-equilibrium search + Monte Carlo PoF (M8) | 6-bench pit, 8 wall sectors, one section each, 4,000 trial surfaces per section, 1,000 to 4,000 Monte Carlo trials | 10.7 s [10.6 s to 11.7 s] | not measured |
 
 CVaR stope selection with `method="coupled"` against `method="benders"` (M4): the same
 bench, filtered with `mise run bench cvar`. Each case takes the viable candidates and
@@ -400,15 +397,14 @@ pillar conflicts of the vein above and values them in $S$ seeded scenarios, the 
 value times a lognormal factor (log-sigma 0.3) shared by the candidates that start in the
 same 10-section window. Both methods solve `lambda_ev` 0.5 and `alpha` 0.1 to an exact MIP
 (`rel_gap` 0, `abs_gap` $10^{-6}$), and the build step checks that both reach status
-`optimal` and the same objective. Run on 2026-12-14 on the machine above, 5 rounds
-(`MP_BENCH_ROUNDS=5`), the two methods side by side in every round. CPU load, sampled every
-15 s, had a median of 10 % and ranged from 0 to 88 %; other processes were not stopped.
+`optimal` and the same objective. Same run as above, 3 rounds, the two methods side by side
+in every round.
 
 | Candidates $\times$ scenarios ($M S$) | Coupled MIP | Benders cuts |
 | --- | --- | --- |
-| 636 $\times$ 50 (31,800), 6 levels $\times$ 30 sections | 46.8 ms [44.3 ms to 82.6 ms] | 138.8 ms [135.6 ms to 266.3 ms] |
-| 1,488 $\times$ 100 (148,800), 8 levels $\times$ 50 sections | 356.6 ms [355.1 ms to 433.2 ms] | 123.0 ms [121.1 ms to 145.5 ms] |
-| 3,720 $\times$ 200 (744,000), 20 levels $\times$ 50 sections | 10.66 s [9.88 s to 11.07 s] | 2.87 s [2.58 s to 3.12 s] |
+| 636 $\times$ 50 (31,800), 6 levels $\times$ 30 sections | 36.5 ms [32.7 ms to 42.6 ms] | 84.9 ms [81.0 ms to 113.1 ms] |
+| 1,488 $\times$ 100 (148,800), 8 levels $\times$ 50 sections | 199.8 ms [169.3 ms to 216.3 ms] | 125.6 ms [83.7 ms to 133.1 ms] |
+| 3,720 $\times$ 200 (744,000), 20 levels $\times$ 50 sections | 1.73 s [1.57 s to 1.75 s] | 0.71 s [0.68 s to 0.87 s] |
 
 On this workload the switch-over lies between 31,800 and 148,800 candidate-scenario pairs:
 the coupled MIP wins the smallest case and Benders the two larger ones. The limiter of each
