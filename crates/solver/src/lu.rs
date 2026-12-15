@@ -232,7 +232,6 @@ impl BasisFactor {
     }
 
     /// Non-zeros of the elimination etas, the update etas, and `U` (diagonal included).
-    #[cfg(test)]
     pub(crate) fn nnz(&self) -> usize {
         self.l.iter().map(|e| e.entries.len()).sum::<usize>()
             + self.r.iter().map(|e| e.entries.len()).sum::<usize>()

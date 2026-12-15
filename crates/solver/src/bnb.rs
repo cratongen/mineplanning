@@ -33,6 +33,7 @@ use mineplanning_core::MineplanningError;
 use serde::{Deserialize, Serialize};
 
 use crate::simplex::{Basis, LpModel, LpSettings, LpStatus, Sense, SimplexSolver, VarStatus};
+use crate::stats::{self, Counter};
 
 /// A linear programme in which some columns must take integer values.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1034,7 +1035,7 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
     }
     let sol = ctx
         .simplex
-        .solve_with(ctx.lp, Some((&lo, &up)), node.basis.as_ref())?;
+        .solve_node(ctx.lp, Some((&lo, &up)), node.basis.as_ref())?;
     let mut iterations = sol.iterations as u64;
     let outcome = |o| {
         Ok(Eval {
@@ -1074,7 +1075,7 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
         }
         let fixed = ctx
             .simplex
-            .solve_with(ctx.lp, Some((&flo, &fup)), sol.basis.as_ref())?;
+            .solve_node(ctx.lp, Some((&flo, &fup)), sol.basis.as_ref())?;
         iterations += fixed.iterations as u64;
         if fixed.status == LpStatus::Optimal {
             candidates.push(fixed.x);
@@ -1130,7 +1131,7 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
             }
             let child = ctx
                 .strong
-                .solve_with(ctx.lp, Some((&clo, &cup)), sol.basis.as_ref())?;
+                .solve_node(ctx.lp, Some((&clo, &cup)), sol.basis.as_ref())?;
             iterations += child.iterations as u64;
             let dist = if d == 0 { v - v.floor() } else { v.ceil() - v };
             *gain = match child.status {
@@ -1203,6 +1204,43 @@ impl BranchAndBoundSolver {
         model: &MipModel,
         start: Option<&[f64]>,
     ) -> Result<MipSolution, MineplanningError> {
+        let lp = model.lp();
+        let nonzeros = (0..lp.num_cols()).map(|j| lp.column(j).len()).sum();
+        stats::begin(lp.num_rows(), lp.num_cols(), nonzeros);
+        stats::set(Counter::PresolvedRows, 0);
+        stats::set(Counter::PresolvedCols, 0);
+        let before = [Counter::MipNodes, Counter::MipIncumbents].map(stats::get);
+        let out = self.search(model, start);
+        stats::add(Counter::MipSolves, 1);
+        if let Ok(sol) = &out {
+            stats::add(Counter::MipNs, (sol.report.solve_time_s * 1e9) as u64);
+            stats::record(|| stats::SolveLog {
+                kind: "mip",
+                rows: lp.num_rows(),
+                cols: lp.num_cols(),
+                nonzeros,
+                integers: (0..lp.num_cols()).filter(|&j| model.is_integer(j)).count(),
+                presolved_rows: stats::get(Counter::PresolvedRows) as usize,
+                presolved_cols: stats::get(Counter::PresolvedCols) as usize,
+                warm_start: start.is_some(),
+                iterations: sol.report.lp_iterations,
+                refactorizations: 0,
+                nodes: sol.report.nodes_explored,
+                incumbents: stats::get(Counter::MipIncumbents) - before[1],
+                last_incumbent_node: stats::get(Counter::MipIncumbentNode)
+                    .saturating_sub(before[0]),
+                seconds: sol.report.solve_time_s,
+                status: sol.report.status.as_str(),
+            });
+        }
+        out
+    }
+
+    fn search(
+        &self,
+        model: &MipModel,
+        start: Option<&[f64]>,
+    ) -> Result<MipSolution, MineplanningError> {
         let st = self.settings;
         st.validate()?;
         let clock = Instant::now();
@@ -1217,6 +1255,8 @@ impl BranchAndBoundSolver {
                 let score = to_score * orig.objective_value(&x);
                 if inc.as_ref().is_none_or(|(best, _)| score > *best) {
                     *inc = Some((score, x));
+                    stats::add(Counter::MipIncumbents, 1);
+                    stats::set(Counter::MipIncumbentNode, stats::get(Counter::MipNodes));
                 }
             }
         };
@@ -1299,6 +1339,8 @@ impl BranchAndBoundSolver {
             return Ok(finish(status, incumbent, f64::NEG_INFINITY, 0, 0));
         }
         let mip = &pre.mip;
+        stats::set(Counter::PresolvedRows, mip.num_rows() as u64);
+        stats::set(Counter::PresolvedCols, mip.num_cols() as u64);
         let mut wlp = mip.lp().clone();
         let n = wlp.num_cols();
         let simplex = SimplexSolver::new(st.lp);
@@ -1319,7 +1361,7 @@ impl BranchAndBoundSolver {
             let mut seen = HashSet::new();
             let mut seen_odd = HashSet::new();
             for _ in 0..CUT_ROUNDS {
-                let sol = simplex.solve_with(&wlp, None, root_basis.as_ref())?;
+                let sol = simplex.solve_node(&wlp, None, root_basis.as_ref())?;
                 lp_iters += sol.iterations as u64;
                 if sol.status != LpStatus::Optimal {
                     root_basis = None;
@@ -1437,6 +1479,7 @@ impl BranchAndBoundSolver {
                 continue;
             }
             let evals = evaluate(&ctx, &pc, &batch, threads)?;
+            stats::add(Counter::MipNodes, batch.len() as u64);
             for (node, ev) in batch.into_iter().zip(evals) {
                 nodes += 1;
                 lp_iters += ev.iterations;

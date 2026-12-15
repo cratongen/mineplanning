@@ -18,10 +18,13 @@
 //! active bound of row `i`, and `reduced_costs[j] = c_j - sum_i A_ij row_duals[i]` is the
 //! rate per unit increase of column `j` while it sits at a bound.
 
+use std::time::Instant;
+
 use mineplanning_core::MineplanningError;
 use serde::{Deserialize, Serialize};
 
 use crate::lu::BasisFactor;
+use crate::stats::{self, Counter, Laps};
 
 /// Direction of the objective.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,6 +408,53 @@ impl SimplexSolver {
         bounds: Option<(&[f64], &[f64])>,
         basis: Option<&Basis>,
     ) -> Result<LpSolution, MineplanningError> {
+        let nonzeros = model.cols.iter().map(Vec::len).sum();
+        stats::begin(model.num_rows(), model.num_cols(), nonzeros);
+        let refactorizations = stats::get(Counter::LpRefactorizations);
+        let clock = Instant::now();
+        let out = self.solve_node(model, bounds, basis);
+        if let Ok(sol) = &out {
+            stats::record(|| stats::SolveLog {
+                kind: "lp",
+                rows: model.num_rows(),
+                cols: model.num_cols(),
+                nonzeros,
+                integers: 0,
+                presolved_rows: 0,
+                presolved_cols: 0,
+                warm_start: basis.is_some(),
+                iterations: sol.iterations as u64,
+                refactorizations: stats::get(Counter::LpRefactorizations) - refactorizations,
+                nodes: 0,
+                incumbents: 0,
+                last_incumbent_node: 0,
+                seconds: clock.elapsed().as_secs_f64(),
+                status: sol.status.as_str(),
+            });
+        }
+        out
+    }
+
+    /// [`Self::solve_with`] without the top-level solve log: the node LPs of branch and bound.
+    pub(crate) fn solve_node(
+        &self,
+        model: &LpModel,
+        bounds: Option<(&[f64], &[f64])>,
+        basis: Option<&Basis>,
+    ) -> Result<LpSolution, MineplanningError> {
+        let clock = Instant::now();
+        let out = self.solve_inner(model, bounds, basis);
+        stats::add(Counter::LpSolves, 1);
+        stats::add(Counter::LpNs, clock.elapsed().as_nanos() as u64);
+        out
+    }
+
+    fn solve_inner(
+        &self,
+        model: &LpModel,
+        bounds: Option<(&[f64], &[f64])>,
+        basis: Option<&Basis>,
+    ) -> Result<LpSolution, MineplanningError> {
         let n = model.num_cols();
         let m = model.num_rows();
         let (col_lo, col_up) = match bounds {
@@ -445,7 +495,9 @@ impl SimplexSolver {
                 )));
             }
         }
+        let clock = Instant::now();
         let mut work = Work::new(model, col_lo, col_up, &self.settings);
+        stats::add(Counter::LpSetupNs, clock.elapsed().as_nanos() as u64);
         let max_iter = self.settings.max_iterations.unwrap_or(100 * (m + n) + 1000);
         let (status, iterations) = work.run(basis, max_iter)?;
         if status != LpStatus::Optimal {
@@ -686,11 +738,18 @@ impl Work {
 
     /// Factorizes the basis, swapping dependent columns for logicals of unclaimed rows.
     fn refactor(&mut self) -> Result<(), MineplanningError> {
+        stats::add(Counter::LpRefactorizations, 1);
         for _ in 0..3 {
             let columns: Vec<Vec<(usize, f64)>> =
                 self.basis.iter().map(|&j| self.column(j)).collect();
-            match BasisFactor::factor(self.m, &columns) {
+            let clock = Instant::now();
+            let factored = BasisFactor::factor(self.m, &columns);
+            stats::add(Counter::LpFactorNs, clock.elapsed().as_nanos() as u64);
+            match factored {
                 Ok(f) => {
+                    let basis_nonzeros: usize = columns.iter().map(Vec::len).sum();
+                    stats::add(Counter::LpBasisNonzeros, basis_nonzeros as u64);
+                    stats::add(Counter::LpFactorNonzeros, f.nnz() as u64);
                     self.factor = Some(f);
                     return Ok(());
                 }
@@ -903,12 +962,16 @@ impl Work {
         max_iter: usize,
     ) -> Result<(LpStatus, usize), MineplanningError> {
         let (n, m) = (self.n, self.m);
+        let mut laps = Laps::new();
         self.init_basis(warm);
         self.refactor()?;
         if warm.is_some() {
+            let clock = Instant::now();
             self.exact_weights();
+            stats::add(Counter::LpWeightsNs, clock.elapsed().as_nanos() as u64);
         }
         self.recompute();
+        laps.lap(Counter::LpRefactorNs);
         let mut iters = 0usize;
         let mut degenerate = 0usize;
         let mut bland = false;
@@ -922,12 +985,14 @@ impl Work {
                 self.refactor()?;
                 self.recompute();
                 fresh = true;
+                laps.lap(Counter::LpRefactorNs);
             }
             let Some(r) = self.choose_leaving(bland) else {
                 if !fresh {
                     self.refactor()?;
                     self.recompute();
                     fresh = true;
+                    laps.lap(Counter::LpRefactorNs);
                     continue;
                 }
                 if perturbed {
@@ -966,10 +1031,18 @@ impl Work {
                 }
                 return Ok((LpStatus::Optimal, iters));
             };
+            laps.lap(Counter::LpPriceNs);
             if iters >= max_iter {
                 return Ok((LpStatus::IterationLimit, iters));
             }
             iters += 1;
+            laps.count(Counter::LpIterations);
+            if bland {
+                laps.count(Counter::LpBlandIterations);
+            }
+            if iters & 255 == 0 {
+                laps.flush();
+            }
 
             let p = self.basis[r];
             let below = self.x[p] < self.lo[p];
@@ -978,6 +1051,7 @@ impl Work {
             let mut rho = vec![0.0; m];
             rho[r] = 1.0;
             self.factor().btran(&mut rho);
+            laps.lap(Counter::LpBtranNs);
             for j in 0..n + m {
                 alpha_r[j] = if self.status[j] == VarStatus::Basic {
                     0.0
@@ -985,6 +1059,7 @@ impl Work {
                     self.dot_col(j, &rho)
                 };
             }
+            laps.lap(Counter::LpRowNs);
 
             let infeasible_by = (self.x[p] - target).abs();
             let Some((q, t, flips)) = self.ratio_test(&alpha_r, sigma, infeasible_by, bland) else {
@@ -992,6 +1067,7 @@ impl Work {
                     self.refactor()?;
                     self.recompute();
                     fresh = true;
+                    laps.lap(Counter::LpRefactorNs);
                     continue;
                 }
                 let helps = (0..n + m).any(|j| {
@@ -1009,6 +1085,7 @@ impl Work {
                 }
                 return Ok((LpStatus::Infeasible, iters));
             };
+            laps.lap(Counter::LpRatioNs);
 
             let mut alpha_q = vec![0.0; m];
             for (i, v) in self.column(q) {
@@ -1038,6 +1115,7 @@ impl Work {
                 self.refactor()?;
                 self.recompute();
                 fresh = true;
+                laps.lap(Counter::LpRefactorNs);
                 continue;
             }
 
@@ -1061,6 +1139,7 @@ impl Work {
                     self.x[b] -= delta[k];
                 }
             }
+            laps.lap(Counter::LpFtranNs);
 
             let theta = (self.x[p] - target) / piv;
             for (k, &b) in self.basis.iter().enumerate() {
@@ -1100,6 +1179,7 @@ impl Work {
             self.artificial[q] = false;
             self.basis[r] = q;
             let column = self.column(q);
+            laps.lap(Counter::LpUpdateNs);
             if self
                 .factor
                 .as_mut()
@@ -1111,7 +1191,9 @@ impl Work {
                 self.refactor()?;
                 self.recompute();
                 fresh = true;
+                laps.lap(Counter::LpRefactorNs);
             }
+            laps.lap(Counter::LpReplaceNs);
 
             if t <= 1e-12 {
                 degenerate += 1;
@@ -1121,6 +1203,7 @@ impl Work {
                         bland = true;
                     } else {
                         self.perturb();
+                        laps.count(Counter::LpPerturbations);
                         perturbed = true;
                         perturbed_once = true;
                     }

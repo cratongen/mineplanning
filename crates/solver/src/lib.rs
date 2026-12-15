@@ -25,6 +25,7 @@ pub mod graph;
 mod lu;
 pub mod pseudoflow;
 pub mod simplex;
+pub mod stats;
 
 pub use bnb::{BranchAndBoundSolver, MipModel, MipReport, MipSettings, MipSolution, MipStatus};
 pub use graph::PrecedenceGraph;
