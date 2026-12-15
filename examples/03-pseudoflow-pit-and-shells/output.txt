@@ -1,10 +1,10 @@
-ultimate pit (RF=1.00): 5575 blocks, ore=13,488,750 t, waste=1,842,500 t, SR=0.14, value=$147,711,115
-shell  0 (RF=0.40): 2557 blocks, tonnes= 7,031,750 t, value=$  5,397,010, mergers=6041
-shell  6 (RF=0.85): 5519 blocks, tonnes=15,177,250 t, value=$106,163,503, mergers=23
-shell 12 (RF=1.30): 5652 blocks, tonnes=15,543,000 t, value=$236,261,565, mergers=6
-EV pit over 16 realisations: 5582 blocks, value=$156,785,521; block value sum EV=$156,240,055 vs E-type=$147,256,979
-realisation pits: 5508 to 5574 blocks
-P20   : 5640 blocks, value mean=$156,736,879, P10=$152,215,135, P90=$161,423,970
-P50   : 5581 blocks, value mean=$156,708,887, P10=$152,171,061, P90=$161,474,216
-P80   : 5464 blocks, value mean=$156,066,937, P10=$151,651,156, P90=$160,916,732
-EV pit: 5582 blocks, value mean=$156,785,521, P10=$152,219,297, P90=$161,505,986
+ultimate pit (RF=1.00): 5479 blocks, ore=13,359,500 t, waste=1,707,750 t, SR=0.13, value=$148,106,875
+shell  0 (RF=0.40): 2628 blocks, tonnes= 7,227,000 t, value=$  8,887,981, mergers=5104
+shell  6 (RF=0.85): 5381 blocks, tonnes=14,797,750 t, value=$106,727,486, mergers=29
+shell 12 (RF=1.30): 5593 blocks, tonnes=15,380,750 t, value=$236,468,539, mergers=16
+EV pit over 16 realisations: 5499 blocks, value=$157,104,977; block value sum EV=$156,240,055 vs E-type=$147,256,979
+realisation pits: 5387 to 5475 blocks
+P20   : 5566 blocks, value mean=$157,002,211, P10=$152,465,685, P90=$161,779,649
+P50   : 5472 blocks, value mean=$156,945,884, P10=$152,517,053, P90=$161,836,275
+P80   : 5324 blocks, value mean=$156,131,369, P10=$151,688,152, P90=$161,059,877
+EV pit: 5499 blocks, value mean=$157,104,977, P10=$152,623,427, P90=$161,964,881

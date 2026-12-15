@@ -37,6 +37,35 @@ def test_transitive_reduction_preserves_exact_closure():
         assert red.is_closed(closed) and dense.is_closed(closed)
 
 
+@pytest.mark.parametrize("beta", [35.0, 45.0, 57.0, 65.0, 75.0])
+def test_composed_cone_follows_the_table_angle_on_cubic_blocks(beta):
+    half, nz = 25, 17
+    nx = 2 * half + 1
+    model = Blocks((nx, nx, nz), columns={"domain": np.ones(nx * nx * nz, dtype=np.int32)})
+    slopes = mp.SlopeSectorTable([row(1, 0.0, beta, face=85.0)])
+    graph = mp.build_slope_precedence(model, slopes, max_bench_span=8, density=None)
+    mask = np.zeros(nx * nx * nz, dtype=bool)
+    mask[half * nx + half] = True
+    cone = graph.closure_of(mask).reshape(nz, nx, nx)
+    iz, iy, ix = np.nonzero(cone)
+    run = np.hypot(ix - half, iy - half)
+    angle = np.degrees(np.arctan2(iz[run > 0], run[run > 0]))
+    assert angle.min() >= beta - 1e-6
+    top = cone[-1]
+    axis = np.degrees(np.arctan2(nz - 1, np.flatnonzero(top[half]).max() - half))
+    diagonal = np.degrees(np.arctan2(nz - 1, (np.flatnonzero(np.diag(top)).max() - half) * 2**0.5))
+    if beta == 57.0:
+        assert axis <= 58.1 and diagonal <= 59.6, (axis, diagonal)
+
+
+def test_span_too_short_to_reach_the_next_block_is_rejected():
+    model = Blocks((5, 5, 4), columns={"domain": np.ones(100, dtype=np.int32)})
+    slopes = mp.SlopeSectorTable([row(1, 0.0, 57.0)])
+    with pytest.raises(mp.InvalidInput, match="max_bench_span >= 2"):
+        mp.build_slope_precedence(model, slopes, max_bench_span=1, density=None)
+    mp.build_slope_precedence(model, slopes, max_bench_span=2, density=None)
+
+
 def test_azimuth_interpolation_wrap_and_zero_knot_derivative():
     knots = {0.0: 40.0, 90.0: 45.0, 180.0: 50.0, 270.0: 55.0}
     table = mp.SlopeSectorTable([row(1, az, beta) for az, beta in knots.items()], interp="cosine")

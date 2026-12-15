@@ -34,9 +34,12 @@ azimuth between them. Where a cone crosses into another domain, each arc takes
 the flatter of the two angles. It then drops each arc that other arcs already
 imply. The closure of any set of blocks stays the same.
 
-Use `max_bench_span` of 4 or more. A one-bench cone on cubic blocks gives a 45
-degree octagon whatever the table says. Longer spans let arcs climb several
-benches and follow the interpolated angle more closely.
+Keep `max_bench_span` at 8 unless you need a smaller graph. A block joins the
+cone only when its centre is inside it, so the walls are never flatter than the
+table angle and can be a little steeper. On cubic blocks with 8 benches, a 57
+degree table angle gives 58.0 degrees along the grid axes and 59.5 degrees along
+the diagonals. Shorter spans give steeper walls. A span that never reaches the
+next block sideways raises `InvalidInput` with the smallest span that does.
 
 A grid turned about the vertical adds its azimuth to the wall azimuths, so the
 table stays in world azimuths. A grid with dip or rake raises `InvalidInput`.

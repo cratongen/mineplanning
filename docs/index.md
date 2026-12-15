@@ -81,9 +81,9 @@ print(f"value {pit.total_value:,.0f}, closed: {graph.is_closed(pit.mask)}")
 ```
 
 ```text
-PrecedenceGraph(3200 nodes, 23548 arcs)
-1136 blocks, ore 1,414,800 t, strip ratio 1.17
-value 23,124,247, closed: True
+PrecedenceGraph(3200 nodes, 73512 arcs)
+980 blocks, ore 1,501,200 t, strip ratio 0.76
+value 25,362,880, closed: True
 ```
 
 The model here is a plain mapping of NumPy arrays. Any object whose `__minetypes__()` dict has kind

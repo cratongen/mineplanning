@@ -144,8 +144,8 @@ print("rock tonnes by phase:", np.round(pushbacks.by_phase["rock_tonnes"]).tolis
 ```
 
 ```text
-PushbackResult(num_phases=3, clustering="dp", width_loss_tonnes=907200.0, dropped_empty_phases=0)
-rock tonnes by phase: [1436400.0, 108000.0, 1652400.0]
+PushbackResult(num_phases=3, clustering="dp", width_loss_tonnes=842400.0, dropped_empty_phases=0)
+rock tonnes by phase: [885600.0, 216000.0, 1306800.0]
 ```
 
 The middle phase is small: deferral moved most of its blocks to the last phase. The reserve tables balance against the block model, and the phases plus the width loss make up the envelope:
@@ -161,7 +161,7 @@ print(np.isclose(by_phase["rock_tonnes"].sum() + pushbacks.width_loss_tonnes, va
 ```
 
 ```text
-7 bench rows, 19 panel rows
+8 bench rows, 21 panel rows
 True
 True
 ```

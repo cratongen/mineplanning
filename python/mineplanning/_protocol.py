@@ -821,7 +821,8 @@ def build_slope_precedence(
         Column name or integer codes. Each rock block's code must be in ``slopes``.
     max_bench_span
         Benches one arc may climb. Longer spans follow the interpolated angle
-        closer, since a one-bench cone on a cubic grid is a 45 degree octagon.
+        closer. A cone is never flatter than the table angle, and a span too short
+        to reach the next block sideways raises ``InvalidInput``.
     density
         Column name, array, or None. Zero or NaN marks air: air blocks get no
         arcs and no block depends on them.

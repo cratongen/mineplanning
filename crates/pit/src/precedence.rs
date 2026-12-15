@@ -144,6 +144,7 @@ pub fn build_slope_precedence(
     )?;
     let mut cones: BTreeMap<i32, DomainCone> = BTreeMap::new();
     for code in used {
+        check_span(grid, slopes, code, build, azimuth0)?;
         let full: Vec<Offset> = pool
             .iter()
             .copied()
@@ -151,7 +152,7 @@ pub fn build_slope_precedence(
                 let beta = slopes
                     .inter_ramp_angle(code, o.theta, build.use_ramp_allowance)
                     .expect("domain was checked");
-                in_cone(o, beta, grid.size[0], grid.size[1], grid.size[2])
+                in_cone(o, beta, grid.size[2])
             })
             .collect();
         let reduced = reduce_template(&full, k);
@@ -294,6 +295,15 @@ fn is_air(density: Option<&[f64]>, node: usize) -> bool {
     }
 }
 
+/// The 8 neighbours one bench up. They only detect a nearby domain contact, which a steep cone
+/// can miss; whether an arc exists is decided by [`in_cone`] alone.
+fn ring(ix: u32, iy: u32, iz: u32) -> impl Iterator<Item = (i32, i32, i32)> {
+    (-1..=1)
+        .flat_map(|dx| (-1..=1).map(move |dy| (dx, dy)))
+        .filter(|&d| d != (0, 0))
+        .map(move |(dx, dy)| (ix as i32 + dx, iy as i32 + dy, iz as i32 + 1))
+}
+
 fn cone_is_clear(
     grid: &BlockGrid,
     domain: &[i32],
@@ -312,7 +322,10 @@ fn cone_is_clear(
             return false;
         }
     }
-    true
+    ring(ix, iy, iz).all(|(x, y, z)| {
+        grid.node_at(x, y, z)
+            .is_none_or(|to| is_air(density, to as usize) || domain[to as usize] == code)
+    })
 }
 
 fn contact_candidates(
@@ -327,12 +340,14 @@ fn contact_candidates(
     code: i32,
     use_ramp: bool,
 ) -> Result<Vec<Offset>, MineplanningError> {
-    let dx = grid.size[0];
-    let dy = grid.size[1];
     let dz = grid.size[2];
     let mut touching = BTreeSet::new();
-    for o in &cones[&code].full {
-        let Some(to) = grid.node_at(ix as i32 + o.dix, iy as i32 + o.diy, iz as i32 + o.diz) else {
+    let own = cones[&code]
+        .full
+        .iter()
+        .map(|o| (ix as i32 + o.dix, iy as i32 + o.diy, iz as i32 + o.diz));
+    for (x, y, z) in own.chain(ring(ix, iy, iz)) {
+        let Some(to) = grid.node_at(x, y, z) else {
             continue;
         };
         if is_air(density, to as usize) {
@@ -373,7 +388,7 @@ fn contact_candidates(
             let other = domain[to as usize];
             let beta_i = slopes.inter_ramp_angle(code, o.theta, use_ramp)?;
             let beta_j = slopes.inter_ramp_angle(other, o.theta, use_ramp)?;
-            if in_cone(o, beta_i.min(beta_j), dx, dy, dz) {
+            if in_cone(o, beta_i.min(beta_j), dz) {
                 cands.push(*o);
             }
         }
@@ -417,18 +432,14 @@ fn enumerate_offsets(
         let max_y = index_bound(r_lim / dy)?;
         for dix in -max_x..=max_x {
             for diy in -max_y..=max_y {
-                let chebyshev = dix.abs().max(diy.abs());
                 let vertical = dix == 0 && diy == 0 && diz == 1;
-                // One-bench neighbour the ray hits first. Steep cones still
-                // depend on that cell when the geometric run is shorter than a block.
-                let nearest = diz == 1 && chebyshev == 1;
                 let x = f64::from(dix) * dx;
                 let y = f64::from(diy) * dy;
                 let r = x.hypot(y);
                 if dix == 0 && diy == 0 && diz != 1 {
                     continue;
                 }
-                if !(vertical || nearest || r <= r_lim + 1e-9) {
+                if !(vertical || r <= r_lim + 1e-9) {
                     continue;
                 }
                 let theta = if r == 0.0 {
@@ -461,7 +472,7 @@ fn index_bound(v: f64) -> Result<i32, MineplanningError> {
     Ok(v.ceil() as i32)
 }
 
-fn in_cone(o: &Offset, beta_deg: f64, dx: f64, dy: f64, dz: f64) -> bool {
+fn in_cone(o: &Offset, beta_deg: f64, dz: f64) -> bool {
     if o.dix == 0 && o.diy == 0 {
         return o.diz == 1;
     }
@@ -470,10 +481,34 @@ fn in_cone(o: &Offset, beta_deg: f64, dx: f64, dy: f64, dz: f64) -> bool {
         return false;
     }
     let run = f64::from(o.diz) * dz / beta.tan();
-    if o.r <= run + 1e-9 {
-        return true;
+    o.r <= run + 1e-9
+}
+
+/// A cone that never reaches the next block sideways would let a wall stand vertical, so each
+/// horizontal grid direction needs a span of at least `block * tan(beta) / dz` benches.
+fn check_span(
+    grid: &BlockGrid,
+    slopes: &SlopeSectorTable,
+    code: i32,
+    build: &PrecedenceBuild,
+    azimuth0: f64,
+) -> Result<(), MineplanningError> {
+    for (axis, theta) in [(0, 90.0), (0, 270.0), (1, 0.0), (1, 180.0)] {
+        if grid.count[axis] < 2 {
+            continue;
+        }
+        let azimuth = (theta + azimuth0).rem_euclid(360.0);
+        let beta = slopes.inter_ramp_angle(code, azimuth, build.use_ramp_allowance)?;
+        let need = (grid.size[axis] * beta.to_radians().tan() / grid.size[2] - 1e-9).ceil();
+        if f64::from(build.max_bench_span) < need {
+            return Err(MineplanningError::InvalidInput(format!(
+                "max_bench_span {} is too short for domain {code}: at {beta:.1} degrees the cone \
+                 reaches the next block only after {need} benches; pass max_bench_span >= {need}",
+                build.max_bench_span
+            )));
+        }
     }
-    o.diz == 1 && run < dx.min(dy) && o.dix.abs().max(o.diy.abs()) == 1
+    Ok(())
 }
 
 fn offset_ord(a: &Offset, b: &Offset) -> std::cmp::Ordering {

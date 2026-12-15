@@ -97,9 +97,10 @@ def test_contact_takes_the_flatter_domain():
         Blocks((nx, ny, nz), columns={"domain": domain}), slopes, density=None, reduce=False
     )
     # Block (5, 0, 0) sits at the contact. East of it the 30 degree domain sets the run
-    # (17.3 m one bench up, 34.6 m two benches up); west of it the 70 degree domain does.
+    # (17.3 m one bench up, 34.6 m two benches up); west of it the 70 degree domain
+    # does, which moves one block sideways only after three benches.
     above = set(graph.predecessors_of(5).tolist())
-    assert above == {nx + 4, nx + 5, nx + 6, 2 * nx + 6, 2 * nx + 7, 2 * nx + 8}
+    assert above == {nx + 5, nx + 6, 2 * nx + 6, 2 * nx + 7, 2 * nx + 8}
 
 
 def test_depth_cost_below_reference():

@@ -128,7 +128,7 @@ print(f"ultimate pit: {pit.mask.sum()} blocks, value {pit.total_value:,.0f}")
 ```
 
 ```text
-ultimate pit: 956 blocks, value 32,654,314
+ultimate pit: 688 blocks, value 34,273,629
 ```
 
 Four warm-started shells. The last one is the ultimate pit, and each shell sits inside the next:
@@ -146,7 +146,7 @@ print(
 
 ```text
 ('shell', 'revenue_factor', 'blocks', 'total_tonnes', 'ore_tonnes', 'waste_tonnes', 'strip_ratio', 'total_value')
-blocks per shell: [364, 556, 796, 956]
+blocks per shell: [376, 496, 568, 688]
 nested: True, last shell equals the ultimate pit: True
 ```
 
@@ -168,10 +168,10 @@ print("P10 value: ", [f"{v:,.0f}" for v in summary["value_p10"]])
 ```
 
 ```text
-realisation pits: 824 to 988 blocks
-blocks: [940, 771, 971] closed: True
-mean value: ['33,379,289', '33,090,487', '33,443,151']
-P10 value:  ['31,117,560', '30,865,794', '31,135,157']
+realisation pits: 649 to 749 blocks
+blocks: [693, 619, 700] closed: True
+mean value: ['34,824,307', '34,219,220', '34,927,600']
+P10 value:  ['32,561,611', '32,016,074', '32,684,582']
 ```
 
 The full script, with its checks and printed output, is on the [Pseudoflow pit and shells](../examples/03-pseudoflow-pit-and-shells.md) example page.

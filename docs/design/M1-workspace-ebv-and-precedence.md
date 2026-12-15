@@ -369,7 +369,7 @@ Test file: `python/tests/test_m1_precedence_and_ebv.py`
 ## 7. Risks and What Is Deliberately Left Out
 
 ### 7.1 Risks and Mitigations
-- **Grid discretization bias at narrow bench spans**: a 1-bench cone ($K = 1$) can force $45^\circ$ octagonal walls on a cubic grid regardless of $\beta(\theta)$. Mitigation: `max_bench_span` defaults to $8$ benches (and must be $\ge 4$ unless explicitly overridden), allowing multi-bench knight's-move offsets to approximate $\beta(\theta)$ within $1^\circ$ across all azimuths, while bench-by-bench transitive reduction removes the redundant intermediate arcs.
+- **Grid discretization bias at narrow bench spans**: a short span makes walls steeper than $\beta(\theta)$, never flatter. Mitigation: `max_bench_span` defaults to $8$ benches, which gives $58.0^\circ$ on the axes and $59.5^\circ$ on the diagonals for $\beta = 57^\circ$ on cubes, and a span that cannot reach the next block sideways is `InvalidInput`. The bench-by-bench transitive reduction removes the redundant intermediate arcs.
 - **Steep angle inheritance across geotechnical domain contacts**: if a block in a weak domain ($35^\circ$) sits adjacent to a hard domain ($55^\circ$), using only the source or only the target domain's angle can violate the weak domain's stability limit. Mitigation: cross-domain arcs take $\min\bigl(\beta(\delta_i, \theta), \beta(\delta_j, \theta)\bigr)$.
 
 ### 7.2 Deliberately Left Out

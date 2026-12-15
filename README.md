@@ -379,7 +379,8 @@ performance and efficiency cores), 128 GB RAM, Windows 11 Business 10.0.26200, R
 1.97.1 (`x86_64-pc-windows-gnullvm`), `cargo bench` release profile, 3 rounds,
 `RAYON_NUM_THREADS` unset. No other job was started on the machine; the CPU load during
 the run was not recorded. No external baseline was run, and the MineLib instances are not
-measured.
+measured. The slope-cone, ultimate pit and nested shell rows were measured before slope cones
+steeper than 45 degrees were corrected, which changes the arc counts; they are not measured since.
 
 | Workload | Dataset | `mineplanning` | External baseline |
 | --- | --- | --- | --- |
