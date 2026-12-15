@@ -22,14 +22,27 @@ struct GraphDto {
     arcs: Vec<[u32; 2]>,
 }
 
+/// The CSR offsets are `u32`, so a larger arc count would wrap them.
+fn check_arc_count(arcs: usize) -> Result<(), MineplanningError> {
+    if u32::try_from(arcs).is_err() {
+        return Err(MineplanningError::InvalidInput(format!(
+            "a precedence graph holds at most {} arcs; got {arcs}",
+            u32::MAX
+        )));
+    }
+    Ok(())
+}
+
 impl PrecedenceGraph {
     /// Build from `(from, predecessor)` arcs. Duplicate arcs are dropped.
-    /// A cycle, including a self-loop, is `PrecedenceCycle`.
+    /// A cycle, including a self-loop, is `PrecedenceCycle`, and more than `u32::MAX`
+    /// distinct arcs is `InvalidInput`.
     pub fn from_arcs(n_nodes: u32, arcs: Vec<(u32, u32)>) -> Result<Self, MineplanningError> {
         let n = n_nodes as usize;
         let mut arcs = arcs;
         arcs.sort_unstable();
         arcs.dedup();
+        check_arc_count(arcs.len())?;
         let mut out_deg = vec![0u32; n];
         let mut in_deg = vec![0u32; n];
         for &(from, to) in &arcs {
@@ -298,7 +311,7 @@ impl<'de> Deserialize<'de> for PrecedenceGraph {
 
 #[cfg(test)]
 mod tests {
-    use super::PrecedenceGraph;
+    use super::{PrecedenceGraph, check_arc_count};
     use mineplanning_core::MineplanningError;
 
     #[test]
@@ -309,6 +322,16 @@ mod tests {
         };
         assert_eq!(count, 3);
         assert_eq!(cycle, vec![10, 25, 40]);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn an_arc_count_beyond_the_offsets_is_rejected() {
+        assert!(check_arc_count(u32::MAX as usize).is_ok());
+        assert!(matches!(
+            check_arc_count(u32::MAX as usize + 1),
+            Err(MineplanningError::InvalidInput(_))
+        ));
     }
 
     #[test]

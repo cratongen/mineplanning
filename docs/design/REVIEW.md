@@ -117,7 +117,7 @@ The architecture mandates pure-Rust solvers (`PrecedenceGraph`, Hochbaum pseudof
 
 1. **[HIGH] In-house dual simplex numerical stability and fill-in on dense coupling rows (M4 CVaR and `minescheduling` blending rows)**:
    - *Risk*: Markowitz LU with Forrest-Tomlin updates can suffer basis growth, spike fill-in, or singular reinversions when dense scenario or blending rows enter the basis alongside degenerate set-packing rows.
-   - *Mitigation*: enforce strict threshold pivoting ($u_{\text{tol}} = 0.1$), refactorize every $60$ pivots or when residual $> 10^{-8}$, fall back to higher pivot threshold ($0.5$) on near-singular bases, and decompose CVaR selection by level/lens when $M \cdot S > 2 \times 10^5$.
+   - *Mitigation*: enforce strict threshold pivoting ($u_{\text{tol}} = 0.1$), refactorize when the update non-zeros outweigh a rebuild, after $500$ pivots or when residual $> 10^{-8}$, fall back to higher pivot threshold ($0.5$) on near-singular bases, and decompose CVaR selection by level/lens when $M \cdot S > 2 \times 10^5$.
 2. **[HIGH] 2D wavefront straight-skeleton topological degeneracy on acute pit corners and multi-segment collapses (M7)**:
    - *Risk*: floating-point wavefront event ordering ($t_e, t_s \in (0, 1]$) can misorder near-simultaneous split and edge-collapse events when several short segments meet at a domain contact, creating self-intersecting offset rings.
    - *Mitigation*: step 3 of the 8-step cleanup pipeline runs the extent-rebased 64-bit integer Vatti/Clipper `NonZero` winding polygon cleanup immediately after every offset step, which resolves self-intersecting loops deterministically in integer arithmetic.

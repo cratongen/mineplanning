@@ -162,9 +162,10 @@ on a dense constraint matrix. `LpResult.row_duals` holds the derivative of the o
 objective with respect to each row's active bound. Rust code reaches the same solvers
 through `mineplanning_solver::{LpModel, SimplexSolver, MipModel, BranchAndBoundSolver}`.
 
-The simplex keeps a sparse LU factorization of the basis (Markowitz order, threshold
-pivoting at 0.1) current with Forrest-Tomlin updates. It rebuilds the factors every 60
-updates, or sooner when an entering column's residual exceeds `1e-8`. Pricing is dual
+The simplex keeps a sparse LU factorization of the basis (singletons first, then
+Markowitz order, threshold pivoting at 0.1) current with Forrest-Tomlin updates. It
+rebuilds the factors when the non-zeros that updates added have cost more than a rebuild,
+after 500 updates, or when an entering column's residual exceeds `1e-8`. Pricing is dual
 steepest edge. The ratio test flips boxed variables to their other bound while the dual
 objective still improves (bound flipping). After 50 degenerate pivots the solver
 perturbs the costs deterministically, and a second stall falls back to Bland's rule.

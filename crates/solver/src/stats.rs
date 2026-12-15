@@ -22,16 +22,14 @@ pub enum Counter {
     LpNs,
     /// Copying and scaling the model.
     LpSetupNs,
-    /// Basis factorization, the exact steepest-edge weights of a warm start, and the
-    /// recomputation of duals and basic values; the next two counters are parts of it.
+    /// Basis factorization and the recomputation of duals and basic values; the next counter
+    /// is a part of it.
     LpRefactorNs,
     /// `BasisFactor::factor` alone.
     LpFactorNs,
     /// Non-zeros of the factorized bases and of their factors, summed over the factorizations.
     LpBasisNonzeros,
     LpFactorNonzeros,
-    /// Exact dual steepest-edge weights of a warm start.
-    LpWeightsNs,
     /// Choice of the leaving row.
     LpPriceNs,
     /// BTRAN of the pivot row.
@@ -75,7 +73,6 @@ const NAMES: [&str; N] = [
     "lp_factor_ns",
     "lp_basis_nonzeros",
     "lp_factor_nonzeros",
-    "lp_weights_ns",
     "lp_price_ns",
     "lp_btran_ns",
     "lp_row_ns",

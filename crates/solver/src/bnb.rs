@@ -8,14 +8,16 @@
 //! Chvatal-Gomory combinations of conflict rows rounded with the mixed-integer rounding
 //! (MIR) formula.
 //!
-//! Each node solves its LP relaxation with the dual simplex, warm-started from the
-//! parent's optimal basis. Nodes are taken best bound first (ties by creation order);
-//! until the first incumbent exists the search dives on the child in the rounding
-//! direction. Branching is reliability pseudocost branching with the product score:
-//! columns with fewer than four observations per direction get strong branching (at
-//! most eight per node, iteration-capped child LPs). Every LP optimum is rounded and
-//! checked as a candidate incumbent; on pure integer models every sixteenth node also
-//! runs LP-guided rounding with 1-swap and 2-swap improvement.
+//! The LP is scaled once; a node only changes column bounds. Each node solves its LP
+//! relaxation with the dual simplex, warm-started from the parent's optimal basis and
+//! steepest-edge weights, and the other LPs of the node also start from its factors.
+//! Nodes are taken best bound first (ties by creation order); until the first incumbent
+//! exists the search dives on the child in the rounding direction. Branching is
+//! reliability pseudocost branching with the product score: columns with fewer than four
+//! observations per direction get strong branching (at most eight per node,
+//! iteration-capped child LPs). Every LP optimum is rounded and checked as a candidate
+//! incumbent; on pure integer models every sixteenth node also runs LP-guided rounding
+//! with 1-swap and 2-swap improvement.
 //!
 //! Nodes are solved in rounds of eight, in parallel over `threads` workers, and their
 //! results are merged in node order, so the tree, the incumbent and the bound do not
@@ -27,12 +29,15 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use mineplanning_core::MineplanningError;
 use serde::{Deserialize, Serialize};
 
-use crate::simplex::{Basis, LpModel, LpSettings, LpStatus, Sense, SimplexSolver, VarStatus};
+use crate::simplex::{
+    LpModel, LpSettings, LpStatus, ScaledLp, Sense, SimplexSolver, VarStatus, WarmStart,
+};
 use crate::stats::{self, Counter};
 
 /// A linear programme in which some columns must take integer values.
@@ -324,7 +329,8 @@ struct Node {
     /// LP bound of the parent, as a score (larger is better) of the original model.
     bound: f64,
     changes: Vec<(usize, f64, f64)>,
-    basis: Option<Basis>,
+    /// Final basis and weights of the parent's LP.
+    warm: Option<Arc<WarmStart>>,
     /// Branching that created the node: column, up branch, distance moved, parent LP score.
     origin: Option<(usize, bool, f64, f64)>,
 }
@@ -989,6 +995,7 @@ fn round_and_swap(
 /// Shared, read-only state of the node workers.
 struct Ctx<'a> {
     lp: &'a LpModel,
+    scaled: ScaledLp<'a>,
     integer: Vec<bool>,
     root_lo: &'a [f64],
     root_up: &'a [f64],
@@ -1004,7 +1011,7 @@ struct Ctx<'a> {
 struct Solved {
     /// LP objective as a score of the original model.
     score: f64,
-    basis: Option<Basis>,
+    warm: Option<Arc<WarmStart>>,
     /// Branching column and its LP value.
     branch: Option<(usize, f64)>,
     /// Candidate incumbents in the reduced space.
@@ -1033,9 +1040,9 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
         lo[j] = l;
         up[j] = u;
     }
-    let sol = ctx
-        .simplex
-        .solve_node(ctx.lp, Some((&lo, &up)), node.basis.as_ref())?;
+    let (sol, warm) =
+        ctx.simplex
+            .solve_node(&ctx.scaled, Some((&lo, &up)), node.warm.as_deref())?;
     let mut iterations = sol.iterations as u64;
     let outcome = |o| {
         Ok(Eval {
@@ -1073,9 +1080,9 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
             flo[j] = rounded[j];
             fup[j] = rounded[j];
         }
-        let fixed = ctx
+        let (fixed, _) = ctx
             .simplex
-            .solve_node(ctx.lp, Some((&flo, &fup)), sol.basis.as_ref())?;
+            .solve_node(&ctx.scaled, Some((&flo, &fup)), warm.as_ref())?;
         iterations += fixed.iterations as u64;
         if fixed.status == LpStatus::Optimal {
             candidates.push(fixed.x);
@@ -1129,9 +1136,9 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
             } else {
                 clo[j] = v.ceil();
             }
-            let child = ctx
-                .strong
-                .solve_node(ctx.lp, Some((&clo, &cup)), sol.basis.as_ref())?;
+            let (child, _) =
+                ctx.strong
+                    .solve_node(&ctx.scaled, Some((&clo, &cup)), warm.as_ref())?;
             iterations += child.iterations as u64;
             let dist = if d == 0 { v - v.floor() } else { v.ceil() - v };
             *gain = match child.status {
@@ -1146,11 +1153,13 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
         }
         consider(&mut branch, j, v, product_score(gains[0], gains[1]));
     }
+    // An open node keeps the basis and weights of its parent, not the factors.
+    let warm = warm.map(|w| Arc::new(WarmStart { factor: None, ..w }));
     Ok(Eval {
         iterations,
         outcome: Outcome::Solved(Solved {
             score,
-            basis: sol.basis,
+            warm,
             branch: branch.map(|(j, v, _)| (j, v)),
             candidates,
             strong,
@@ -1356,15 +1365,15 @@ impl BranchAndBoundSolver {
             rows
         };
         let packing = Packing::new(mip, &rows_of(&wlp));
-        let mut root_basis: Option<Basis> = None;
+        let mut root: Option<WarmStart> = None;
         if !packing.is_empty() {
             let mut seen = HashSet::new();
             let mut seen_odd = HashSet::new();
             for _ in 0..CUT_ROUNDS {
-                let sol = simplex.solve_node(&wlp, None, root_basis.as_ref())?;
+                let (sol, end) = simplex.solve_node(&ScaledLp::new(&wlp), None, root.as_ref())?;
                 lp_iters += sol.iterations as u64;
                 if sol.status != LpStatus::Optimal {
-                    root_basis = None;
+                    root = None;
                     break;
                 }
                 let mut cuts: Vec<(Vec<(usize, f64)>, f64)> = packing
@@ -1375,14 +1384,16 @@ impl BranchAndBoundSolver {
                 if cuts.is_empty() {
                     cuts = packing.separate_odd_cycles(&sol.x, &mut seen_odd);
                 }
-                root_basis = sol.basis;
+                root = end;
                 if cuts.is_empty() {
                     break;
                 }
                 for (entries, rhs) in cuts {
                     wlp.add_row(f64::NEG_INFINITY, rhs, &entries)?;
-                    if let Some(b) = root_basis.as_mut() {
-                        b.status.push(VarStatus::Basic);
+                    if let Some(w) = root.as_mut() {
+                        w.basis.status.push(VarStatus::Basic);
+                        w.weights.push(1.0);
+                        w.factor = None;
                     }
                 }
             }
@@ -1393,6 +1404,7 @@ impl BranchAndBoundSolver {
         let integer: Vec<bool> = (0..n).map(|j| mip.is_integer(j)).collect();
         let ctx = Ctx {
             lp: &wlp,
+            scaled: ScaledLp::new(&wlp),
             pure_integer: integer.iter().all(|&b| b),
             integer,
             root_lo: &root_lo,
@@ -1422,7 +1434,7 @@ impl BranchAndBoundSolver {
             id: 0,
             bound: f64::INFINITY,
             changes: Vec::new(),
-            basis: root_basis,
+            warm: root.map(Arc::new),
             origin: None,
         });
         // An unsolved node carries an infinite bound, which must never count as within tolerance.
@@ -1536,7 +1548,7 @@ impl BranchAndBoundSolver {
                     id,
                     bound,
                     changes,
-                    basis: solved.basis.clone(),
+                    warm: solved.warm.clone(),
                     origin: Some((
                         j,
                         up_branch,
