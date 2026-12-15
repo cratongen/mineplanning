@@ -476,3 +476,23 @@ def test_realisation_pits_probability_shells_and_shell_risk():
         bad_cu = cu.copy()
         bad_cu[7, 3] = -1.0
         mp.solve_realisation_pits(model, graph, econ, grades={"cu": bad_cu})
+
+
+def test_expected_value_reads_columns_shared_by_every_realisation_block_by_block():
+    nx, ny, nz = 6, 5, 4
+    n, n_real = nx * ny * nz, 4
+    rng = np.random.default_rng(8)
+    density = rng.uniform(2.2, 3.1, n)
+    density[0] = 0.0
+    cu = rng.lognormal(-1.2, 0.8, (n, n_real))
+    model = Blocks((nx, ny, nz), columns={"density": density, "cu": cu[:, 0]})
+    econ = multi_dest_economics()
+    each = [mp.evaluate_economics(model, econ, grades={"cu": cu[:, k]}) for k in range(n_real)]
+    ev = mp.evaluate_economics(model, econ, grades={"cu": cu})
+    np.testing.assert_allclose(ev.value, np.mean([v.value for v in each], axis=0), rtol=1e-12)
+    np.testing.assert_allclose(ev.tonnes, density * 1000.0, rtol=1e-12)
+    # Realisations of density with one grade per block.
+    rho = density[:, None] * rng.uniform(0.9, 1.1, n_real)
+    each = [mp.evaluate_economics(model, econ, density=rho[:, k]).value for k in range(n_real)]
+    ev = mp.evaluate_economics(model, econ, density=rho)
+    np.testing.assert_allclose(ev.value, np.mean(each, axis=0), rtol=1e-12)

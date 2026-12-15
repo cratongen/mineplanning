@@ -524,7 +524,8 @@ pub fn evaluate_expected_economics(
         let col = attrs.grades[name].as_slice();
         grade_cols.push((col, stride(col.len(), &format!("grade {name}"))?));
     }
-    let at = |stride: usize, i: usize, k: usize| i * stride + if stride == 0 { 0 } else { k };
+    // A stride of 0 marks one value per block, the same in every realisation.
+    let at = |stride: usize, i: usize, k: usize| if stride == 0 { i } else { i * stride + k };
     for i in 0..n {
         for k in 0..s {
             if is_air(check_density(attrs.density[at(rho_stride, i, k)], i)?) {
