@@ -6,3 +6,4 @@ mill marginal cut-off: 0.199 % Cu
 mill break-even cut-off: 0.234 % Cu
 ore blocks: 22771 of 24000, value of all ore: 1,302,966,131
 blocks in the closure of the ore: 23909, value 1,295,142,381
+ore blocks with grade-dependent recovery: 22107, value 1,339,799,230

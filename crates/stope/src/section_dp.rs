@@ -222,6 +222,13 @@ pub(crate) fn extract_econ_params(
                 "no process destination on the economic model uses grade_attr {grade_attr:?}"
             ))
         })?;
+    if dest.has_value_attrs() {
+        return Err(MineplanningError::InvalidInput(format!(
+            "stope candidates take constant prices and costs; destination {} reads revenue or cost \
+             from block attributes",
+            dest.name
+        )));
+    }
     let lambda = econ.revenue_factor();
     let p_net = lambda * dest.grade_scale * dest.recovery * (dest.price - dest.selling_cost);
     if !(p_net.is_finite() && p_net > 0.0) {

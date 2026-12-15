@@ -51,7 +51,7 @@ True
 | Area | What the tests compare |
 | --- | --- |
 | Protocol input | grid and block model kinds give the same values; masked models drop absent cells; air gets no arcs; a turn about the vertical turns the wall azimuths; bad dicts name the bad key; a boitata `BlockModel` reads as it is (skipped without boitata) |
-| Block value | multi-destination values with a mass and metal balance; ties at the cut-off stay waste; depth cost below the reference elevation; the expectation over realisations against the mean of one valuation per realisation |
+| Block value | multi-destination values with a mass and metal balance; ties at the cut-off stay waste; depth cost below the reference elevation; revenue and cost read per block against the same sum in NumPy; the expectation over realisations against the mean of one valuation per realisation |
 | Slope precedence | the transitive reduction keeps every closure exact; the azimuth interpolation wraps through north with zero slope at each knot; Tarjan's algorithm rejects cycles; a graph of the positive blocks gives the pits, shells and pushbacks of the whole graph, and blocks it does not cover raise `InvalidInput` |
 | Ultimate pit and shells | pseudoflow against a brute-force closure in 3D and on 60 sections; the strict minimal closure and its scaled threshold; warm start equal to cold start, shell for shell, and nested; mass and metal balance of pits and shell slices |
 | Pushbacks | the 1D clustering programme against a brute force; deferral keeps closure, nesting and the minimum width; the MIP width method returns the morphology result; reserve tables balance across benches and phases |

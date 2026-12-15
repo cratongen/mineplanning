@@ -35,6 +35,13 @@ pub struct Destination {
     pub processing_cost_per_t: f64,
     pub depth_cost_per_t_m: f64,
     pub reference_z: Option<f64>,
+    /// Block attribute in currency per tonne added to the revenue, so the revenue factor
+    /// scales it. Process destinations only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revenue_per_t_attr: Option<String>,
+    /// Block attribute in currency per tonne added to the cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_t_attr: Option<String>,
 }
 
 impl Destination {
@@ -115,7 +122,48 @@ impl Destination {
             processing_cost_per_t,
             depth_cost_per_t_m,
             reference_z,
+            revenue_per_t_attr: None,
+            cost_per_t_attr: None,
         })
+    }
+
+    /// The destination with revenue and cost read from block attributes, on top of its
+    /// constant terms.
+    pub fn with_value_attrs(
+        self,
+        revenue_per_t_attr: Option<String>,
+        cost_per_t_attr: Option<String>,
+    ) -> Result<Self, MineplanningError> {
+        let dest = Self {
+            revenue_per_t_attr,
+            cost_per_t_attr,
+            ..self
+        };
+        dest.check_value_attrs()?;
+        Ok(dest)
+    }
+
+    fn check_value_attrs(&self) -> Result<(), MineplanningError> {
+        let name = &self.name;
+        for attr in [&self.revenue_per_t_attr, &self.cost_per_t_attr] {
+            if attr.as_deref() == Some("") {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "destination {name} has an empty revenue or cost attribute name"
+                )));
+            }
+        }
+        if self.kind == DestinationKind::Waste && self.revenue_per_t_attr.is_some() {
+            return Err(MineplanningError::InvalidInput(format!(
+                "waste destination {name} does not take a revenue attribute"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether revenue or cost differs from block to block beyond the grade, which leaves no
+    /// single cut-off grade.
+    pub fn has_value_attrs(&self) -> bool {
+        self.revenue_per_t_attr.is_some() || self.cost_per_t_attr.is_some()
     }
 
     /// Break-even grade at revenue factor 1. `None` for waste, or when the
@@ -131,7 +179,7 @@ impl Destination {
     }
 
     fn cutoff(&self, revenue_factor: f64, numerator: f64) -> Option<f64> {
-        if self.kind != DestinationKind::Process {
+        if self.kind != DestinationKind::Process || self.has_value_attrs() {
             return None;
         }
         let denom =
@@ -163,6 +211,7 @@ impl EconomicModel {
         }
         let mut seen = BTreeMap::<String, usize>::new();
         for (i, dest) in destinations.iter().enumerate() {
+            dest.check_value_attrs()?;
             if let Some(prev) = seen.insert(dest.name.clone(), i) {
                 return Err(MineplanningError::InvalidInput(format!(
                     "destination name {} is repeated (first at index {prev})",
@@ -214,19 +263,32 @@ impl EconomicModel {
         Ok(checked)
     }
 
+    /// Whether `name` is read only as a revenue or cost attribute, so it is not a grade.
+    pub fn is_value_attr(&self, name: &str) -> bool {
+        let reads = |attr: &Option<String>| attr.as_deref() == Some(name);
+        self.destinations
+            .iter()
+            .any(|d| reads(&d.revenue_per_t_attr) || reads(&d.cost_per_t_attr))
+            && !self.destinations.iter().any(|d| reads(&d.grade_attr))
+    }
+
     /// Marginal cut-off of a process destination against this model's first
     /// waste destination. `revenue_factor` `None` uses the factor stored on the model.
+    /// `None` when either of the two reads revenue or cost from block attributes.
     pub fn marginal_cutoff(
         &self,
         name: &str,
         revenue_factor: Option<f64>,
     ) -> Result<Option<f64>, MineplanningError> {
-        let waste = self.waste_mining_cost()?;
+        let waste = self.waste()?;
         let dest = self.destination(name)?;
         let lambda = self.lambda(revenue_factor)?;
+        if waste.has_value_attrs() {
+            return Ok(None);
+        }
         Ok(dest.cutoff(
             lambda,
-            (dest.mining_cost_per_t - waste) + dest.processing_cost_per_t,
+            (dest.mining_cost_per_t - waste.mining_cost_per_t) + dest.processing_cost_per_t,
         ))
     }
 
@@ -247,11 +309,10 @@ impl EconomicModel {
             .ok_or_else(|| MineplanningError::InvalidInput(format!("no destination named {name}")))
     }
 
-    fn waste_mining_cost(&self) -> Result<f64, MineplanningError> {
+    fn waste(&self) -> Result<&Destination, MineplanningError> {
         self.destinations
             .iter()
             .find(|d| d.kind == DestinationKind::Waste)
-            .map(|d| d.mining_cost_per_t)
             .ok_or_else(|| {
                 MineplanningError::InvalidInput(
                     "marginal cut-off needs a waste destination on the economic model".into(),
@@ -329,8 +390,30 @@ struct EvalDest {
     selling: f64,
     recovery: f64,
     scale: f64,
-    /// Index into the grade-array list. `None` for waste.
+    /// Indices into the attribute list. `None` for waste.
     grade_slot: Option<usize>,
+    revenue_slot: Option<usize>,
+    cost_slot: Option<usize>,
+}
+
+/// A block attribute the routing reads.
+struct Attribute {
+    name: String,
+    /// A grade or a revenue must not be negative; a cost may be a credit.
+    signed: bool,
+}
+
+impl Attribute {
+    fn check(&self, value: f64, i: usize) -> Result<(), MineplanningError> {
+        if value.is_finite() && (self.signed || value >= 0.0) {
+            return Ok(());
+        }
+        let floor = if self.signed { "" } else { " and >= 0" };
+        Err(MineplanningError::InvalidInput(format!(
+            "attribute {} at block {i} must be finite{floor} on a rock block",
+            self.name
+        )))
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -412,12 +495,12 @@ fn value_blocks(
         }
     }
     let lambda = econ.lambda(revenue_factor)?;
-    let (eval_dests, grade_names) = routing(grid, econ, |name| grades.contains_key(name))?;
+    let (eval_dests, attributes) = routing(grid, econ, |name| grades.contains_key(name))?;
     let default_z = grid.top_centroid_z();
 
-    let grade_cols: Vec<&[f64]> = grade_names
+    let grade_cols: Vec<&[f64]> = attributes
         .iter()
-        .map(|name| grades[name].as_slice())
+        .map(|a| grades[&a.name].as_slice())
         .collect();
 
     for i in 0..n {
@@ -425,7 +508,7 @@ fn value_blocks(
             continue;
         }
         for (slot, col) in grade_cols.iter().enumerate() {
-            check_grade(col[i], &grade_names[slot], i)?;
+            attributes[slot].check(col[i], i)?;
         }
     }
 
@@ -518,9 +601,9 @@ pub fn evaluate_expected_economics(
         None => vec![1.0 / s as f64; s],
     };
     let lambda = econ.lambda(revenue_factor)?;
-    let (eval_dests, grade_names) = routing(grid, econ, |name| attrs.grades.contains_key(name))?;
-    let mut grade_cols: Vec<(&[f64], usize)> = Vec::with_capacity(grade_names.len());
-    for name in &grade_names {
+    let (eval_dests, attributes) = routing(grid, econ, |name| attrs.grades.contains_key(name))?;
+    let mut grade_cols: Vec<(&[f64], usize)> = Vec::with_capacity(attributes.len());
+    for Attribute { name, .. } in &attributes {
         let col = attrs.grades[name].as_slice();
         grade_cols.push((col, stride(col.len(), &format!("grade {name}"))?));
     }
@@ -532,7 +615,7 @@ pub fn evaluate_expected_economics(
                 continue;
             }
             for (slot, (col, st)) in grade_cols.iter().enumerate() {
-                check_grade(col[at(*st, i, k)], &grade_names[slot], i)?;
+                attributes[slot].check(col[at(*st, i, k)], i)?;
             }
         }
     }
@@ -605,15 +688,6 @@ fn is_air(rho: f64) -> bool {
     rho == 0.0 || rho.is_nan()
 }
 
-fn check_grade(g: f64, name: &str, i: usize) -> Result<(), MineplanningError> {
-    if !g.is_finite() || g < 0.0 {
-        return Err(MineplanningError::InvalidInput(format!(
-            "grade {name} at block {i} must be finite and >= 0 on a rock block"
-        )));
-    }
-    Ok(())
-}
-
 fn collect_rows(rows: Vec<Row>) -> BlockValuation {
     let n = rows.len();
     let mut value = Vec::with_capacity(n);
@@ -640,43 +714,57 @@ fn collect_rows(rows: Vec<Row>) -> BlockValuation {
     }
 }
 
-/// Destinations in routing order (waste first, then ascending mining plus processing
-/// cost, then the caller's order) and the grade attributes they read.
+/// Destinations in routing order (waste first, then ascending constant mining plus processing
+/// cost, then the caller's order) and the block attributes they read.
 fn routing(
     grid: &BlockGrid,
     econ: &EconomicModel,
     has_grade: impl Fn(&str) -> bool,
-) -> Result<(Vec<EvalDest>, Vec<String>), MineplanningError> {
+) -> Result<(Vec<EvalDest>, Vec<Attribute>), MineplanningError> {
     if grid.rotation[1] != 0.0 || grid.rotation[2] != 0.0 {
         return Err(MineplanningError::InvalidInput(format!(
             "depth costs need level benches; the grid rotation has dip {} and rake {}",
             grid.rotation[1], grid.rotation[2]
         )));
     }
-    let mut grade_names: Vec<String> = Vec::new();
+    let mut attributes: Vec<Attribute> = Vec::new();
+    let mut slot_of = |name: &String, signed: bool| {
+        if !has_grade(name) {
+            return Err(MineplanningError::InvalidInput(format!(
+                "attribute {name} is not on the block model"
+            )));
+        }
+        if let Some(slot) = attributes.iter().position(|a| &a.name == name) {
+            attributes[slot].signed &= signed;
+            return Ok(slot);
+        }
+        attributes.push(Attribute {
+            name: name.clone(),
+            signed,
+        });
+        Ok(attributes.len() - 1)
+    };
     let mut eval_dests = Vec::with_capacity(econ.destinations.len());
     for (index, dest) in econ.destinations.iter().enumerate() {
         let grade_slot = match dest.kind {
             DestinationKind::Waste => None,
             DestinationKind::Process => {
-                let name = dest.grade_attr.clone().ok_or_else(|| {
+                let name = dest.grade_attr.as_ref().ok_or_else(|| {
                     MineplanningError::InvalidInput(format!(
                         "process destination {} needs grade_attr",
                         dest.name
                     ))
                 })?;
-                if !has_grade(&name) {
-                    return Err(MineplanningError::InvalidInput(format!(
-                        "grade attribute {name} is not on the block model"
-                    )));
-                }
-                if let Some(pos) = grade_names.iter().position(|n| n == &name) {
-                    Some(pos)
-                } else {
-                    grade_names.push(name);
-                    Some(grade_names.len() - 1)
-                }
+                Some(slot_of(name, false)?)
             }
+        };
+        let revenue_slot = match &dest.revenue_per_t_attr {
+            Some(name) => Some(slot_of(name, false)?),
+            None => None,
+        };
+        let cost_slot = match &dest.cost_per_t_attr {
+            Some(name) => Some(slot_of(name, true)?),
+            None => None,
         };
         eval_dests.push(EvalDest {
             index,
@@ -691,6 +779,8 @@ fn routing(
             recovery: dest.recovery,
             scale: dest.grade_scale,
             grade_slot,
+            revenue_slot,
+            cost_slot,
         });
     }
     // Waste first, then ascending mining + processing cost, then the caller's order.
@@ -704,14 +794,14 @@ fn routing(
             .then(a.unit_cost.total_cmp(&b.unit_cost))
             .then(a.index.cmp(&b.index))
     });
-    Ok((eval_dests, grade_names))
+    Ok((eval_dests, attributes))
 }
 
-/// Route a block of density `rho` and `volume` at centroid elevation `z` whose grade in
-/// slot `k` is `grade(k)`.
+/// Route a block of density `rho` and `volume` at centroid elevation `z` whose attribute in
+/// slot `k` is `attribute(k)`.
 fn route(
     rho: f64,
-    grade: impl Fn(usize) -> f64,
+    attribute: impl Fn(usize) -> f64,
     dests: &[EvalDest],
     lambda: f64,
     volume: f64,
@@ -730,13 +820,16 @@ fn route(
     let mut best_grade = 0.0;
     for dest in dests {
         let z_ref = dest.reference_z.unwrap_or(default_z);
-        let mining = dest.mining + dest.depth * (z_ref - z).max(0.0);
+        let mining = dest.mining
+            + dest.depth * (z_ref - z).max(0.0)
+            + dest.cost_slot.map_or(0.0, &attribute);
         let (f, grade) = match dest.kind {
             DestinationKind::Waste => (-tonnes * mining, 0.0),
             DestinationKind::Process => {
-                let grade = grade(dest.grade_slot.expect("process dest has a grade"));
+                let grade = attribute(dest.grade_slot.expect("process dest has a grade"));
                 let revenue =
-                    tonnes * (grade * dest.scale) * dest.recovery * (dest.price - dest.selling);
+                    tonnes * (grade * dest.scale) * dest.recovery * (dest.price - dest.selling)
+                        + tonnes * dest.revenue_slot.map_or(0.0, &attribute);
                 let cost = tonnes * (mining + dest.processing);
                 (lambda * revenue - cost, grade)
             }

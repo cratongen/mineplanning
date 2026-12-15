@@ -641,6 +641,18 @@ fn increment_components(
     comps.into_iter().map(|c| c.2).collect()
 }
 
+/// The columns of `grades` that are grades. Revenue and cost attributes travel in the same map.
+fn reported<'a>(
+    econ: &EconomicModel,
+    grades: &'a BTreeMap<String, Vec<f64>>,
+) -> Vec<(&'a str, &'a [f64])> {
+    grades
+        .iter()
+        .filter(|(name, _)| !econ.is_value_attr(name))
+        .map(|(name, g)| (name.as_str(), g.as_slice()))
+        .collect()
+}
+
 /// Partition the envelope of `ordering` into width-enforced, precedence-closed,
 /// nested phases and tabulate their reserves at `revenue_factor`.
 pub fn select_pushbacks(
@@ -779,7 +791,7 @@ pub fn select_pushbacks(
             phase_parent.push(p as i32);
         }
     }
-    let reserves = evaluate_pit_reserves(grid, &val, grades, &phase_of_block)?;
+    let reserves = evaluate_pit_reserves(grid, &val, &reported(econ, grades), &phase_of_block)?;
     Ok(PushbackResult {
         num_phases: phase_parent.len(),
         phase_of_block,
@@ -806,7 +818,7 @@ pub fn evaluate_phase_reserves(
     revenue_factor: f64,
 ) -> Result<(BlockValuation, PitReserves), MineplanningError> {
     let val = evaluate_economics(grid, econ, density, grades, Some(revenue_factor))?;
-    let res = evaluate_pit_reserves(grid, &val, grades, phase_of_block)?;
+    let res = evaluate_pit_reserves(grid, &val, &reported(econ, grades), phase_of_block)?;
     Ok((val, res))
 }
 

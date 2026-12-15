@@ -2,7 +2,7 @@
 
 The model is a 40 x 40 x 15 grid of 10 m blocks with a lognormal copper grade.
 Two geotechnical domains split it east and west, and the east domain is flatter
-on its north wall.
+on its north wall. The last part reads revenue and cost per tonne from block attributes.
 """
 
 import mineplanning as mp
@@ -94,3 +94,26 @@ rock = columns["density"] * 1000.0
 assert np.isclose(val.tonnes.sum(), rock.sum(), rtol=1e-12)
 assert np.isclose(val.contained_metal.sum(), (rock * columns["cu"] * 0.01)[ore].sum(), rtol=1e-12)
 assert graph.is_closed(pit)
+
+# Recovery that rises with grade, and a mining cost per domain, as block attributes.
+recovery = np.minimum(0.92, 0.70 + 0.4 * columns["cu"])
+columns["smelter_return"] = 0.01 * columns["cu"] * recovery * (8500.0 - 500.0)
+columns["rock_cost"] = np.where(columns["domain"] == 1, 2.20, 2.90)
+by_block = mp.EconomicModel(
+    [
+        mp.Destination("waste", kind="waste", cost_per_t_attr="rock_cost"),
+        mp.Destination(
+            "mill",
+            grade_attr="cu",
+            grade_scale=0.01,
+            processing_cost_per_t=14.00,
+            revenue_per_t_attr="smelter_return",
+            cost_per_t_attr="rock_cost",
+        ),
+    ]
+)
+val = mp.evaluate_economics(model, by_block)
+ore = val.ore_tonnes > 0
+print(f"ore blocks with grade-dependent recovery: {ore.sum()}, value {val.value[ore].sum():,.0f}")
+margin = columns["smelter_return"] - 14.00
+assert np.allclose(val.value, rock * (np.maximum(margin, 0.0) - columns["rock_cost"]), rtol=1e-9)

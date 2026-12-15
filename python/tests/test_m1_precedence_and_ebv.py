@@ -186,3 +186,66 @@ def test_cutoff_grades_tie_waste_and_zero_value():
     assert abs(val.value[0] - (-tonnes * 2.0)) < 1e-11
     assert abs(val.value[1]) < 1e-11
     assert val.destination_idx[1] == 1
+
+
+def test_revenue_and_cost_per_tonne_from_block_attributes():
+    """Grade-dependent recovery and by-rock mining costs, as caller-supplied arrays."""
+    rng = np.random.default_rng(11)
+    n = 8 * 7 * 6
+    density = rng.uniform(2.4, 3.0, n)
+    density[:5] = 0.0
+    grade = rng.lognormal(0.0, 0.8, n)
+    recovery = np.minimum(0.95, 0.6 + 0.1 * grade)
+    columns = {
+        "density": density,
+        "ni": grade,
+        "revenue": grade * 0.01 * recovery * 5000.0,
+        "cost": 8.0 - 2.0 * (grade > 2.0) * grade,  # a credit can turn a cost negative
+        "mining": np.where(rng.random(n) < 0.5, 2.0, 3.5),
+    }
+    waste = mp.Destination("waste", kind="waste", mining_cost_per_t=0.5, cost_per_t_attr="mining")
+    plant = mp.Destination(
+        "plant",
+        grade_attr="ni",
+        grade_scale=0.01,
+        price=100.0,
+        recovery=0.5,
+        processing_cost_per_t=3.0,
+        revenue_per_t_attr="revenue",
+        cost_per_t_attr="cost",
+    )
+    econ = mp.EconomicModel([waste, plant])
+    model = Blocks((8, 7, 6), columns=columns)
+    tonnes = density * 1000.0
+    metal = tonnes * grade * 0.01
+    before = None
+    for factor in (0.4, 0.7, 1.0):
+        val = mp.evaluate_economics(model, econ, revenue_factor=factor)
+        as_waste = -tonnes * (0.5 + columns["mining"])
+        as_ore = factor * (metal * 0.5 * 100.0 + tonnes * columns["revenue"]) - tonnes * (
+            3.0 + columns["cost"]
+        )
+        np.testing.assert_allclose(val.value, np.maximum(as_waste, as_ore), rtol=1e-12)
+        ore = val.ore_tonnes > 0
+        assert 0 < ore.sum() < n
+        np.testing.assert_allclose(val.recovered_metal.sum(), 0.5 * metal[ore].sum(), rtol=1e-12)
+        assert before is None or np.all(val.value >= before)
+        before = val.value
+
+    # The expectation over identical realisations is the plain value.
+    sims = {"revenue": np.repeat(columns["revenue"][:, None], 3, axis=1)}
+    np.testing.assert_allclose(mp.evaluate_economics(model, econ, grades=sims).value, before, rtol=1e-12)
+
+    # No single cut-off grade exists, and the reserves list grades only.
+    assert plant.breakeven_cutoff is None and econ.marginal_cutoff("plant") is None
+    by_phase, _, _ = mp.evaluate_pit_reserves(model, econ, np.zeros(n, np.int32))
+    assert [c for c in by_phase.column_names if c.startswith("grade_")] == ["grade_ni"]
+    assert type(econ).from_json(econ.to_json()) == econ
+    assert plant.revenue_per_t_attr == "revenue" and waste.cost_per_t_attr == "mining"
+
+    with pytest.raises(mp.InvalidInput, match="does not take a revenue attribute"):
+        mp.Destination("waste", kind="waste", revenue_per_t_attr="revenue")
+    with pytest.raises(mp.InvalidInput, match="revenue.*>= 0"):
+        mp.evaluate_economics(model, econ, grades={"revenue": columns["revenue"] - 1e6})
+    with pytest.raises(mp.InvalidInput, match="cost.*finite"):
+        mp.evaluate_economics(model, econ, grades={"cost": np.full(n, np.nan)})

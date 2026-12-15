@@ -202,9 +202,10 @@ def evaluate_economics(
         per realisation. Zero or NaN marks air, which gets value 0 and destination
         index -1.
     grades
-        Grade arrays keyed by each process destination's ``grade_attr``, shape
-        ``(N,)`` or ``(N, S)``. A missing key reads the column of that name from
-        ``model``. An ``(N,)`` array holds in every realisation.
+        Arrays keyed by each destination's ``grade_attr``, ``revenue_per_t_attr`` and
+        ``cost_per_t_attr``, shape ``(N,)`` or ``(N, S)``. A missing key reads the column of
+        that name from ``model``. An ``(N,)`` array holds in every realisation. Grades and
+        revenues must be >= 0 on rock blocks; costs may be negative.
     revenue_factor
         Multiplies revenue. None uses ``econ.revenue_factor``.
     probabilities
@@ -239,6 +240,12 @@ def evaluate_economics(
     return _ext._evaluate_economics(m.grid, econ, rho, cols, revenue_factor, n_s, probs)
 
 
+def _attributes(econ: _ext.EconomicModel) -> set[str]:
+    """Block attributes the destinations read: grades, and revenue and cost per tonne."""
+    read = ((d.grade_attr, d.revenue_per_t_attr, d.cost_per_t_attr) for d in econ.destinations)
+    return {name for names in read for name in names if name is not None}
+
+
 def _scenario_column(m: Model, value: Any, what: str) -> np.ndarray:
     """A column or array as (N,) or block-major (N, S) floats."""
     if not isinstance(value, str) and np.ndim(value) == 2:
@@ -262,7 +269,7 @@ def _economics_arrays(
         raise InvalidInput(f"density column {density!r} is in {m.units[density]!r}; pass t/m3")
     rho = _scenario_column(m, density, "density")
     given = dict(grades or {})
-    needed = {d.grade_attr for d in econ.destinations if d.kind == "process"}
+    needed = _attributes(econ)
     cols = {name: _scenario_column(m, given.get(name, name), f"grade {name!r}") for name in needed}
     counts = {a.shape[1] for a in (rho, *cols.values()) if a.ndim == 2}
     if len(counts) > 1:
@@ -304,7 +311,7 @@ def _economics_inputs(
         raise InvalidInput(f"density column {density!r} is in {m.units[density]!r}; pass t/m3")
     rho = floats(column(m, density, "density"), "density")
     given = dict(grades or {})
-    needed = {d.grade_attr for d in econ.destinations if d.kind == "process"}
+    needed = _attributes(econ)
     cols = {
         name: floats(column(m, given.get(name, name), f"grade {name!r}"), f"grade {name!r}")
         for name in needed

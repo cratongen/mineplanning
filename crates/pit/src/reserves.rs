@@ -125,7 +125,7 @@ fn table(mut keys: Vec<Column>, accs: &[&Acc], grade_names: &[String]) -> Table 
 pub fn evaluate_pit_reserves(
     grid: &BlockGrid,
     val: &BlockValuation,
-    grades: &BTreeMap<String, Vec<f64>>,
+    grades: &[(&str, &[f64])],
     phase_of_block: &[i32],
 ) -> Result<PitReserves, MineplanningError> {
     let n = grid.n_blocks();
@@ -136,8 +136,8 @@ pub fn evaluate_pit_reserves(
             val.tonnes.len()
         )));
     }
-    let grade_names: Vec<String> = grades.keys().cloned().collect();
-    let grade_cols: Vec<&[f64]> = grades.values().map(|v| v.as_slice()).collect();
+    let grade_names: Vec<String> = grades.iter().map(|(name, _)| (*name).into()).collect();
+    let grade_cols: Vec<&[f64]> = grades.iter().map(|(_, g)| *g).collect();
     for (name, g) in grades {
         if g.len() != n {
             return Err(MineplanningError::InvalidInput(format!(

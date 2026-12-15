@@ -19,6 +19,22 @@ same as sending it to waste. `econ.breakeven_cutoff("mill")` is the grade at
 which milling pays for mining and processing. Both follow Lane (1988), and both
 scale as one over the revenue factor.
 
+## Revenue and cost per block
+
+Constant prices, recoveries and costs do not fit every deposit. Recovery may rise with grade, a
+by-product may add revenue, or the mining cost may depend on the rock. Work out
+those terms yourself, in currency per tonne of block, and name the columns on the
+destination:
+
+- `revenue_per_t_attr` adds to the revenue, so the revenue factor scales it. It must be zero or more.
+- `cost_per_t_attr` adds to the cost. A negative value is a credit that the revenue factor does not touch.
+
+Both add to the constant terms, which default to zero. The value of a block stays
+`revenue factor * revenue - cost`, so nested shells still nest. Two outputs need care.
+`recovered_metal` still uses the constant `recovery`, and a destination with either
+attribute has no single cut-off grade, so its cut-offs are `None`. Stope candidates
+need constant terms and raise `InvalidInput`.
+
 ## Slope precedence
 
 Each row of a `SlopeSectorTable` gives one knot: a domain, a wall azimuth, the
@@ -138,6 +154,37 @@ print(f"closure of the ore: {pit.sum()} blocks, closed: {graph.is_closed(pit)}")
 ```text
 PrecedenceGraph(864 nodes, 9450 arcs)
 closure of the ore: 831 blocks, closed: True
+```
+
+A recovery that rises with grade, passed as revenue per tonne, and the smaller graph of the blocks with a positive value:
+
+```python
+cu = model["columns"]["cu"]
+recovery = np.minimum(0.92, 0.70 + 0.4 * cu)
+model["columns"]["net_smelter_return"] = 0.01 * cu * recovery * (8500.0 - 500.0)
+by_block = mp.EconomicModel(
+    [
+        mp.Destination("waste", kind="waste", mining_cost_per_t=2.5),
+        mp.Destination(
+            "mill",
+            grade_attr="cu",
+            grade_scale=0.01,
+            revenue_per_t_attr="net_smelter_return",
+            mining_cost_per_t=2.5,
+            processing_cost_per_t=14.0,
+        ),
+    ]
+)
+value = mp.evaluate_economics(model, by_block).value
+small = mp.build_slope_precedence(model, slopes, max_bench_span=4, seeds=value > 0)
+pits = [mp.solve_ultimate_pit(model, g, by_block) for g in (graph, small)]
+print(f"{small.n_arcs} arcs instead of {graph.n_arcs}, value {pits[1].total_value:,.0f}")
+print(f"same pit: {np.array_equal(pits[0].mask, pits[1].mask)}")
+```
+
+```text
+8376 arcs instead of 9450, value 14,788,833
+same pit: True
 ```
 
 The full script, with its checks and printed output, is on the [Value and precedence](../examples/01-value-and-precedence.md) example page.

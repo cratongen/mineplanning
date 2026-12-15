@@ -187,6 +187,10 @@ assert dev.min_stope_clearance_m >= 10.0 - 1e-6
 - **No stored EBV column.** Pass `mp.EconomicModel` with grades and density. `mp.evaluate_economics`,
   `mp.solve_ultimate_pit`, and `mp.solve_nested_shells` compute block values on the fly. Use
   `mp.pseudoflow_max_closure` only when you already hold raw node weights.
+- **Revenue or cost that varies by block.** For a grade-dependent recovery, a by-product or a cost by rock
+  type, compute currency per tonne of block and name the columns in `mp.Destination` with
+  `revenue_per_t_attr` (scaled by the revenue factor, >= 0) and `cost_per_t_attr`. They add to the constant
+  terms, and cut-off grades become `None`.
 - **Large models.** Pass `seeds=value > 0` to `mp.build_slope_precedence`, valued at the largest revenue
   factor (over realisations, positive in any of them). The pits are the same on a smaller graph.
 - **Keyword-only options and immutability.** Pass optional parameters by keyword as `_mineplanning.pyi`

@@ -73,7 +73,8 @@ API follows the `cratongen` family conventions:
 
 1. **Block economic value and cut-off**: on-the-fly multi-destination economic
    block value (mill, leach, dump, waste) from grade, density, recovery, price,
-   mining cost, and processing cost functions at any revenue factor, plus
+   mining cost, and processing cost functions, or from revenue and cost per
+   tonne given block by block, at any revenue factor, plus
    break-even and marginal cut-off evaluation without persisting static EBV
    columns.
 2. **Slope precedence from variable slope angles by sector**: shared

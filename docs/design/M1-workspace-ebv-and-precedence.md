@@ -38,6 +38,8 @@ class Destination:
         processing_cost_per_t: float = 0.0,
         depth_cost_per_t_m: float = 0.0,
         reference_z: float | None = None,
+        revenue_per_t_attr: str | None = None,
+        cost_per_t_attr: str | None = None,
     ) -> None: ...
     @property
     def name(self) -> str: ...

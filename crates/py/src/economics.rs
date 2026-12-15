@@ -16,6 +16,12 @@ use crate::{GridArgs, SubArgs, frozen, grid, invalid, subblocks, to_py};
 /// selling_cost)` times the revenue factor, less the mining and processing cost per tonne. Waste
 /// charges the mining cost. `depth_cost_per_t_m` adds a mining cost for each metre the block
 /// centroid sits below `reference_z`.
+///
+/// `revenue_per_t_attr` and `cost_per_t_attr` name block attributes in currency per tonne of
+/// block, for what a constant cannot express: a recovery that depends on grade, a by-product, a
+/// cost by rock type. They add to the constant terms, and the revenue factor scales the revenue
+/// one. Waste takes only the cost. `recovery` still sets `recovered_metal`, and a destination
+/// that reads either attribute has no cut-off grade.
 #[pyclass(
     module = "mineplanning",
     name = "Destination",
@@ -51,6 +57,8 @@ impl PyDestination {
         processing_cost_per_t = 0.0,
         depth_cost_per_t_m = 0.0,
         reference_z = None,
+        revenue_per_t_attr = None,
+        cost_per_t_attr = None,
     ))]
     fn new(
         name: String,
@@ -64,6 +72,8 @@ impl PyDestination {
         processing_cost_per_t: f64,
         depth_cost_per_t_m: f64,
         reference_z: Option<f64>,
+        revenue_per_t_attr: Option<String>,
+        cost_per_t_attr: Option<String>,
     ) -> PyResult<Self> {
         let kind = match kind {
             "process" => DestinationKind::Process,
@@ -87,6 +97,7 @@ impl PyDestination {
             depth_cost_per_t_m,
             reference_z,
         )
+        .and_then(|d| d.with_value_attrs(revenue_per_t_attr, cost_per_t_attr))
         .map(|inner| Self { inner })
         .map_err(to_py)
     }
@@ -136,6 +147,14 @@ impl PyDestination {
         self.inner.reference_z
     }
     #[getter]
+    fn revenue_per_t_attr(&self) -> Option<&str> {
+        self.inner.revenue_per_t_attr.as_deref()
+    }
+    #[getter]
+    fn cost_per_t_attr(&self) -> Option<&str> {
+        self.inner.cost_per_t_attr.as_deref()
+    }
+    #[getter]
     fn breakeven_cutoff(&self) -> Option<f64> {
         self.inner.breakeven_cutoff()
     }
@@ -165,6 +184,7 @@ impl PyDestination {
             d.depth_cost_per_t_m,
             d.reference_z,
         )
+        .and_then(|new| new.with_value_attrs(d.revenue_per_t_attr, d.cost_per_t_attr))
         .map(|inner| Self { inner })
         .map_err(to_py)
     }
