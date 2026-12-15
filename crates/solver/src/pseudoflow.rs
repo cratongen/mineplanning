@@ -124,6 +124,16 @@ fn build_in_arc_idx(graph: &PrecedenceGraph) -> Vec<u32> {
 impl PseudoflowWorkspace {
     /// Initialize a cold-start normalized forest for `graph` and `weights`.
     pub fn new(graph: &PrecedenceGraph, weights: &[f64]) -> Result<Self, MineplanningError> {
+        Self::with_tie_threshold(graph, weights, scaled_tie_threshold(weights))
+    }
+
+    /// [`Self::new`] with the excess up to which a tree counts as weak. Labels and buckets
+    /// depend on it, so it is set here or in [`Self::warm_update_with`], not between solves.
+    pub fn with_tie_threshold(
+        graph: &PrecedenceGraph,
+        weights: &[f64],
+        tie_threshold: f64,
+    ) -> Result<Self, MineplanningError> {
         let n = graph.n_nodes() as usize;
         validate_weights(n, weights)?;
         if graph.n_arcs() > ARC_MASK as usize {
@@ -143,7 +153,7 @@ impl PseudoflowWorkspace {
             next_sibling: vec![NONE; n],
             prev_sibling: vec![NONE; n],
             arc_flow: vec![0.0; graph.n_arcs()],
-            tie_threshold: scaled_tie_threshold(weights),
+            tie_threshold,
             label_count: vec![0u32; n + 1],
             restarts: 0,
             in_arc_idx: build_in_arc_idx(graph),
@@ -604,15 +614,25 @@ impl PseudoflowWorkspace {
     /// rising revenue factor) the labels stay valid and are kept; otherwise they restart at 1.
     pub fn warm_update(
         &mut self,
+        graph: &PrecedenceGraph,
+        new_weights: &[f64],
+    ) -> Result<(), MineplanningError> {
+        self.warm_update_with(graph, new_weights, scaled_tie_threshold(new_weights))
+    }
+
+    /// [`Self::warm_update`] with an explicit tie threshold.
+    pub fn warm_update_with(
+        &mut self,
         _graph: &PrecedenceGraph,
         new_weights: &[f64],
+        tie_threshold: f64,
     ) -> Result<(), MineplanningError> {
         validate_weights(self.n_nodes, new_weights)?;
         let monotone_increasing = new_weights
             .iter()
             .zip(&self.weights)
             .all(|(&w_new, &w_old)| w_new >= w_old);
-        self.tie_threshold = scaled_tie_threshold(new_weights);
+        self.tie_threshold = tie_threshold;
         for (i, &w_new) in new_weights.iter().enumerate() {
             let delta = w_new - self.weights[i];
             self.weights[i] = w_new;
@@ -685,6 +705,28 @@ impl PseudoflowWorkspace {
             }
         }
         mask
+    }
+
+    /// Upper bound on the weight of every closure, read from the flow alone. No precedence arc
+    /// leaves a closure `C`, so `w(C) = sum_{v in C} e(v) - flow into C` with
+    /// `e(v) = w(v) + inflow(v) - outflow(v)`, and for any flow `>= 0` that is at most
+    /// `sum_v max(0, e(v))`. It needs no forest invariant, so it stays valid for a flow that
+    /// drifted over many warm starts, and it is tight at a maximum closure.
+    pub fn flow_bound(&self, graph: &PrecedenceGraph) -> f64 {
+        let (out_off, in_off) = (graph.out_offsets(), graph.in_offsets());
+        let mut sum = mineplanning_core::NeumaierSum::new();
+        for u in 0..self.n_nodes {
+            let mut e = mineplanning_core::NeumaierSum::new();
+            e.add(self.weights[u]);
+            for &f in &self.arc_flow[out_off[u] as usize..out_off[u + 1] as usize] {
+                e.add(-f);
+            }
+            for &a in &self.in_arc_idx[in_off[u] as usize..in_off[u + 1] as usize] {
+                e.add(self.arc_flow[a as usize]);
+            }
+            sum.add(e.total().max(0.0));
+        }
+        sum.total()
     }
 
     /// Total weight of the nodes in `mask`.
@@ -954,6 +996,56 @@ mod tests {
                 dinic_minimal_closure(&graph, &down_weights),
                 "trial {trial} warm Path B"
             );
+        }
+    }
+
+    /// Lagrangian-like repricing: every weight moves at each step, both ways, under a tie
+    /// threshold far below the default. The flow bound holds before and after each solve.
+    #[test]
+    fn warm_repricing_matches_dinic_and_the_flow_bound_is_tight() {
+        use mineplanning_core::rng::Xoshiro256PlusPlus;
+
+        for trial in 0..20u64 {
+            let mut rng = Xoshiro256PlusPlus::stream(415, trial);
+            let n = 40usize;
+            let mut arcs = Vec::new();
+            for u in 0..n {
+                for v in (u + 1)..n {
+                    if rng.next_u64() % 100 < 12 {
+                        arcs.push((u as u32, v as u32));
+                    }
+                }
+            }
+            let graph = PrecedenceGraph::from_arcs(n as u32, arcs).unwrap();
+            let mut draw = || (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64 * 2e4 - 1e4;
+            let mut forest: Option<PseudoflowWorkspace> = None;
+            for step in 0..20 {
+                let w: Vec<f64> = (0..n).map(|_| draw()).collect();
+                let tie = 1e-3 * scaled_tie_threshold(&w);
+                let ws = match forest.take() {
+                    Some(mut ws) => {
+                        ws.warm_update_with(&graph, &w, tie).unwrap();
+                        ws
+                    }
+                    None => PseudoflowWorkspace::with_tie_threshold(&graph, &w, tie).unwrap(),
+                };
+                let ws = forest.insert(ws);
+                assert_eq!(ws.tie_threshold, tie);
+                let unsolved = ws.flow_bound(&graph);
+                run_workspace(&graph, ws, SelectionRule::LowestLabel, step > 0).unwrap();
+                let mask = ws.closure_mask(&graph);
+                assert_eq!(
+                    mask,
+                    dinic_minimal_closure(&graph, &w),
+                    "trial {trial} step {step}"
+                );
+                let (weight, bound) = (ws.closure_weight(&mask), ws.flow_bound(&graph));
+                let slack = n as f64 * tie + 1e-13 * w.iter().map(|x| x.abs()).sum::<f64>();
+                assert!(
+                    (bound - weight).abs() <= slack && unsolved >= weight - slack,
+                    "trial {trial} step {step}: weight {weight}, bound {bound}, before the solve {unsolved}"
+                );
+            }
         }
     }
 
