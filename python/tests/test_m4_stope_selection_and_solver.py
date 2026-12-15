@@ -1048,3 +1048,7 @@ def test_mip_result_does_not_depend_on_thread_count():
     legacy += '"lp":{"primal_tol":1e-7,"dual_tol":1e-7,"max_iterations":null,"refactor_interval":60}}'
     old = mp.MipSettings.from_json(legacy)
     assert old.threads == 0 and old.seed == 0
+    # So do reports saved before failed nodes were counted.
+    saved = json.loads(report.to_json())
+    assert saved.pop("nodes_failed") == report.nodes_failed == 0
+    assert mp.MipReport.from_json(json.dumps(saved)) == report

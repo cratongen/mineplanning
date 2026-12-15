@@ -230,7 +230,7 @@ pub fn solve_selection(
 
     let mut status = MipStatus::Optimal;
     let (mut inc, mut bound) = (0.0, 0.0);
-    let (mut nodes, mut iters) = (0, 0);
+    let (mut nodes, mut failed, mut iters) = (0, 0, 0);
     for r in &reports {
         let rep = &r.report;
         match rep.status {
@@ -248,6 +248,7 @@ pub fn solve_selection(
         inc += rep.incumbent.unwrap_or(0.0);
         bound += rep.bound;
         nodes += rep.nodes_explored;
+        failed += rep.nodes_failed;
         iters += rep.lp_iterations;
     }
     let gap_abs = (bound - inc).max(0.0);
@@ -258,6 +259,7 @@ pub fn solve_selection(
         gap_abs,
         gap_rel: gap_abs / f64::abs(bound).max(1e-12),
         nodes_explored: nodes,
+        nodes_failed: failed,
         lp_iterations: iters,
         solve_time_s: clock.elapsed().as_secs_f64(),
     };
@@ -325,6 +327,7 @@ fn solve_component(
             gap_abs: 0.0,
             gap_rel: 0.0,
             nodes_explored: 0,
+            nodes_failed: 0,
             lp_iterations: 0,
             solve_time_s: 0.0,
         };
@@ -750,7 +753,7 @@ pub fn solve_cvar_selection(
                 .is_none_or(|e| cv0 >= e - TOL)
                 .then(|| (obj0, x0.clone()));
             let mut bound = f64::INFINITY;
-            let (mut nodes, mut iters) = (0u64, 0u64);
+            let (mut nodes, mut failed, mut iters) = (0u64, 0u64, 0u64);
             let mut status = MipStatus::Optimal;
             loop {
                 let left = settings.time_limit_s - clock.elapsed().as_secs_f64();
@@ -763,6 +766,7 @@ pub fn solve_cvar_selection(
                 let hint = best.as_ref().map_or(&x0, |b| &b.1);
                 let sol = BranchAndBoundSolver::new(st).solve_with_start(&mip, Some(hint))?;
                 nodes += sol.report.nodes_explored;
+                failed += sol.report.nodes_failed;
                 iters += sol.report.lp_iterations;
                 match sol.report.status {
                     MipStatus::Infeasible if best.is_none() => {
@@ -822,6 +826,7 @@ pub fn solve_cvar_selection(
                 gap_abs,
                 gap_rel: gap_abs / bound.abs().max(1e-12),
                 nodes_explored: nodes,
+                nodes_failed: failed,
                 lp_iterations: iters,
                 solve_time_s: 0.0,
             };

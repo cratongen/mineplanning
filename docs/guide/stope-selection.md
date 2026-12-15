@@ -167,8 +167,11 @@ Markowitz order, threshold pivoting at 0.1) current with Forrest-Tomlin updates.
 rebuilds the factors when the non-zeros that updates added have cost more than a rebuild,
 after 500 updates, or when an entering column's residual exceeds `1e-8`. Pricing is dual
 steepest edge. The ratio test flips boxed variables to their other bound while the dual
-objective still improves (bound flipping). After 50 degenerate pivots the solver
-perturbs the costs deterministically, and a second stall falls back to Bland's rule.
+objective still improves (bound flipping). A reduced cost that ends on the wrong side of
+zero within the tolerance is set to zero by shifting its cost, so rounding steps cannot add
+up to a cycle. After 50 pivots without a better dual objective the solver perturbs the costs
+deterministically. The model's own costs come back before a solution is reported, and a
+solve that keeps stalling ends on an exact ratio test with Bland's rule.
 
 The branch-and-bound solver starts with a presolve. It tightens integer bounds, removes
 fixed columns and redundant rows, and absorbs set-packing rows that lie inside another

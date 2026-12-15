@@ -26,6 +26,11 @@
 //!
 //! The reported bound is proven: it is the best LP bound among open nodes and nodes
 //! pruned within the gap tolerance, or the incumbent when neither remains.
+//!
+//! A node LP that fails numerically from the parent's basis is solved again from the slack
+//! basis. When that fails too the node stays unsolved: it is counted in
+//! [`MipReport::nodes_failed`], its parent's bound stays in the reported bound, and the
+//! status is optimal only if that bound still closes the gap.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
@@ -36,7 +41,7 @@ use mineplanning_core::MineplanningError;
 use serde::{Deserialize, Serialize};
 
 use crate::simplex::{
-    LpModel, LpSettings, LpStatus, ScaledLp, Sense, SimplexSolver, VarStatus, WarmStart,
+    LpModel, LpSettings, LpSolution, LpStatus, ScaledLp, Sense, SimplexSolver, VarStatus, WarmStart,
 };
 use crate::stats::{self, Counter};
 
@@ -258,6 +263,7 @@ pub enum MipStatus {
     /// The gap closed within `rel_gap` or `abs_gap`.
     Optimal,
     TimeLimit,
+    /// `node_limit` was reached, or nodes stayed unsolved ([`MipReport::nodes_failed`]).
     NodeLimit,
     Infeasible,
     /// The LP relaxation is unbounded.
@@ -290,6 +296,10 @@ pub struct MipReport {
     /// `gap_abs / max(1e-12, |bound|)`.
     pub gap_rel: f64,
     pub nodes_explored: u64,
+    /// Explored nodes that stayed unsolved: the LP failed numerically twice, or its integral
+    /// solution violates the model once rounded. Their bounds stay in `bound`.
+    #[serde(default)]
+    pub nodes_failed: u64,
     pub lp_iterations: u64,
     pub solve_time_s: f64,
 }
@@ -1023,13 +1033,41 @@ struct Solved {
 enum Outcome {
     Infeasible,
     Unbounded,
-    IterationLimit(usize),
+    /// No LP solution, not even from the slack basis.
+    Failed,
     Solved(Solved),
 }
 
 struct Eval {
     iterations: u64,
     outcome: Outcome,
+}
+
+impl Ctx<'_> {
+    /// Solves a node LP from `warm` and, when that fails numerically or runs out of
+    /// iterations, from the slack basis, whose unit weights are exact. Returns the iterations
+    /// and the solution, None when both fail.
+    fn solve_lp(
+        &self,
+        bounds: (&[f64], &[f64]),
+        warm: Option<&WarmStart>,
+    ) -> Result<(u64, Option<(LpSolution, Option<WarmStart>)>), MineplanningError> {
+        let mut iterations = 0;
+        let cold = warm.is_some().then_some(None);
+        for start in [Some(warm), cold].into_iter().flatten() {
+            match self.simplex.solve_node(&self.scaled, Some(bounds), start) {
+                Ok((sol, end)) => {
+                    iterations += sol.iterations as u64;
+                    if sol.status != LpStatus::IterationLimit {
+                        return Ok((iterations, Some((sol, end))));
+                    }
+                }
+                Err(MineplanningError::SolverError { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((iterations, None))
+    }
 }
 
 fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, MineplanningError> {
@@ -1040,21 +1078,20 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
         lo[j] = l;
         up[j] = u;
     }
-    let (sol, warm) =
-        ctx.simplex
-            .solve_node(&ctx.scaled, Some((&lo, &up)), node.warm.as_deref())?;
-    let mut iterations = sol.iterations as u64;
-    let outcome = |o| {
+    let (mut iterations, solved) = ctx.solve_lp((&lo, &up), node.warm.as_deref())?;
+    let outcome = |outcome| {
         Ok(Eval {
-            iterations: sol.iterations as u64,
-            outcome: o,
+            iterations,
+            outcome,
         })
+    };
+    let Some((sol, warm)) = solved else {
+        return outcome(Outcome::Failed);
     };
     match sol.status {
         LpStatus::Infeasible => return outcome(Outcome::Infeasible),
         LpStatus::Unbounded => return outcome(Outcome::Unbounded),
-        LpStatus::IterationLimit => return outcome(Outcome::IterationLimit(sol.iterations)),
-        LpStatus::Optimal => {}
+        _ => {}
     }
     let score = ctx.to_score * sol.objective + ctx.offset_score;
     let fractional: Vec<(usize, f64)> = (0..n)
@@ -1080,11 +1117,11 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
             flo[j] = rounded[j];
             fup[j] = rounded[j];
         }
-        let (fixed, _) = ctx
-            .simplex
-            .solve_node(&ctx.scaled, Some((&flo, &fup)), warm.as_ref())?;
-        iterations += fixed.iterations as u64;
-        if fixed.status == LpStatus::Optimal {
+        let (spent, fixed) = ctx.solve_lp((&flo, &fup), warm.as_ref())?;
+        iterations += spent;
+        if let Some((fixed, _)) = fixed
+            && fixed.status == LpStatus::Optimal
+        {
             candidates.push(fixed.x);
         }
     } else {
@@ -1136,11 +1173,17 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
             } else {
                 clo[j] = v.ceil();
             }
-            let (child, _) =
-                ctx.strong
-                    .solve_node(&ctx.scaled, Some((&clo, &cup)), warm.as_ref())?;
-            iterations += child.iterations as u64;
             let dist = if d == 0 { v - v.floor() } else { v.ceil() - v };
+            let guess = dist * pc.value(j, d == 1);
+            let child = ctx
+                .strong
+                .solve_node(&ctx.scaled, Some((&clo, &cup)), warm.as_ref());
+            // The child LP only ranks the candidate, so a failure costs no more than a guess.
+            let Ok((child, _)) = child else {
+                *gain = guess;
+                continue;
+            };
+            iterations += child.iterations as u64;
             *gain = match child.status {
                 LpStatus::Optimal => {
                     let g = (score - (ctx.to_score * child.objective + ctx.offset_score)).max(0.0);
@@ -1148,7 +1191,7 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
                     g
                 }
                 LpStatus::Infeasible => f64::INFINITY,
-                _ => dist * pc.value(j, d == 1),
+                _ => guess,
             };
         }
         consider(&mut branch, j, v, product_score(gains[0], gains[1]));
@@ -1259,8 +1302,10 @@ impl BranchAndBoundSolver {
             Sense::Minimize => -1.0,
         };
         let feas_tol = 1e-6;
+        // True when `x` is feasible, whether it improves the incumbent or not.
         let offer = |inc: &mut Option<(f64, Vec<f64>)>, x: Vec<f64>| {
-            if model.is_feasible(&x, feas_tol) {
+            let feasible = model.is_feasible(&x, feas_tol);
+            if feasible {
                 let score = to_score * orig.objective_value(&x);
                 if inc.as_ref().is_none_or(|(best, _)| score > *best) {
                     *inc = Some((score, x));
@@ -1268,6 +1313,7 @@ impl BranchAndBoundSolver {
                     stats::set(Counter::MipIncumbentNode, stats::get(Counter::MipNodes));
                 }
             }
+            feasible
         };
         let mut incumbent: Option<(f64, Vec<f64>)> = None;
         if let Some(x0) = start
@@ -1285,11 +1331,13 @@ impl BranchAndBoundSolver {
             offer(&mut incumbent, x);
         }
         let mut nodes = 0u64;
+        let mut failed = 0u64;
         let mut lp_iters = 0u64;
         let finish = |status: MipStatus,
                       incumbent: Option<(f64, Vec<f64>)>,
                       open_best: f64,
                       nodes: u64,
+                      failed: u64,
                       lp_iters: u64| {
             let (incumbent_obj, x) = match incumbent {
                 Some((score, x)) => (Some(score / to_score), Some(x)),
@@ -1317,6 +1365,7 @@ impl BranchAndBoundSolver {
                     gap_abs,
                     gap_rel,
                     nodes_explored: nodes,
+                    nodes_failed: failed,
                     lp_iterations: lp_iters,
                     solve_time_s: clock.elapsed().as_secs_f64(),
                 },
@@ -1333,7 +1382,7 @@ impl BranchAndBoundSolver {
 
         let Some(pre) = presolve(model, st.integrality_tol)? else {
             let status = closed(&incumbent);
-            return Ok(finish(status, incumbent, f64::NEG_INFINITY, 0, 0));
+            return Ok(finish(status, incumbent, f64::NEG_INFINITY, 0, 0, 0));
         };
         let expand = |xr: &[f64]| {
             let mut x = pre.fixed.clone();
@@ -1345,7 +1394,7 @@ impl BranchAndBoundSolver {
         if pre.cols.is_empty() {
             offer(&mut incumbent, pre.fixed.clone());
             let status = closed(&incumbent);
-            return Ok(finish(status, incumbent, f64::NEG_INFINITY, 0, 0));
+            return Ok(finish(status, incumbent, f64::NEG_INFINITY, 0, 0, 0));
         }
         let mip = &pre.mip;
         stats::set(Counter::PresolvedRows, mip.num_rows() as u64);
@@ -1370,7 +1419,12 @@ impl BranchAndBoundSolver {
             let mut seen = HashSet::new();
             let mut seen_odd = HashSet::new();
             for _ in 0..CUT_ROUNDS {
-                let (sol, end) = simplex.solve_node(&ScaledLp::new(&wlp), None, root.as_ref())?;
+                // Without an LP solution there is nothing to cut; the root node tries again.
+                let solved = simplex.solve_node(&ScaledLp::new(&wlp), None, root.as_ref());
+                let Ok((sol, end)) = solved else {
+                    root = None;
+                    break;
+                };
                 lp_iters += sol.iterations as u64;
                 if sol.status != LpStatus::Optimal {
                     root = None;
@@ -1430,6 +1484,8 @@ impl BranchAndBoundSolver {
         let mut dive: Option<Node> = None;
         let mut next_id = 1u64;
         let mut pruned_max = f64::NEG_INFINITY;
+        // Highest parent bound among the nodes left unsolved.
+        let mut failed_max = f64::NEG_INFINITY;
         heap.push(Node {
             id: 0,
             bound: f64::INFINITY,
@@ -1459,14 +1515,18 @@ impl BranchAndBoundSolver {
                 .chain(dive.as_ref().map(|nd| nd.bound))
                 .fold(f64::NEG_INFINITY, f64::max);
             if let Some((inc, _)) = &incumbent {
-                let upper = open_best.max(pruned_max).max(*inc);
+                let upper = open_best.max(pruned_max).max(failed_max).max(*inc);
                 let gap = upper - inc;
                 if gap <= st.abs_gap || gap / upper.abs().max(1e-12) <= st.rel_gap {
                     break MipStatus::Optimal;
                 }
             }
             if heap.is_empty() && dive.is_none() {
-                break closed(&incumbent);
+                break if failed > 0 && !prunable(&incumbent, failed_max) {
+                    MipStatus::NodeLimit
+                } else {
+                    closed(&incumbent)
+                };
             }
             if clock.elapsed().as_secs_f64() >= st.time_limit_s {
                 break MipStatus::TimeLimit;
@@ -1507,13 +1567,10 @@ impl BranchAndBoundSolver {
                                 .into(),
                         });
                     }
-                    Outcome::IterationLimit(it) => {
-                        return Err(MineplanningError::SolverError {
-                            solver: "branch_and_bound",
-                            message: format!(
-                                "a node LP hit the simplex iteration limit after {it} iterations"
-                            ),
-                        });
+                    Outcome::Failed => {
+                        failed += 1;
+                        failed_max = failed_max.max(node.bound);
+                        continue;
                     }
                     Outcome::Solved(s) => s,
                 };
@@ -1523,8 +1580,9 @@ impl BranchAndBoundSolver {
                 for &(j, up_branch, g) in &solved.strong {
                     pc.record(j, up_branch, g);
                 }
+                let mut feasible = false;
                 for xr in &solved.candidates {
-                    offer(&mut incumbent, expand(xr));
+                    feasible |= offer(&mut incumbent, expand(xr));
                 }
                 let bound = node.bound.min(solved.score);
                 if prunable(&incumbent, bound) {
@@ -1532,6 +1590,10 @@ impl BranchAndBoundSolver {
                     continue;
                 }
                 let Some((j, v)) = solved.branch else {
+                    if !feasible {
+                        failed += 1;
+                        failed_max = failed_max.max(bound);
+                    }
                     continue;
                 };
                 let (lo_j, up_j) = node
@@ -1583,15 +1645,18 @@ impl BranchAndBoundSolver {
             .map(|nd| nd.bound)
             .chain(dive.as_ref().map(|nd| nd.bound))
             .fold(f64::NEG_INFINITY, f64::max)
-            .max(pruned_max);
-        Ok(finish(status, incumbent, open_best, nodes, lp_iters))
+            .max(pruned_max)
+            .max(failed_max);
+        Ok(finish(
+            status, incumbent, open_best, nodes, failed, lp_iters,
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simplex::tests::{Rng, brute_force_lp};
+    use crate::simplex::tests::{Rng, brute_force_lp, zero_objective_schedule};
 
     /// Exhaustive optimum of a MIP with small integer ranges: enumerate the integer
     /// columns, and solve the remaining continuous LP by vertex enumeration.
@@ -2078,5 +2143,89 @@ mod tests {
         s.dedup();
         assert_eq!(s.len(), c.len());
         assert_eq!(simple_odd_cycle(vec![4, 2, 9, 4]), vec![4, 2, 9]);
+    }
+
+    /// Whether some assignment of units to periods, or to none, meets the model of
+    /// `zero_objective_schedule`, by enumeration.
+    fn schedule_exists(mip: &MipModel, units: usize, t: usize) -> bool {
+        let choices = (t + 1).pow(units as u32);
+        (0..choices).any(|mut code| {
+            let mut x = vec![0.0; units * t];
+            for i in 0..units {
+                // Mined from period `code % (t + 1)` on.
+                x[i * t + code % (t + 1)..(i + 1) * t].fill(1.0);
+                code /= t + 1;
+            }
+            mip.is_feasible(&x, 1e-6)
+        })
+    }
+
+    /// With no objective every basis ties, and the answer is only whether a schedule exists.
+    #[test]
+    fn zero_objective_schedules_match_enumeration() {
+        let mut rng = Rng::new(4242);
+        let mut counts = [0; 2];
+        for trial in 0..60 {
+            let (nx, nz, t) = [(3, 2, 2), (3, 2, 3), (2, 3, 3), (3, 3, 2)][trial % 4];
+            let share = [0.5, 0.7, 0.9][trial % 3];
+            let lp = zero_objective_schedule(&mut rng, (nx, nz, t), share);
+            let n = lp.num_cols();
+            let mip = MipModel::from_lp(lp, vec![true; n]).unwrap();
+            let sol = BranchAndBoundSolver::new(exact()).solve(&mip).unwrap();
+            let exists = schedule_exists(&mip, nx * nz, t);
+            let expected = if exists {
+                MipStatus::Optimal
+            } else {
+                MipStatus::Infeasible
+            };
+            assert_eq!(sol.report.status, expected, "trial {trial}");
+            assert_eq!(sol.report.nodes_failed, 0);
+            assert_eq!(sol.x.is_some(), exists);
+            counts[usize::from(exists)] += 1;
+        }
+        assert!(counts.iter().all(|&c| c > 5), "{counts:?}");
+    }
+
+    /// An iteration cap too low for many node LPs, from the parent's basis and from scratch:
+    /// the search goes on, the bound stays above the optimum, and nothing unproven is claimed.
+    #[test]
+    fn unsolved_nodes_keep_the_bound_and_never_prove_optimality() {
+        let mut rng = Rng::new(31_337);
+        let mut seen = [0; 3];
+        for trial in 0..120 {
+            let n = 8;
+            let mut mip = MipModel::new(Sense::Maximize);
+            for _ in 0..n {
+                mip.add_binary(rng.range(1.0, 9.0)).unwrap();
+            }
+            for _ in 0..5 {
+                let row: Vec<(usize, f64)> = (0..n).map(|j| (j, rng.range(1.0, 6.0))).collect();
+                mip.add_row(f64::NEG_INFINITY, rng.range(8.0, 14.0), &row)
+                    .unwrap();
+            }
+            let best = (0..1u32 << n)
+                .map(|code| (0..n).map(|j| f64::from(code >> j & 1)).collect::<Vec<_>>())
+                .filter(|x| mip.is_feasible(x, 1e-9))
+                .map(|x| mip.lp().objective_value(&x))
+                .fold(0.0, f64::max);
+            let mut settings = exact();
+            settings.lp.max_iterations = Some(2 + trial % 6);
+            let report = BranchAndBoundSolver::new(settings)
+                .solve(&mip)
+                .unwrap()
+                .report;
+            assert!(report.bound >= best - 1e-7, "trial {trial}");
+            let found = report.incumbent.is_some_and(|v| (v - best).abs() <= 1e-7);
+            match report.status {
+                MipStatus::Optimal => assert!(found, "trial {trial}"),
+                other => {
+                    assert_eq!(other, MipStatus::NodeLimit, "trial {trial}");
+                    assert!(report.nodes_failed > 0 && report.gap_abs > 0.0);
+                    seen[usize::from(report.bound.is_finite())] += 1;
+                }
+            }
+            seen[2] += usize::from(report.status == MipStatus::Optimal);
+        }
+        assert!(seen.iter().all(|&c| c > 0), "{seen:?}");
     }
 }

@@ -14,9 +14,9 @@ pub enum Counter {
     LpSolves,
     LpIterations,
     LpRefactorizations,
-    /// Cost perturbations after a run of degenerate pivots.
+    /// Cost perturbations after a run of pivots without progress.
     LpPerturbations,
-    /// Iterations under Bland's rule, after a second stall.
+    /// Iterations under Bland's rule, the last resort against stalls.
     LpBlandIterations,
     /// Whole simplex solves, in nanoseconds; the `Lp*Ns` counters below split it.
     LpNs,

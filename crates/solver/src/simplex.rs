@@ -374,10 +374,12 @@ impl Default for LpSettings {
 /// column). Solves with the factors and the pivot row follow the non-zeros of their result.
 /// Pricing is dual steepest edge, from unit weights on a caller's basis, and the entering
 /// column comes from a bound-flipping (long-step) ratio test with a Harris two-pass choice
-/// among the remaining breakpoints. After 50 consecutive degenerate pivots the non-basic costs get a
-/// deterministic lexicographic perturbation, removed at the perturbed optimum before the
-/// final iterations on the true costs; a second stall falls back to Bland's rule, which
-/// cannot cycle.
+/// among the remaining breakpoints. A reduced cost that the Harris test leaves on the wrong
+/// side of zero is moved to zero by shifting its cost, so the duals always belong to the
+/// working costs. After 50 pivots without a new highest dual objective the non-basic costs
+/// get a deterministic perturbation. At the optimum of the working costs the model's costs
+/// come back and the iterations go on from there. After ten perturbations and returns the
+/// ratio test turns exact, without shifts, and Bland's rule takes over any further stall.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SimplexSolver {
     pub settings: LpSettings,
@@ -687,6 +689,7 @@ struct Work<'a> {
     tol_p: f64,
     tol_d: f64,
     refactor_interval: usize,
+    max_rounds: usize,
 }
 
 const PIVOT_TOL: f64 = 1e-9;
@@ -697,8 +700,13 @@ const RESIDUAL_TOL: f64 = 1e-8;
 const REFACTOR_DRAG: usize = 4;
 /// Numerical guard: dual steepest-edge weights never drop below this.
 const GAMMA_FLOOR: f64 = 1e-6;
-/// Consecutive degenerate pivots before the costs are perturbed.
+/// Pivots without a new highest dual objective before the costs are perturbed.
 const STALL_PIVOTS: usize = 50;
+/// Perturbations and returns to the model's costs of one solve before the ratio test turns
+/// exact, which needs no shifts, and Bland's rule takes over the stalls.
+const MAX_ROUNDS: usize = 10;
+/// Reduced costs this close to zero, relative to the cost, are rounding and need no shift.
+const SHIFT_MIN: f64 = 1e-13;
 /// Scale of the lexicographic cost perturbation in the scaled problem.
 const PERTURBATION: f64 = 1e-7;
 
@@ -744,6 +752,7 @@ impl<'a> Work<'a> {
             tol_p: settings.primal_tol,
             tol_d: settings.dual_tol,
             refactor_interval: settings.refactor_interval.max(1),
+            max_rounds: MAX_ROUNDS,
         }
     }
 
@@ -988,6 +997,30 @@ impl<'a> Work<'a> {
         }
     }
 
+    /// Shifts the cost of non-basic `j` so that its reduced cost is zero, when it has the
+    /// wrong sign or `j` is `entering`, and returns the change of the cost. The Harris test
+    /// lets reduced costs end up to the tolerance on the wrong side. Left there, a later pivot
+    /// on such a column zeroes its reduced cost and not the duals behind it, and when the duals
+    /// are recomputed the gap comes back as bound flips that undo the progress: a cycle.
+    fn shift(&mut self, j: usize, entering: bool) -> f64 {
+        let d = self.d[j];
+        let wrong = match self.status[j] {
+            VarStatus::AtLower => d < 0.0,
+            VarStatus::AtUpper => d > 0.0,
+            VarStatus::Free => true,
+            VarStatus::Basic => false,
+        };
+        if !(wrong || entering)
+            || d.abs() <= SHIFT_MIN * (1.0 + self.cost[j].abs())
+            || self.lo[j] == self.up[j]
+        {
+            return 0.0;
+        }
+        self.cost[j] -= d;
+        self.d[j] = 0.0;
+        -d
+    }
+
     /// Moves every artificial variable further out in its artificial direction.
     fn enlarge(&mut self) {
         self.big *= 100.0;
@@ -1040,10 +1073,14 @@ impl<'a> Work<'a> {
         self.recompute();
         laps.lap(Counter::LpRefactorNs);
         let mut iters = 0usize;
-        let mut degenerate = 0usize;
+        let mut stalled = 0usize;
         let mut bland = false;
-        let mut perturbed = false;
-        let mut perturbed_once = false;
+        // The working costs differ from the model's, by a perturbation or by shifts.
+        let mut shifted = false;
+        // Perturbations and returns to the model's costs so far.
+        let mut rounds = 0usize;
+        // Rise of the dual objective since the costs were last replaced, and its highest value.
+        let (mut rise, mut best) = (0.0_f64, 0.0_f64);
         let mut fresh = true;
         let mut enlargements = 0usize;
         // The pivot row over the non-basic columns, zero outside `touched`.
@@ -1061,21 +1098,22 @@ impl<'a> Work<'a> {
                 laps.lap(Counter::LpRefactorNs);
             }
             let Some(r) = self.choose_leaving(bland) else {
-                if !fresh {
-                    self.refactor()?;
+                if !fresh || shifted {
+                    if !fresh {
+                        self.refactor()?;
+                        fresh = true;
+                    }
+                    if shifted {
+                        // Optimal for the working costs: go back to the model's. Any reduced
+                        // cost that now has the wrong sign moves its variable to the other
+                        // bound and the dual simplex goes on.
+                        self.cost.copy_from_slice(&self.lp.cost);
+                        shifted = false;
+                        rounds += 1;
+                        (stalled, rise, best) = (0, 0.0, 0.0);
+                    }
                     self.recompute();
-                    fresh = true;
                     laps.lap(Counter::LpRefactorNs);
-                    continue;
-                }
-                if perturbed {
-                    // Optimal for the perturbed costs: restore them; any reduced cost that
-                    // now has the wrong sign moves its variable to the other bound and the
-                    // dual simplex goes on.
-                    self.cost.copy_from_slice(&self.lp.cost);
-                    perturbed = false;
-                    degenerate = 0;
-                    self.recompute();
                     continue;
                 }
                 let mut changed = false;
@@ -1145,8 +1183,9 @@ impl<'a> Work<'a> {
             laps.lap(Counter::LpRowNs);
 
             let infeasible_by = (self.x[p] - target).abs();
+            let exact = rounds >= self.max_rounds;
             let Some((q, t, flips)) =
-                self.ratio_test(&alpha_r, &touched, sigma, infeasible_by, bland)
+                self.ratio_test(&alpha_r, &touched, sigma, infeasible_by, exact, bland)
             else {
                 if !fresh {
                     self.refactor()?;
@@ -1214,6 +1253,7 @@ impl<'a> Work<'a> {
                         _ => (self.lo[j], VarStatus::AtLower),
                     };
                     let dx = new_x - self.x[j];
+                    rise += self.d[j] * dx;
                     self.x[j] = new_x;
                     self.status[j] = new_status;
                     for &(i, v) in self.lp.column(j) {
@@ -1226,8 +1266,14 @@ impl<'a> Work<'a> {
             laps.lap(Counter::LpFtranNs);
 
             let theta = (self.x[p] - target) / piv;
+            rise += t * sigma * (target - self.x[p]);
             for &j in &touched {
                 self.d[j] += sigma * t * alpha_r[j];
+                let shift = self.shift(j, j == q);
+                if shift != 0.0 {
+                    rise += shift * self.x[j];
+                    shifted = true;
+                }
             }
             self.d[q] = 0.0;
             self.d[p] = sigma * t;
@@ -1278,21 +1324,23 @@ impl<'a> Work<'a> {
             }
             laps.lap(Counter::LpReplaceNs);
 
-            if t <= 1e-12 {
-                degenerate += 1;
-                if degenerate >= STALL_PIVOTS {
-                    degenerate = 0;
-                    if perturbed_once {
+            if rise > best + 1e-12 * (1.0 + best) {
+                best = rise;
+                stalled = 0;
+                bland = false;
+            } else {
+                stalled += 1;
+                if stalled >= STALL_PIVOTS {
+                    if exact {
                         bland = true;
                     } else {
                         self.perturb();
                         laps.count(Counter::LpPerturbations);
-                        perturbed = true;
-                        perturbed_once = true;
+                        shifted = true;
+                        rounds += 1;
+                        (stalled, rise, best) = (0, 0.0, 0.0);
                     }
                 }
-            } else {
-                degenerate = 0;
             }
         }
     }
@@ -1304,13 +1352,14 @@ impl<'a> Work<'a> {
     /// Long-step (bound-flipping) pass: breakpoints are taken by increasing ratio; a boxed
     /// candidate whose flip leaves the dual objective slope positive is flipped to its other
     /// bound instead of entering. The entering variable comes from a Harris two-pass test
-    /// over the remaining candidates.
+    /// over the remaining candidates, or without tolerance when `exact`.
     fn ratio_test(
         &self,
         alpha_r: &[f64],
         touched: &[usize],
         sigma: f64,
         infeasible_by: f64,
+        exact: bool,
         bland: bool,
     ) -> Option<(usize, f64, Vec<usize>)> {
         // (j, |alpha|, ratio, harris bound)
@@ -1369,7 +1418,11 @@ impl<'a> Work<'a> {
             start += 1;
         }
         let rest = &cands[start..];
-        let bound = rest.iter().map(|c| c.3).fold(f64::INFINITY, f64::min);
+        let bound = if exact {
+            rest[0].2 + 1e-12 * (1.0 + rest[0].2)
+        } else {
+            rest.iter().map(|c| c.3).fold(f64::INFINITY, f64::min)
+        };
         let mut best: Option<(usize, f64, f64)> = None;
         for &(j, aa, ratio, _) in rest {
             if ratio <= bound {
@@ -1981,6 +2034,128 @@ pub(crate) mod tests {
             );
             let act = lp.row_activity(&sol.x);
             assert!(act.iter().all(|&v| v <= 1.0 + 1e-9));
+        }
+    }
+
+    /// The LP of a small pit schedule with nothing to choose between: unit by period
+    /// `mined by now` columns in [0, 1], 45 degree precedence, and two resources whose use in
+    /// every period lies between `share` of a cap and that cap, 90% of an even split. Every
+    /// basis is dual degenerate.
+    pub(crate) fn zero_objective_schedule(
+        rng: &mut Rng,
+        (nx, nz, t): (usize, usize, usize),
+        share: f64,
+    ) -> LpModel {
+        let n = nx * nz;
+        let mut lp = LpModel::new(Sense::Maximize);
+        for _ in 0..n * t {
+            lp.add_col(0.0, 0.0, 1.0).unwrap();
+        }
+        for i in 0..n {
+            for s in 0..t {
+                let mut later = |k: usize| {
+                    let row = [(i * t + s, 1.0), (k, -1.0)];
+                    lp.add_row(f64::NEG_INFINITY, 0.0, &row).unwrap();
+                };
+                if s + 1 < t {
+                    later(i * t + s + 1);
+                }
+                let (x, z) = (i % nx, i / nx);
+                if z > 0 {
+                    for above in x.saturating_sub(1)..(x + 2).min(nx) {
+                        later(((z - 1) * nx + above) * t + s);
+                    }
+                }
+            }
+        }
+        let tonnes: Vec<f64> = (0..n).map(|_| rng.range(900.0, 1100.0)).collect();
+        let ore: Vec<f64> = tonnes
+            .iter()
+            .map(|&q| if rng.unif() < 0.4 { q } else { 0.0 })
+            .collect();
+        for q in [tonnes, ore] {
+            let cap = 0.9 * q.iter().sum::<f64>() / t as f64;
+            for s in 0..t {
+                let mut row = Vec::new();
+                for (i, &qi) in q.iter().enumerate().filter(|e| *e.1 > 0.0) {
+                    row.push((i * t + s, qi));
+                    if s > 0 {
+                        row.push((i * t + s - 1, -qi));
+                    }
+                }
+                lp.add_row(share * cap, cap, &row).unwrap();
+            }
+        }
+        lp
+    }
+
+    /// Found by a search over sizes and seeds. The Harris test left reduced costs on the wrong
+    /// side of zero, a refactorization turned them into bound flips, and the simplex repeated
+    /// the same few dozen bases up to the iteration limit.
+    #[test]
+    fn zero_objective_schedules_do_not_cycle() {
+        for (size, seed) in [
+            ((3, 3, 5), 24_111),
+            ((4, 3, 4), 58_651),
+            ((5, 4, 3), 77_309),
+            ((5, 4, 4), 5_414),
+            ((5, 4, 4), 8_593),
+            ((6, 4, 4), 12_364),
+        ] {
+            let lp = zero_objective_schedule(&mut Rng::new(seed), size, 0.9);
+            let sol = lp.solve().unwrap();
+            assert_eq!(sol.status, LpStatus::Optimal, "{size:?} seed {seed}");
+            assert!(
+                sol.iterations <= lp.num_rows() + lp.num_cols(),
+                "{size:?} seed {seed}: {} iterations",
+                sol.iterations
+            );
+            assert!(sol.x.iter().all(|x| (-1e-6..=1.0 + 1e-6).contains(x)));
+            for (i, a) in lp.row_activity(&sol.x).into_iter().enumerate() {
+                let (lo, up) = (lp.row_lower()[i], lp.row_upper()[i]);
+                let tol = 1e-6 * up.abs().max(1.0);
+                assert!(
+                    lo - tol <= a && a <= up + tol,
+                    "row {i}: {lo} <= {a} <= {up}"
+                );
+            }
+        }
+    }
+
+    /// The exact ratio test and Bland's rule, which a solve only reaches after many stalls,
+    /// end at the same optimum.
+    #[test]
+    fn exact_ratio_test_and_bland_reach_the_same_optimum() {
+        let mut rng = Rng::new(577);
+        let solve = |lp: &LpModel, max_rounds: usize| {
+            let scaled = ScaledLp::new(lp);
+            let settings = LpSettings::default();
+            let mut work = Work::new(&scaled, lp.col_lower(), lp.col_upper(), &settings);
+            work.max_rounds = max_rounds;
+            let (status, iterations) = work.run(None, 100_000).unwrap();
+            (status, work.solution(iterations).objective)
+        };
+        for trial in 0..60 {
+            let mut lp = if trial % 2 == 0 {
+                random_lp(&mut rng, 30, 20, Sense::Maximize)
+            } else {
+                zero_objective_schedule(&mut rng, (4, 3, 4), 0.9)
+            };
+            if trial % 4 == 1 {
+                for j in 0..lp.num_cols() {
+                    lp.set_objective(j, rng.int(-1, 1) as f64).unwrap();
+                }
+            }
+            let (status, objective) = solve(&lp, 0);
+            let (expected, best) = solve(&lp, MAX_ROUNDS);
+            assert_eq!(status, expected, "trial {trial}");
+            if status == LpStatus::Optimal {
+                let tol = 1e-6 * (1.0 + best.abs());
+                assert!(
+                    (objective - best).abs() <= tol,
+                    "trial {trial}: {objective} {best}"
+                );
+            }
         }
     }
 }

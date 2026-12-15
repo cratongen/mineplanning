@@ -78,6 +78,8 @@ class MipReport:
     @property
     def nodes_explored(self) -> int: ...
     @property
+    def nodes_failed(self) -> int: ...
+    @property
     def solve_time_s(self) -> float: ...
 
 class ConflictGraph:
@@ -190,7 +192,8 @@ where $A \in \mathbb{R}^{m \times n}$ is stored in compressed sparse column (CSC
    - **Pricing**: maintain dual steepest-edge weights $\gamma_i = \|B^{-1} \mathbf{e}_i\|_2^2$ updated recursively at each pivot (unit weights on a caller's basis, the parent's final weights at a branch-and-bound node), selecting the leaving basic variable $i^* = \arg\max_i (\Delta_i^2 / \gamma_i)$ where $\Delta_i$ is the primal bound violation exceeding primal feasibility tolerance $\epsilon_p = 10^{-7}$.
    - **Harris two-pass ratio test**: select the entering non-basic variable $j^*$ within dual feasibility tolerance $\epsilon_d = 10^{-7}$ that maximizes pivot magnitude $| \bar{a}_{i^* j} |$ within the expanded Harris dual step window, preventing tiny pivots and stalling.
    - **Bound-flipping (long-step) dual simplex**: when non-basic variables have finite lower and upper bounds $[l_j, u_j]$ (as in binary $z_m \in [0, 1]$ and CVaR multipliers), flip variables across their bounds along the dual ray before taking the basis pivot.
-   - **Perturbation anti-cycling**: if objective improvement stalls for $50$ consecutive degenerate pivots, apply deterministic lexicographic dual cost perturbation $\tilde{c}_j = c_j - 10^{-10} \cdot \text{hash}(j)$ and remove the perturbation upon termination to verify exact unperturbed optimality.
+   - **Cost shifting**: the Harris window lets a reduced cost pass zero by up to $\epsilon_d$. Shift its cost by $-d_j$ so that $d_j = 0$ and the duals always belong to the working costs. Without the shift, the gaps add up between refactorizations and return as bound flips, which can cycle on dual-degenerate models.
+   - **Perturbation anti-cycling**: after $50$ pivots without a new highest dual objective, move every non-basic cost away from zero reduced cost by $10^{-7} (1 + |c_j|)(1 + \text{hash}(j))$. At the optimum of the working costs, restore the model's costs and go on. After $10$ perturbations and restorations, use the exact ratio test, and Bland's rule while the dual objective stalls.
 
 ### 3.2 In-House Pure-Rust Branch-and-Bound MIP Solver (`crates/solver/src/bnb.rs`)
 
@@ -211,7 +214,7 @@ Given an MIP with integer/binary variable subset $\mathcal{I} \subseteq \{0, \do
 5. **Termination and reported gap**:
    - At any point, the proven global upper bound is $U^* = \max_{\text{open } q} U(q)$ (or $L^*$ when the queue is empty) and the incumbent is $L^*$.
    - Absolute gap is $\text{gap}_{\text{abs}} = \max(0.0,\; U^* - L^*)$, and relative gap is $\text{gap}_{\text{rel}} = \text{gap}_{\text{abs}} / \max(10^{-12},\; |U^*|)$.
-   - Stop when $\text{gap}_{\text{rel}} \le \texttt{rel\_gap}$ or $\text{gap}_{\text{abs}} \le \texttt{abs\_gap}$ (`status = "optimal"`) or when elapsed time reaches `time_limit_s` (`status = "time_limit"`). Every solve returns `MipReport` with `incumbent`, `bound`, `gap_abs`, and `gap_rel`.
+   - Stop when $\text{gap}_{\text{rel}} \le \texttt{rel\_gap}$ or $\text{gap}_{\text{abs}} \le \texttt{abs\_gap}$ (`status = "optimal"`) or when elapsed time reaches `time_limit_s` (`status = "time_limit"`). A node LP that fails from the parent's basis is solved again from the slack basis; if that fails too, $U(q)$ of its parent stays in $U^*$, the node is counted in `nodes_failed`, and the search ends with `status = "node_limit"` unless the gap closes anyway. Every solve returns `MipReport` with `incumbent`, `bound`, `gap_abs`, and `gap_rel`.
 
 ### 3.3 Pillar Conflict Graph, Greedy Clique Cover, and Component Decomposition
 

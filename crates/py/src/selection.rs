@@ -299,6 +299,13 @@ impl PyMipReport {
         self.inner.nodes_explored
     }
 
+    /// Explored nodes left unsolved for numerical reasons. Their bounds stay in `bound`, and
+    /// the status is `"node_limit"` unless the gap closes despite them.
+    #[getter]
+    fn nodes_failed(&self) -> u64 {
+        self.inner.nodes_failed
+    }
+
     #[getter]
     fn lp_iterations(&self) -> u64 {
         self.inner.lp_iterations
