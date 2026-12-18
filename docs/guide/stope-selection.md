@@ -111,11 +111,45 @@ Density and domain can change between realisations: pass
 `grade_realisations["density"]` or `domain` with the shape of the grades. The values
 $V = \Phi G$ then use each realisation's tonnes.
 
+`recourse` sets where each realisation sends a blasted stope. The default,
+`"always_mill"`, mills every stope in every realisation, so a stope's value is linear in
+its grade and its expected value is the value at the mean grade. `"cutoff_waste"` mills a
+stope when its diluted grade in that realisation is at or above `cutoff_grade`. Below the
+cut-off the stope goes to waste: it pays its mining cost and its development cost $D$,
+with no processing cost and no revenue (Nhleko, Mabala and Musingwini, SMP2026
+proceedings, p607). `"best_destination"` takes the better of the two routes in each
+realisation. With $T_{m,s}$ and $M_{m,s}$ the diluted tonnes and metal of stope $m$ in
+realisation $s$, $p$ the net metal price, and $c_m$ and $c_p$ the mill's mining and
+processing cost per tonne,
+
+$$v_{m,s} = \begin{cases} p\,M_{m,s} - (c_m + c_p)\,T_{m,s} - D & \text{milled} \\ -c_w\,T_{m,s} - D & \text{waste} \end{cases}$$
+
+A wasted tonne costs $c_w$, the `mining_cost_per_t` of the waste destination of `econ`,
+or the mill's mining cost when `econ` has no waste destination. Declare it: a waste
+destination left at its default cost of 0 raises `InvalidInput` under a waste route. `"best_destination"` switches at the
+marginal cut-off $(c_m - c_w + c_p) / p$ and is worth at least the other two rules in
+every realisation. A `cutoff_grade` above that marginal grade makes `"cutoff_waste"` waste
+stopes that would lose less in the mill, so its values can fall below the linear ones.
+The library routes every candidate before the MIP, so both methods solve the programme
+above with other coefficients and keep their proven bound.
+
+Both waste routes assume you know the realised grade of a stope when you blast it. Grade
+control sees less than that, so read the values under `"cutoff_waste"` and
+`"best_destination"` as an upper bound on what it can deliver. They need
+`objective="total_subject_to_cutoff"`, because the excess-metal objective holds no cost
+to price the waste route.
+
 The result carries `expected_value`, `cvar`, `alpha`, and `scenario_values` (the net value
 in each realisation). Its reserve tables use the mean density and the tonnage-weighted
 mean grade of the realisations, so tonnes and metal are the realisation means and
 `by_stope["value"]` sums to the expected value before level costs. With a domain per
 realisation, `by_domain` adds each realisation's tonnes and metal to its own domain.
+`scenario_milled_tonnes`, `scenario_waste_tonnes`, and `scenario_milled_metal` hold the mill
+feed and the waste of the selection in each realisation; the two tonnages add up to the
+blasted tonnes. Under a waste route `by_stope["value"]` is the mean value of each stope
+over the realisations, and the tonnes and metal columns still count all blasted rock. The
+[Stope selection](../examples/04-stope-selection.md) example runs the three rules on a
+lean case and checks both balances.
 
 `stope_cvar_frontier(...)` traces the expected value versus CVaR trade-off by the
 epsilon-constraint method. The first point maximizes expected value; each next point

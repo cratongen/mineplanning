@@ -772,6 +772,14 @@ class StopeSelectionResult:
     @property
     def scenario_values(self) -> NDArray[np.float64]: ...
     @property
+    def recourse(self) -> Literal["always_mill", "cutoff_waste", "best_destination"]: ...
+    @property
+    def scenario_milled_tonnes(self) -> NDArray[np.float64]: ...
+    @property
+    def scenario_waste_tonnes(self) -> NDArray[np.float64]: ...
+    @property
+    def scenario_milled_metal(self) -> NDArray[np.float64]: ...
+    @property
     def precomputed_fractions(self) -> bool: ...
     @property
     def findings(self) -> list[tuple[str, str]]: ...
@@ -818,6 +826,7 @@ def select_stopes_cvar(
     fractions: Mapping[int, tuple[NDArray[np.float64], NDArray[np.float64]]] | None = None,
     cure_lag_days: float = 0.0,
     method: Literal["coupled", "benders"] = "coupled",
+    recourse: Literal["always_mill", "cutoff_waste", "best_destination"] = "always_mill",
 ) -> StopeSelectionResult: ...
 def stope_cvar_frontier(
     framework: StopeFramework,
@@ -837,6 +846,7 @@ def stope_cvar_frontier(
     fractions: Mapping[int, tuple[NDArray[np.float64], NDArray[np.float64]]] | None = None,
     cure_lag_days: float = 0.0,
     method: Literal["coupled", "benders"] = "coupled",
+    recourse: Literal["always_mill", "cutoff_waste", "best_destination"] = "always_mill",
 ) -> tuple[StopeSelectionResult, ...]: ...
 def stope_block_fractions(
     framework: StopeFramework, rules: StopeRules, candidate: StopeCandidate
@@ -900,6 +910,7 @@ def _select_stopes_cvar(
     probability_target: float,
     test_domains: bool = False,
     method: Literal["coupled", "benders"] = "coupled",
+    recourse: Literal["always_mill", "cutoff_waste", "best_destination"] = "always_mill",
 ) -> StopeSelectionResult: ...
 def _stope_cvar_frontier(
     framework: StopeFramework,
@@ -919,6 +930,7 @@ def _stope_cvar_frontier(
     max_points: int,
     test_domains: bool = False,
     method: Literal["coupled", "benders"] = "coupled",
+    recourse: Literal["always_mill", "cutoff_waste", "best_destination"] = "always_mill",
 ) -> tuple[StopeSelectionResult, ...]: ...
 
 class DubinsPath3D:

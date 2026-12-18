@@ -7,7 +7,7 @@ use mineplanning_solver::{
 use mineplanning_stope::reserves::exact_block_fractions;
 use mineplanning_stope::{
     BlockAttributes, ConflictGraph, CvarMethod, CvarOptions, PillarMode, PillarRules,
-    PrecomputedFractions, Realisations, StopeSelectionResult, build_pillar_conflicts,
+    PrecomputedFractions, Realisations, Recourse, StopeSelectionResult, build_pillar_conflicts,
     cvar_frontier_and_evaluate, select_and_evaluate, select_and_evaluate_cvar,
     select_and_evaluate_subblocked,
 };
@@ -618,6 +618,32 @@ impl PyStopeSelectionResult {
         frozen(py, self.inner.scenario_values.clone())
     }
 
+    /// Destination rule of a blasted stope in each realisation: `"always_mill"`,
+    /// `"cutoff_waste"` or `"best_destination"`. A deterministic selection mills every stope.
+    #[getter]
+    fn recourse(&self) -> &'static str {
+        self.inner.recourse.as_str()
+    }
+
+    /// Diluted tonnes of the selection milled in each realisation; empty for a deterministic
+    /// selection. With `scenario_waste_tonnes` it adds up to the tonnes blasted.
+    #[getter]
+    fn scenario_milled_tonnes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.scenario_milled_tonnes.clone())
+    }
+
+    /// Diluted tonnes of the selection sent to waste in each realisation.
+    #[getter]
+    fn scenario_waste_tonnes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.scenario_waste_tonnes.clone())
+    }
+
+    /// Diluted metal of the stopes milled in each realisation.
+    #[getter]
+    fn scenario_milled_metal<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.scenario_milled_metal.clone())
+    }
+
     #[getter]
     fn precomputed_fractions(&self) -> bool {
         self.inner.precomputed_fractions
@@ -831,7 +857,7 @@ fn owned_fractions(
 }
 
 #[pyfunction]
-#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, lambda_ev, alpha, probability_target, test_domains = false, method = "coupled"))]
+#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, lambda_ev, alpha, probability_target, test_domains = false, method = "coupled", recourse = "always_mill"))]
 fn _select_stopes_cvar(
     py: Python,
     framework: PyRef<PyStopeFramework>,
@@ -851,8 +877,10 @@ fn _select_stopes_cvar(
     probability_target: f64,
     test_domains: bool,
     method: &str,
+    recourse: &str,
 ) -> PyResult<PyStopeSelectionResult> {
     let method = CvarMethod::parse(method).map_err(to_py)?;
+    let recourse = Recourse::parse(recourse).map_err(to_py)?;
     let settings = mip.map(|m| m.inner).unwrap_or_default();
     let owned = owned_fractions(&fractions)?;
     let real = Realisations {
@@ -870,6 +898,7 @@ fn _select_stopes_cvar(
         alpha,
         probability_target,
         method,
+        recourse,
     };
     let (fw, rl, pl, cg, ec) = (
         &framework.inner,
@@ -898,7 +927,7 @@ fn _select_stopes_cvar(
 }
 
 #[pyfunction]
-#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, alpha, probability_target, max_points, test_domains = false, method = "coupled"))]
+#[pyo3(signature = (framework, rules, pool, conflicts, econ, density, realisations, domain, level_opening_costs, mip, fractions, cure_lag_days, alpha, probability_target, max_points, test_domains = false, method = "coupled", recourse = "always_mill"))]
 fn _stope_cvar_frontier<'py>(
     py: Python<'py>,
     framework: PyRef<PyStopeFramework>,
@@ -918,8 +947,10 @@ fn _stope_cvar_frontier<'py>(
     max_points: usize,
     test_domains: bool,
     method: &str,
+    recourse: &str,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let method = CvarMethod::parse(method).map_err(to_py)?;
+    let recourse = Recourse::parse(recourse).map_err(to_py)?;
     let settings = mip.map(|m| m.inner).unwrap_or_default();
     let owned = owned_fractions(&fractions)?;
     let real = Realisations {
@@ -953,6 +984,7 @@ fn _stope_cvar_frontier<'py>(
                 probability_target,
                 max_points,
                 method,
+                recourse,
                 &settings,
                 owned.as_ref(),
                 cure_lag_days,

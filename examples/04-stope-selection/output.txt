@@ -18,3 +18,6 @@ C7: LP bound 3.50, root bound after cuts 3.00, optimal
 development cost 0: 10 stopes, mean length 8.0 m, 24598.7 t, net value 3865923.1
 development cost 50,000: 8 stopes, mean length 10.0 m, 24598.7 t, net value 3465923.1
 development cost 150,000: 6 stopes, mean length 12.0 m, 22201.1 t, net value 2705013.4
+always_mill: 5 stopes, E=267821.2, CVaR=192373.7, mean mill feed 11538.7 t, mean waste 0.0 t in 0 of 20 realisations
+cutoff_waste: 5 stopes, E=257941.4, CVaR=189038.0, mean mill feed 10739.9 t, mean waste 798.8 t in 12 of 20 realisations
+best_destination: 5 stopes, E=263251.1, CVaR=192527.0, mean mill feed 11339.0 t, mean waste 199.7 t in 3 of 20 realisations

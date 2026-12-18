@@ -15,7 +15,7 @@ pub use conflict::{ConflictGraph, PillarMode, PillarRules, build_pillar_conflict
 pub use dilution::{SectionEvaluator, true_thickness};
 pub use framework::{FrameworkKind, GridSpec, StopeFramework};
 pub use reserves::{
-    BlockAttributes, BlockFractions, CvarOptions, PrecomputedFractions, Realisations,
+    BlockAttributes, BlockFractions, CvarOptions, PrecomputedFractions, Realisations, Recourse,
     StopeSelectionResult, cvar_frontier_and_evaluate, exact_block_fractions,
     exact_subblock_fractions, select_and_evaluate, select_and_evaluate_cvar,
     select_and_evaluate_subblocked,

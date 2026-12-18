@@ -1377,6 +1377,7 @@ def select_stopes_cvar(
     fractions: Mapping[int, tuple[Any, Any]] | None = None,
     cure_lag_days: float = 0.0,
     method: Literal["coupled", "benders"] = "coupled",
+    recourse: Literal["always_mill", "cutoff_waste", "best_destination"] = "always_mill",
 ) -> _ext.StopeSelectionResult:
     """Risk-aware stope selection over grade realisations with a CVaR mixed-integer programme.
 
@@ -1389,6 +1390,8 @@ def select_stopes_cvar(
     ``alpha`` fraction of the realisations. Clique rows keep the selection conflict-free.
     Unlike :func:`select_stopes`, candidates with a negative mean stay in the model, since
     they can hedge the tail, and the realisations couple every component into one MIP.
+    With a ``recourse`` other than ``"always_mill"``, each realisation routes the candidate
+    to the mill or to waste before the MIP, which keeps its rows and its proven bound.
 
     Parameters
     ----------
@@ -1431,6 +1434,21 @@ def select_stopes_cvar(
         selection, until the master's CVaR equals the true CVaR of its selection or the gap
         closes. Both return the exact portfolio CVaR optimum within the gaps of ``mip``;
         the Benders report sums nodes and LP iterations over its master solves.
+    recourse
+        Where each realisation sends a blasted stope. ``"always_mill"`` (default) mills
+        every stope in every realisation, so a stope's value is linear in its grade.
+        ``"cutoff_waste"`` mills a stope when its diluted grade in that realisation is at or
+        above ``rules.cutoff_grade`` and otherwise sends it to waste, where it pays its
+        mining cost and no processing cost (Nhleko, Mabala and Musingwini, SMP2026
+        proceedings, p607). ``"best_destination"`` takes the better of the two routes in
+        each realisation, which switches at the marginal cut-off of the mill. A stope sent
+        to waste pays the ``mining_cost_per_t`` of the waste destination of ``econ``, or of
+        the mill when ``econ`` has no waste destination, and it still pays
+        ``rules.stope_development_cost``. Declare that waste mining cost: a waste
+        destination left at its default cost of 0 raises ``InvalidInput``. Both waste routes assume you know
+        the realised grade of a stope when you blast it, so their values are an upper bound
+        on what grade control can deliver. They need
+        ``objective="total_subject_to_cutoff"``.
 
     Returns
     -------
@@ -1439,13 +1457,20 @@ def select_stopes_cvar(
         ``expected_value``, ``cvar``, ``alpha``, ``scenario_values``, and reserve tables
         at the mean density and tonnage-weighted mean grade of the realisations, whose
         ``value`` column sums to the mean net value before level costs.
+        ``scenario_milled_tonnes``, ``scenario_waste_tonnes`` and ``scenario_milled_metal``
+        hold what each realisation sends to the mill and to waste; the two tonnages add up
+        to the tonnes blasted. Under a waste route the ``value`` column is the mean value of
+        each stope over the realisations, and the tonnes and metal columns still count all
+        blasted rock.
 
     Raises
     ------
     InvalidInput
         On a shape mismatch, a negative or non-finite grade at a rock block, ``lambda_ev``,
-        ``alpha`` or ``probability_target`` out of range, an unknown ``method``, or the
-        errors of :func:`select_stopes`.
+        ``alpha`` or ``probability_target`` out of range, an unknown ``method`` or
+        ``recourse``, a waste route with ``objective="net_above_cutoff"``, with a waste
+        cost read from a block attribute or with a waste mining cost of 0, or the errors of
+        :func:`select_stopes`.
 
     Examples
     --------
@@ -1475,6 +1500,7 @@ def select_stopes_cvar(
         float(probability_target),
         domain is not None or rules.allowed_domains is not None,
         method,
+        recourse,
     )
 
 
@@ -1496,6 +1522,7 @@ def stope_cvar_frontier(
     fractions: Mapping[int, tuple[Any, Any]] | None = None,
     cure_lag_days: float = 0.0,
     method: Literal["coupled", "benders"] = "coupled",
+    recourse: Literal["always_mill", "cutoff_waste", "best_destination"] = "always_mill",
 ) -> tuple[_ext.StopeSelectionResult, ...]:
     """Expected value versus CVaR Pareto frontier of stope selections by the epsilon-constraint method.
 
@@ -1524,6 +1551,9 @@ def stope_cvar_frontier(
     method
         As in :func:`select_stopes_cvar`; with ``"benders"`` the CVaR floor of each point
         is the lower bound of the master's CVaR column.
+    recourse
+        As in :func:`select_stopes_cvar`. The frontier then trades the expected value and
+        the CVaR of the routed values.
 
     Returns
     -------
@@ -1566,6 +1596,7 @@ def stope_cvar_frontier(
         int(max_points),
         domain is not None or rules.allowed_domains is not None,
         method,
+        recourse,
     )
 
 

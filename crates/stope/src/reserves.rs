@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use mineplanning_core::{
-    Column, ColumnValues, EconomicModel, MineplanningError, SubBlocks, Table, ValidationReport,
+    Column, ColumnValues, DestinationKind, EconomicModel, MineplanningError, SubBlocks, Table,
+    ValidationReport,
 };
 use mineplanning_solver::MipSettings;
 use rayon::prelude::*;
@@ -155,6 +156,20 @@ pub struct StopeSelectionResult {
     /// Candidates rejected with `ProbabilityTargetFailed`, ascending.
     #[serde(default)]
     pub probability_failed: Vec<u32>,
+    /// How each realisation routed a blasted stope (CVaR selection). A deterministic
+    /// selection mills every stope.
+    #[serde(default, skip_serializing_if = "Recourse::is_always_mill")]
+    pub recourse: Recourse,
+    /// Diluted tonnes of the selection milled in each realisation; empty for a deterministic
+    /// selection. With `scenario_waste_tonnes` it adds up to the tonnes blasted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenario_milled_tonnes: Vec<f64>,
+    /// Diluted tonnes of the selection sent to waste in each realisation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenario_waste_tonnes: Vec<f64>,
+    /// Diluted metal of the stopes milled in each realisation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenario_milled_metal: Vec<f64>,
     /// Findings on the result. An odd cycle of touching `"fill"` stopes, which no
     /// alternating primary and secondary pattern can colour, is an error finding.
     #[serde(default)]
@@ -330,10 +345,7 @@ fn select_and_evaluate_on(
         subs.map(|s| (0..s.len()).map(|i| s.volume(&grid, i)).collect());
     let risk = Risk {
         expected_value: selection.report.incumbent.unwrap_or(0.0),
-        cvar: None,
-        alpha: None,
-        scenario_values: Vec::new(),
-        probability_failed: Vec::new(),
+        ..Risk::default()
     };
     evaluate(
         framework,
@@ -383,12 +395,20 @@ fn candidate_fractions(
     }
 }
 
+#[derive(Default)]
 struct Risk {
     expected_value: f64,
     cvar: Option<f64>,
     alpha: Option<f64>,
     scenario_values: Vec<f64>,
     probability_failed: Vec<u32>,
+    recourse: Recourse,
+    /// Mean value of each selected stope over the realisations, for a recourse that routes
+    /// stopes per realisation. None values each stope at the mean grade.
+    stope_values: Option<HashMap<u32, f64>>,
+    scenario_milled_tonnes: Vec<f64>,
+    scenario_waste_tonnes: Vec<f64>,
+    scenario_milled_metal: Vec<f64>,
 }
 
 /// Realisations of a CVaR selection, block-major: `grades[b * n_scenarios + s]` is the
@@ -411,6 +431,88 @@ fn pick<T: Copy>(v: &[T], n: usize, s: usize, b: usize, k: usize) -> T {
     if v.len() == n { v[b] } else { v[b * s + k] }
 }
 
+/// Where a blasted stope goes in each realisation of a CVaR selection. `CutoffWaste` and
+/// `BestDestination` decide on the stope's realised grade, as if grade control knew it at
+/// the blast, so their values are an upper bound on what grade control can deliver. Both
+/// need `ObjectiveMode::TotalSubjectToCutoff`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recourse {
+    /// Every stope is milled in every realisation.
+    #[default]
+    AlwaysMill,
+    /// A stope is milled when its realised diluted grade meets `rules.cutoff_grade`, and
+    /// otherwise goes to waste for its mining cost alone.
+    CutoffWaste,
+    /// A stope is milled when milling is worth at least the waste route, which switches at
+    /// the marginal cut-off of the mill.
+    BestDestination,
+}
+
+impl Recourse {
+    pub fn parse(s: &str) -> Result<Self, MineplanningError> {
+        match s {
+            "always_mill" => Ok(Self::AlwaysMill),
+            "cutoff_waste" => Ok(Self::CutoffWaste),
+            "best_destination" => Ok(Self::BestDestination),
+            _ => Err(MineplanningError::InvalidInput(format!(
+                "recourse must be 'always_mill', 'cutoff_waste' or 'best_destination'; got {s:?}"
+            ))),
+        }
+    }
+
+    fn is_always_mill(&self) -> bool {
+        *self == Self::AlwaysMill
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AlwaysMill => "always_mill",
+            Self::CutoffWaste => "cutoff_waste",
+            Self::BestDestination => "best_destination",
+        }
+    }
+
+    /// Whether a stope of `tonnes` and `metal` in one realisation is milled, and its value
+    /// on that route before the development cost.
+    fn route(self, tonnes: f64, metal: f64, cutoff_grade: f64, econ: &EconParams) -> (bool, f64) {
+        let mill = metal * econ.p_net - tonnes * econ.c_stope;
+        let waste = -tonnes * econ.c_waste;
+        let milled = match self {
+            Self::AlwaysMill => true,
+            Self::CutoffWaste => tonnes > 0.0 && metal / tonnes >= cutoff_grade - 1e-12,
+            Self::BestDestination => mill >= waste,
+        };
+        (milled, if milled { mill } else { waste })
+    }
+}
+
+/// Diluted tonnes and metal of one candidate in each realisation, summed in the order
+/// [`scenario_inputs`] sums them so both route a stope alike.
+fn scenario_mass(
+    f: &BlockFractions,
+    real: &Realisations<'_>,
+    n: usize,
+    cell: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let s = real.n_scenarios;
+    let (mut tonnes, mut metal) = (vec![0.0; s], vec![0.0; s]);
+    for k in 0..f.nodes.len() {
+        let b = f.nodes[k];
+        let row = &real.grades[b * s..(b + 1) * s];
+        for j in 0..s {
+            let rho = pick(real.density, n, s, b, j);
+            if !(rho > 0.0) {
+                continue;
+            }
+            let t = f.diluted[k] * cell * rho;
+            tonnes[j] += t;
+            metal[j] += t * row[j];
+        }
+    }
+    (tonnes, metal)
+}
+
 /// Risk settings of [`select_and_evaluate_cvar`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CvarOptions {
@@ -423,6 +525,8 @@ pub struct CvarOptions {
     pub probability_target: f64,
     /// Coupled MIP or Benders scenario cuts; both solve the same exact problem.
     pub method: CvarMethod,
+    /// Destination of a blasted stope in each realisation.
+    pub recourse: Recourse,
 }
 
 impl Default for CvarOptions {
@@ -432,6 +536,7 @@ impl Default for CvarOptions {
             alpha: 0.10,
             probability_target: 0.0,
             method: CvarMethod::Coupled,
+            recourse: Recourse::AlwaysMill,
         }
     }
 }
@@ -448,6 +553,7 @@ struct ScenarioInputs {
     /// Tonnage-weighted mean grade, so mean density times mean grade is the mean metal.
     mean_grade: Vec<f64>,
     econ_params: EconParams,
+    recourse: Recourse,
 }
 
 /// The viable candidates of a pool in conflict-graph order, after checking the graph was
@@ -482,7 +588,9 @@ fn graph_candidates<'p>(
 }
 
 /// Scenario values `V = Phi G`: one pass over each candidate's sparse diluted fractions,
-/// reading the `S` contiguous realisations of every block it touches.
+/// reading the `S` contiguous realisations of every block it touches. `recourse` then routes
+/// each candidate to the mill or to waste per realisation.
+#[allow(clippy::too_many_arguments)]
 fn scenario_inputs(
     framework: &StopeFramework,
     rules: &StopeRules,
@@ -491,8 +599,45 @@ fn scenario_inputs(
     econ: &EconomicModel,
     real: &Realisations<'_>,
     probability_target: f64,
+    recourse: Recourse,
     fractions: Option<&PrecomputedFractions>,
 ) -> Result<ScenarioInputs, MineplanningError> {
+    if recourse != Recourse::AlwaysMill {
+        if rules.objective != ObjectiveMode::TotalSubjectToCutoff {
+            return Err(MineplanningError::InvalidInput(format!(
+                "recourse {:?} needs objective \"total_subject_to_cutoff\"; \"net_above_cutoff\" \
+                 holds no mining or processing cost to price the waste route",
+                recourse.as_str()
+            )));
+        }
+        if let Some(w) = econ
+            .destinations()
+            .iter()
+            .find(|d| d.kind == DestinationKind::Waste && d.has_value_attrs())
+        {
+            return Err(MineplanningError::InvalidInput(format!(
+                "recourse {:?} takes a constant waste mining cost; destination {} reads its \
+                 cost from a block attribute",
+                recourse.as_str(),
+                w.name
+            )));
+        }
+        // A waste destination defaults to a mining cost of 0, which would blast a stope for
+        // free and overstate every realisation that wastes it.
+        if let Some(w) = econ
+            .destinations()
+            .iter()
+            .find(|d| d.kind == DestinationKind::Waste && !(d.mining_cost_per_t > 0.0))
+        {
+            return Err(MineplanningError::InvalidInput(format!(
+                "recourse {:?} charges a wasted stope the mining_cost_per_t of destination {}, \
+                 which is {}; declare the cost of mining a stope sent to waste",
+                recourse.as_str(),
+                w.name,
+                w.mining_cost_per_t
+            )));
+        }
+    }
     if !(0.0..=1.0).contains(&probability_target) {
         return Err(MineplanningError::InvalidInput(format!(
             "probability_target must be in [0, 1]; got {probability_target}"
@@ -621,7 +766,9 @@ fn scenario_inputs(
                 .map(|j| {
                     let gross = match rules.objective {
                         ObjectiveMode::TotalSubjectToCutoff => {
-                            metal[j] * econ_params.p_net - tonnes[j] * econ_params.c_stope
+                            recourse
+                                .route(tonnes[j], metal[j], rules.cutoff_grade, &econ_params)
+                                .1
                         }
                         ObjectiveMode::NetAboveCutoff => {
                             (metal[j] - rules.cutoff_grade * tonnes[j]) * econ_params.p_net
@@ -654,6 +801,7 @@ fn scenario_inputs(
         mean_density,
         mean_grade,
         econ_params,
+        recourse,
     };
     for (c, (f, v, passed)) in cands.iter().zip(evaluated) {
         let pass = passed as f64 / s as f64;
@@ -691,12 +839,45 @@ fn cvar_result(
     };
     // Domain codes that change between realisations split the reserves per realisation.
     let split = real.domain.is_some_and(|d| d.len() != n).then_some(real);
+    let s = real.n_scenarios;
+    let cell = framework.grid.to_block_grid()?.cell_volume();
+    let rows: HashMap<u32, usize> = inputs
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (id, i))
+        .collect();
+    let (mut milled_t, mut waste_t, mut milled_m) = (vec![0.0; s], vec![0.0; s], vec![0.0; s]);
+    let mut stope_values = HashMap::new();
+    for id in &point.selection.selected_ids {
+        let (tonnes, metal) = scenario_mass(&inputs.fracs[id], real, n, cell);
+        for j in 0..s {
+            let (milled, _) =
+                inputs
+                    .recourse
+                    .route(tonnes[j], metal[j], rules.cutoff_grade, &inputs.econ_params);
+            if milled {
+                milled_t[j] += tonnes[j];
+                milled_m[j] += metal[j];
+            } else {
+                waste_t[j] += tonnes[j];
+            }
+        }
+        let row = &inputs.values[rows[id] * s..(rows[id] + 1) * s];
+        stope_values.insert(*id, row.iter().sum::<f64>() / s as f64);
+    }
     let risk = Risk {
         expected_value: point.expected_value,
         cvar: Some(point.cvar),
         alpha: Some(alpha),
         scenario_values: point.scenario_values,
         probability_failed: inputs.failed.clone(),
+        recourse: inputs.recourse,
+        // Milling every stope is linear in grade, so the mean grade gives the mean value.
+        stope_values: (inputs.recourse != Recourse::AlwaysMill).then_some(stope_values),
+        scenario_milled_tonnes: milled_t,
+        scenario_waste_tonnes: waste_t,
+        scenario_milled_metal: milled_m,
     };
     evaluate(
         framework,
@@ -717,7 +898,8 @@ fn cvar_result(
 }
 
 /// Risk-aware selection over grade realisations (Rockafellar-Uryasev CVaR MIP), then exact
-/// reserves of the selection at the mean grade of the realisations.
+/// reserves of the selection at the mean grade of the realisations. Under a recourse other
+/// than [`Recourse::AlwaysMill`] the value of each stope is its mean over the realisations.
 pub fn select_and_evaluate_cvar(
     framework: &StopeFramework,
     rules: &StopeRules,
@@ -740,6 +922,7 @@ pub fn select_and_evaluate_cvar(
         econ,
         real,
         options.probability_target,
+        options.recourse,
         fractions,
     )?;
     let problem = CvarProblem {
@@ -789,6 +972,7 @@ pub fn cvar_frontier_and_evaluate(
     probability_target: f64,
     max_points: usize,
     method: CvarMethod,
+    recourse: Recourse,
     settings: &MipSettings,
     fractions: Option<&PrecomputedFractions>,
     cure_lag_days: f64,
@@ -802,6 +986,7 @@ pub fn cvar_frontier_and_evaluate(
         econ,
         real,
         probability_target,
+        recourse,
         fractions,
     )?;
     let problem = CvarProblem {
@@ -947,12 +1132,16 @@ fn evaluate(
                 }
             }
         }
-        let value = match rules.objective {
+        let at_mean_grade = match rules.objective {
             ObjectiveMode::TotalSubjectToCutoff => {
                 md * econ_params.p_net - td * econ_params.c_stope
             }
             ObjectiveMode::NetAboveCutoff => (md - rules.cutoff_grade * td) * econ_params.p_net,
         } - rules.stope_development_cost;
+        let value = risk
+            .stope_values
+            .as_ref()
+            .map_or(at_mean_grade, |values| values[&c.id]);
         let (centroid, volume) = solid_centroid(framework, rules, c)?;
         let du = framework.section_spacing_m;
         by_stope.push(StopeReserve {
@@ -1033,6 +1222,10 @@ fn evaluate(
         alpha: risk.alpha,
         scenario_values: risk.scenario_values,
         probability_failed: risk.probability_failed,
+        recourse: risk.recourse,
+        scenario_milled_tonnes: risk.scenario_milled_tonnes,
+        scenario_waste_tonnes: risk.scenario_waste_tonnes,
+        scenario_milled_metal: risk.scenario_milled_metal,
         validation,
     })
 }
@@ -1844,5 +2037,139 @@ mod tests {
         }
         assert_eq!(det.selection.selected_ids, vec![1]);
         assert!((total(&det) - 0.25 * gross).abs() <= tol);
+    }
+
+    #[test]
+    fn recourse_routes_each_realisation_and_tonnes_and_values_balance() {
+        // No waste destination: a wasted tonne pays the mill's mining cost of 5. The net price
+        // is 45 and milling costs 15, so the marginal grade is 10 / 45 and the cut-off 0.3 sits
+        // above it. Realisation 1 falls between the two and realisation 2 below both.
+        let fw = framework(90.0, 12, 1, 20);
+        let mut r = rules((0.0, 0.0, 0.0, 0.0));
+        r.cutoff_grade = 0.3;
+        let pool = StopeCandidatePool {
+            candidates: vec![
+                cand(0, 0, 1, 3, 4.0, 8.0, 1.0),
+                cand(1, 0, 6, 9, 4.0, 8.0, 1.0),
+            ],
+        };
+        let p = PillarRules::new(PillarMode::Pillar, 4.0, 3.0, 0.0).unwrap();
+        let g = build_pillar_conflicts(&fw, &r, &pool, &p).unwrap();
+        let grid = fw.grid.to_block_grid().unwrap();
+        let (n, s, cell) = (grid.n_blocks(), 4usize, grid.cell_volume());
+        let density = vec![2.5; n];
+        let level = [1.0, 0.25, 0.1, 0.5];
+        let grades: Vec<f64> = (0..n * s)
+            .map(|i| level[i % s] * (1.0 + 0.01 * (i / s % 3) as f64))
+            .collect();
+        let real = Realisations {
+            density: &density,
+            grades: &grades,
+            n_scenarios: s,
+            domain: None,
+            test_domains: false,
+        };
+        let (p_net, c_mill, c_waste, dev) = (45.0, 15.0, 5.0, 100.0);
+        let costed = r.clone().with_stope_development_cost(dev).unwrap();
+        let mass: Vec<(Vec<f64>, Vec<f64>)> = pool
+            .candidates
+            .iter()
+            .map(|c| {
+                let f = exact_block_fractions(&fw, &costed, c).unwrap();
+                let (mut t, mut m) = (vec![0.0; s], vec![0.0; s]);
+                for (k, &b) in f.nodes.iter().enumerate() {
+                    for j in 0..s {
+                        t[j] += f.diluted[k] * cell * density[b];
+                        m[j] += f.diluted[k] * cell * density[b] * grades[b * s + j];
+                    }
+                }
+                (t, m)
+            })
+            .collect();
+        let run = |recourse: Recourse| {
+            let options = CvarOptions {
+                lambda_ev: 1.0,
+                recourse,
+                ..CvarOptions::default()
+            };
+            select_and_evaluate_cvar(
+                &fw,
+                &costed,
+                &pool,
+                &g,
+                &econ(),
+                &real,
+                &BTreeMap::new(),
+                &options,
+                &MipSettings::default(),
+                None,
+                0.0,
+            )
+            .unwrap()
+        };
+        for (recourse, milled) in [
+            (Recourse::AlwaysMill, [true, true, true, true]),
+            (Recourse::CutoffWaste, [true, false, false, true]),
+            (Recourse::BestDestination, [true, true, false, true]),
+        ] {
+            let res = run(recourse);
+            assert_eq!(res.recourse, recourse);
+            assert_eq!(res.selection.selected_ids, vec![0, 1]);
+            for j in 0..s {
+                let (mut value, mut blasted) = (0.0, 0.0);
+                for (t, m) in &mass {
+                    value += if milled[j] {
+                        m[j] * p_net - t[j] * c_mill
+                    } else {
+                        -t[j] * c_waste
+                    } - dev;
+                    blasted += t[j];
+                }
+                let tol = 1e-9 * blasted;
+                assert!(
+                    (res.scenario_values[j] - value).abs() < tol,
+                    "{recourse:?} {j}"
+                );
+                let (mt, wt) = (res.scenario_milled_tonnes[j], res.scenario_waste_tonnes[j]);
+                assert!((mt + wt - blasted).abs() < 1e-12 * blasted);
+                assert_eq!(if milled[j] { wt } else { mt }, 0.0);
+                let balance =
+                    res.scenario_milled_metal[j] * p_net - mt * c_mill - wt * c_waste - 2.0 * dev;
+                assert!((res.scenario_values[j] - balance).abs() < tol);
+            }
+            let by_stope: f64 = res.by_stope.iter().map(|x| x.value).sum();
+            assert!((by_stope - res.expected_value).abs() < 1e-9 * by_stope.abs());
+            let tonnes: f64 = res.by_stope.iter().map(|x| x.diluted_tonnes).sum();
+            let routed: f64 = (0..s)
+                .map(|j| res.scenario_milled_tonnes[j] + res.scenario_waste_tonnes[j])
+                .sum::<f64>()
+                / s as f64;
+            assert!((tonnes - routed).abs() < 1e-11 * tonnes);
+            let back = StopeSelectionResult::from_json(&res.to_json().unwrap()).unwrap();
+            assert_eq!(back, res);
+        }
+        // The excess-metal objective holds no cost to price a waste route.
+        let mut excess = costed.clone();
+        excess.objective = ObjectiveMode::NetAboveCutoff;
+        let options = CvarOptions {
+            recourse: Recourse::CutoffWaste,
+            ..CvarOptions::default()
+        };
+        assert!(
+            select_and_evaluate_cvar(
+                &fw,
+                &excess,
+                &pool,
+                &g,
+                &econ(),
+                &real,
+                &BTreeMap::new(),
+                &options,
+                &MipSettings::default(),
+                None,
+                0.0,
+            )
+            .is_err()
+        );
     }
 }

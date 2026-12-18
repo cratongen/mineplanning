@@ -352,3 +352,79 @@ for dev_cost in (0.0, 5.0e4, 1.5e5):
 free_value = layouts[0][2]
 assert all(value <= free_value - d * k + 1e-6 for d, k, value in layouts)
 assert all(a[1] >= b[1] for a, b in itertools.pairwise(layouts))
+
+# Destination recourse. The risk-aware selections above mill every blasted stope in every
+# realisation. In a lean case, 30 percent of the price with 20 of mining and 50 of processing
+# per tonne, the break-even grade is 70 / 16.56 = 4.23 g/t and the marginal grade
+# 50 / 16.56 = 3.02 g/t, and some realisations leave a stope below them. "cutoff_waste" sends
+# a stope under the 4.2 g/t cut-off to waste, where it pays its mining cost alone (Nhleko,
+# Mabala and Musingwini, SMP2026 proceedings, p607). "best_destination" wastes it only under
+# the marginal grade. Both rules read the realised grade of the stope at the blast, so their
+# values are an upper bound on what grade control can deliver.
+c_mine, c_proc = 20.0, 50.0
+lean = mp.EconomicModel(
+    [
+        mp.Destination("waste", kind="waste", mining_cost_per_t=c_mine),
+        mp.Destination(
+            "mill",
+            grade_attr="au",
+            price=60.0,
+            recovery=0.92,
+            mining_cost_per_t=c_mine,
+            processing_cost_per_t=c_proc,
+        ),
+    ]
+).with_revenue_factor(0.3)
+p_lean = 0.3 * 60.0 * 0.92
+lean_rules = mp.StopeRules(
+    length_m=(6.0, 12.0),
+    true_width_m=(3.0, 10.0),
+    skins_m=(0.5, 0.5, 0.3, 0.3),
+    cutoff_grade=4.2,
+    grade_attr="au",
+)
+lean_pool = mp.union_stope_pools(
+    [mp.generate_stope_candidates(fw, lean_rules, lean, model, {"au": q}) for q in (au_gpt, p90)]
+)
+lean_graph = mp.build_pillar_conflicts(fw, lean_rules, lean_pool, pillars)
+routed = {}
+for recourse in ("always_mill", "cutoff_waste", "best_destination"):
+    r = routed[recourse] = mp.select_stopes_cvar(
+        fw,
+        lean_rules,
+        lean_pool,
+        lean_graph,
+        lean,
+        model,
+        {"au": sims},
+        lambda_ev=0.0,
+        alpha=0.10,
+        recourse=recourse,
+        mip=mp.MipSettings(rel_gap=0.0, abs_gap=1e-6, time_limit_s=60.0),
+    )
+    milled, waste = r.scenario_milled_tonnes, r.scenario_waste_tonnes
+    print(
+        f"{recourse}: {len(r.selected_ids)} stopes, E={r.expected_value:.1f}, CVaR={r.cvar:.1f}, "
+        f"mean mill feed {milled.mean():.1f} t, mean waste {waste.mean():.1f} t "
+        f"in {int((waste > 0).sum())} of {n_real} realisations"
+    )
+    # Check 8: mass and value balance of the routed stopes. In every realisation the mill
+    # feed and the waste add up to the blasted tonnes, and the value is the mill feed at the
+    # mill's prices less the mining cost of the waste.
+    phi = np.zeros(cx.size)
+    for c in r.selected:
+        nodes, _, diluted = mp.stope_block_fractions(fw, lean_rules, c)
+        phi[nodes] += diluted
+    blasted = float((phi * cell * density).sum())
+    assert np.allclose(milled + waste, blasted, rtol=1e-11, atol=0.0)
+    assert abs(r.by_stope["diluted_tonnes"].sum() - blasted) <= 1e-11 * blasted
+    value = r.scenario_milled_metal * p_lean - milled * (c_mine + c_proc) - waste * c_mine
+    assert np.allclose(r.scenario_values, value, rtol=1e-9, atol=1e-6)
+    assert abs(r.by_stope["value"].sum() - r.expected_value) <= 1e-9 * abs(r.expected_value)
+
+# The 4.2 g/t cut-off sits above the marginal grade, so "cutoff_waste" wastes stopes that
+# would lose less in the mill and its CVaR ends below the linear one. The best destination
+# is worth at least the other two rules in every realisation of every stope, so its largest
+# CVaR is at least theirs.
+assert routed["always_mill"].scenario_waste_tonnes.max() == 0.0
+assert routed["best_destination"].cvar >= max(routed["always_mill"].cvar, routed["cutoff_waste"].cvar) - 1e-6

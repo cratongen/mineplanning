@@ -206,7 +206,11 @@ pub fn union_stope_pools(pools: &[&StopeCandidatePool]) -> StopeCandidatePool {
 #[derive(Clone, Copy)]
 pub(crate) struct EconParams {
     pub(crate) p_net: f64,
+    /// Mining plus processing cost per tonne of a milled stope.
     pub(crate) c_stope: f64,
+    /// Mining cost per tonne of a blasted stope sent to waste: that of the waste destination,
+    /// or of the mill when the model has no waste destination.
+    pub(crate) c_waste: f64,
 }
 
 pub(crate) fn extract_econ_params(
@@ -238,7 +242,16 @@ pub(crate) fn extract_econ_params(
         )));
     }
     let c_stope = dest.mining_cost_per_t + dest.processing_cost_per_t;
-    Ok(EconParams { p_net, c_stope })
+    let c_waste = econ
+        .destinations()
+        .iter()
+        .find(|d| d.kind == DestinationKind::Waste)
+        .map_or(dest.mining_cost_per_t, |w| w.mining_cost_per_t);
+    Ok(EconParams {
+        p_net,
+        c_stope,
+        c_waste,
+    })
 }
 
 /// Generate stope candidates across all levels and admissible strike windows via section DP.

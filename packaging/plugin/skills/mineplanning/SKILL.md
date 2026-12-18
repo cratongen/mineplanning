@@ -202,7 +202,10 @@ assert dev.min_stope_clearance_m >= 10.0 - 1e-6
   portfolio CVaR and honour `mip.time_limit_s`. `method="coupled"` (default) builds one MIP with a dense
   row per realisation; `method="benders"` adds L-shaped scenario cuts to a master MIP instead. On the
   README's seeded vein benchmark Benders was faster from 1,488 candidates x 100 realisations up; other
-  models are not measured.
+  models are not measured. `recourse="always_mill"` (default) mills every stope in every realisation;
+  `"cutoff_waste"` and `"best_destination"` send a stope to waste per realisation for its mining cost
+  (the waste destination's `mining_cost_per_t`). Both read the realised grade at the blast, so their
+  values are an upper bound on what grade control can deliver.
 
 ## Missing values
 
