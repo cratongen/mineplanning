@@ -947,6 +947,21 @@ def _stope_inputs(
     return rho, cols, dom, sub
 
 
+def _exclusion(model_or_density: Any, exclusion: Any, n: int) -> np.ndarray | None:
+    """The excluded fraction of each block from a column name, an array or a boolean mask."""
+    if exclusion is None:
+        return None
+    if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
+        arr = column(read_model(model_or_density), exclusion, "exclusion")
+    elif isinstance(exclusion, str):
+        raise InvalidInput("exclusion cannot be a column name when model_or_density is a density array")
+    else:
+        arr = np.asarray(exclusion).reshape(-1)
+        if len(arr) != n:
+            raise InvalidInput(f"exclusion has length {len(arr)}; density has length {n}")
+    return floats(arr.astype(np.float64) if arr.dtype.kind == "b" else arr, "exclusion")
+
+
 def generate_stope_candidates(
     framework: _ext.StopeFramework,
     rules: _ext.StopeRules,
@@ -1005,17 +1020,7 @@ def generate_stope_candidates(
         raise InvalidInput(f"econ must be an EconomicModel; got {type(econ).__name__}")
 
     rho, cols, dom, _ = _stope_inputs("generate_stope_candidates", rules, model_or_density, grades, domain)
-    excl = None
-    if exclusion is not None:
-        if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
-            arr = column(read_model(model_or_density), exclusion, "exclusion")
-        elif isinstance(exclusion, str):
-            raise InvalidInput("exclusion cannot be a column name when model_or_density is a density array")
-        else:
-            arr = np.asarray(exclusion).reshape(-1)
-            if len(arr) != len(rho):
-                raise InvalidInput(f"exclusion has length {len(arr)}; density has length {len(rho)}")
-        excl = floats(arr.astype(np.float64) if arr.dtype.kind == "b" else arr, "exclusion")
+    excl = _exclusion(model_or_density, exclusion, len(rho))
     return _ext._generate_stope_candidates(framework, rules, econ, rho, cols, dom, excl)
 
 
@@ -1321,7 +1326,8 @@ def _realisation_inputs(
     dom_real = None
     if not isinstance(domain, str) and np.ndim(domain) == 2:
         dom_real = codes(_block_major(np.asarray(domain), n, "domain realisations", n_s), "domain")
-        domain = None
+        # One realisation stands in below, so the reader does not look for a model column.
+        domain = dom_real[:, 0]
     rho, _, dom, _ = _stope_inputs(
         fname, rules, model_or_density, {**given, attr: np.zeros(n)}, domain, model_domain=True
     )
@@ -1880,6 +1886,233 @@ def stope_cvar_frontier(
         domain is not None or rules.allowed_domains is not None,
         method,
         recourse,
+    )
+
+
+def _quantiles(quantiles: Any) -> np.ndarray:
+    qs = floats(np.atleast_1d(np.asarray(quantiles)), "quantiles")
+    if qs.ndim != 1:
+        raise InvalidInput(f"quantiles must be 1D; got shape {qs.shape}")
+    return qs
+
+
+def solve_realisation_stopes(
+    framework: _ext.StopeFramework,
+    rules: _ext.StopeRules,
+    pillars: _ext.PillarRules,
+    econ: _ext.EconomicModel,
+    model_or_density: Any,
+    grade_realisations: Mapping[str, Any],
+    *,
+    domain: Any = None,
+    exclusion: Any = None,
+    level_opening_costs: Mapping[int, float] | None = None,
+    mip: _ext.MipSettings | None = None,
+    cure_lag_days: float = 0.0,
+    quantiles: Any = (0.1, 0.5, 0.9),
+) -> _ext.RealisationStopes:
+    """Optimise one stope layout per grade realisation and count how often each block is mined.
+
+    Realisation ``s`` runs :func:`generate_stope_candidates`, :func:`build_pillar_conflicts` and
+    :func:`select_stopes` on its own density, grade and domain. Each layout is the exact
+    selection for that realisation: it has its own candidate pool, MIP report and proven
+    bound, and its reserves come from exact block fractions. Elkington and Santos (SMP2026
+    proceedings, p254 to p256) run mineable shapes on every realisation this way and read
+    the inventory by level, where their case study varies less than the stope outlines do.
+    Use :func:`stope_risk_profile` to evaluate one fixed layout in every realisation.
+
+    Parameters
+    ----------
+    framework, rules, econ
+        As in :func:`generate_stope_candidates`.
+    pillars
+        The :class:`PillarRules` of :func:`build_pillar_conflicts`.
+    model_or_density
+        A ``__minetypes__`` ``block_model`` or ``grid``, a mapping with ``origin``,
+        ``size``, ``count`` and ``columns``, or a density array in t/m3.
+    grade_realisations
+        Equally likely realisations keyed by grade attribute, as in
+        :func:`select_stopes_cvar`: ``rules.grade_attr`` with shape ``(N, S)`` or ``(S, N)``,
+        and an optional ``"density"`` key that names the density column or holds
+        per-realisation densities.
+    domain
+        Domain column name, integer array of shape ``(N,)``, or integer array of shape
+        ``(N, S)`` or ``(S, N)`` with one code per block and realisation. The candidates read
+        it when you pass it or set ``rules.allowed_domains``. The ``by_domain`` reserves of each
+        layout also read the model's ``domain`` column when there is one.
+    exclusion
+        As in :func:`generate_stope_candidates`, the same in every realisation.
+    level_opening_costs, mip, cure_lag_days
+        As in :func:`select_stopes`; every realisation uses the same settings.
+    quantiles
+        Strictly increasing levels in ``[0, 1]`` for the summary tables. The quantile at
+        level ``q`` is the smallest total whose cumulative frequency reaches ``q`` (NumPy's
+        ``inverted_cdf`` method).
+
+    Returns
+    -------
+    RealisationStopes
+        ``results`` (one :class:`StopeSelectionResult` per realisation),
+        ``inclusion_probability`` per block, and the tables ``summary``, ``by_realisation``,
+        ``level_summary`` and ``level_by_realisation`` with the diluted tonnes, metal and grade
+        and the value of the layouts. The level rows add up to the whole layout in every
+        realisation, and each layout's tonnes and metal balance against the blocks of its
+        realisation.
+
+    Raises
+    ------
+    InvalidInput
+        On a shape mismatch, bad quantiles, or an error of the three functions above in one
+        realisation (the message names the realisation).
+
+    Examples
+    --------
+    >>> risk = mp.solve_realisation_stopes(fw, rules, pillars, econ, model, {"au": sims})  # doctest: +SKIP
+    >>> risk.level_summary["diluted_tonnes_p10"]  # doctest: +SKIP
+    >>> often = risk.inclusion_probability >= 0.8  # doctest: +SKIP
+    """
+    for name, value, cls in (
+        ("framework", framework, _ext.StopeFramework),
+        ("rules", rules, _ext.StopeRules),
+        ("pillars", pillars, _ext.PillarRules),
+        ("econ", econ, _ext.EconomicModel),
+    ):
+        if not isinstance(value, cls):
+            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
+    if mip is not None and not isinstance(mip, _ext.MipSettings):
+        raise InvalidInput(f"mip must be a MipSettings; got {type(mip).__name__}")
+    rho, real, dom = _realisation_inputs(
+        "solve_realisation_stopes", rules, model_or_density, grade_realisations, domain
+    )
+    return _ext._solve_realisation_stopes(
+        framework,
+        rules,
+        pillars,
+        econ,
+        rho,
+        real,
+        dom,
+        _exclusion(model_or_density, exclusion, real.shape[0]),
+        {int(k): float(v) for k, v in (level_opening_costs or {}).items()},
+        mip,
+        float(cure_lag_days),
+        _quantiles(quantiles),
+        domain is not None or rules.allowed_domains is not None,
+    )
+
+
+class StopeRiskProfile(NamedTuple):
+    """The tables of :func:`stope_risk_profile`.
+
+    Each summary table holds, for each of ``diluted_tonnes``, ``diluted_metal``,
+    ``diluted_grade``, ``milled_tonnes``, ``milled_metal`` and ``value``, the columns
+    ``<total>_mean``, ``<total>_min``, ``<total>_max`` and one ``<total>_p<percent>`` per
+    quantile over the realisations. Each ``by_realisation`` table holds the six totals of every
+    row in every realisation, keyed by ``realisation``.
+    """
+
+    summary: Table
+    """One row per layout: ``layout`` and ``n_stopes``."""
+    by_realisation: Table
+    """One row per layout and realisation."""
+    level_summary: Table
+    """One row per layout and level: ``layout``, ``level`` and ``n_stopes``."""
+    level_by_realisation: Table
+    """One row per layout, level and realisation."""
+    stope_summary: Table
+    """One row per layout and stope: ``layout``, ``stope_id`` and ``level``."""
+    stope_by_realisation: Table
+    """One row per layout, stope and realisation."""
+
+
+def stope_risk_profile(
+    layouts: Any,
+    econ: _ext.EconomicModel,
+    model_or_density: Any,
+    grade_realisations: Mapping[str, Any],
+    *,
+    recourse: Literal["always_mill", "cutoff_waste", "best_destination"] = "always_mill",
+    quantiles: Any = (0.1, 0.5, 0.9),
+) -> StopeRiskProfile:
+    """Total fixed stope layouts in every grade realisation, by stope, by level and overall.
+
+    Each realisation cuts every stope of a layout out of its own density and grade with the
+    stope's exact diluted block fractions, then routes it by ``recourse`` as
+    :func:`select_stopes_cvar` does. Tonnes and metal are linear in the block attributes, so
+    their mean over the realisations equals the layout's reserves on the mean density and the
+    tonnage-weighted mean grade. With the ``recourse`` a CVaR layout was selected under, its
+    ``value`` per realisation equals the ``scenario_values`` of that selection.
+
+    Parameters
+    ----------
+    layouts
+        A :class:`StopeSelectionResult`, a sequence of them, or a :class:`RealisationStopes`
+        (one layout per realisation, for a cross-evaluation). The layouts share one block
+        grid and one ``rules.grade_attr``. A layout selected with ``fractions`` is rejected,
+        since the result does not keep them. A part of a :class:`StopeDesignSelection` counts
+        its stopes alone, before design costs.
+    econ
+        The :class:`EconomicModel` that prices the stopes.
+    model_or_density, grade_realisations
+        As in :func:`select_stopes_cvar`: equally likely realisations of the grade, and of the
+        density when the ``"density"`` key holds an ``(N, S)`` array.
+    recourse
+        Where each realisation sends a blasted stope, as in :func:`select_stopes_cvar`. The
+        default mills every stope. The same rule applies to every layout; pass a layout's
+        own ``recourse`` to reproduce its ``scenario_values``.
+    quantiles
+        As in :func:`solve_realisation_stopes`.
+
+    Returns
+    -------
+    StopeRiskProfile
+        ``summary`` and ``by_realisation`` for each whole layout, ``level_summary`` and
+        ``level_by_realisation`` for its levels, ``stope_summary`` and ``stope_by_realisation``
+        for its stopes. ``diluted_tonnes`` and ``diluted_metal`` count the rock blasted and
+        ``milled_tonnes`` and ``milled_metal`` the part the realisation mills. A stope's
+        ``value`` is net of ``rules.stope_development_cost`` and a level's value is also net
+        of the opening cost the layout paid for it, so stopes add up to levels and levels to
+        the layout in every realisation. ``diluted_grade`` is metal over tonnes in each
+        realisation, and 0 where a row has no tonnes.
+
+    Raises
+    ------
+    InvalidInput
+        On no layout, layouts with different grade attributes, a layout selected with
+        ``fractions``, a shape mismatch, bad quantiles, or the errors of
+        :func:`select_stopes_cvar` for the realisations and the ``recourse`` (the message names
+        the layout).
+
+    Examples
+    --------
+    >>> prof = mp.stope_risk_profile(sel, econ, model, {"au": sims}, recourse=sel.recourse)  # doctest: +SKIP
+    >>> prof.level_summary["diluted_tonnes_p10"]  # doctest: +SKIP
+    """
+    if isinstance(layouts, _ext.RealisationStopes):
+        layouts = layouts.results
+    elif isinstance(layouts, _ext.StopeSelectionResult):
+        layouts = (layouts,)
+    layouts = list(layouts)
+    if not layouts or not all(isinstance(layout, _ext.StopeSelectionResult) for layout in layouts):
+        raise InvalidInput(
+            "layouts must be a StopeSelectionResult, a sequence of them, or a RealisationStopes"
+        )
+    if not isinstance(econ, _ext.EconomicModel):
+        raise InvalidInput(f"econ must be an EconomicModel; got {type(econ).__name__}")
+    if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
+        n = read_model(model_or_density).n
+    else:
+        n = np.asarray(model_or_density).size
+    # The profile reads no domains; the placeholder keeps the reader off the model's column.
+    rho, real, _ = _realisation_inputs(
+        "stope_risk_profile",
+        layouts[0].rules,
+        model_or_density,
+        grade_realisations,
+        np.zeros(n, dtype=np.int32),
+    )
+    return StopeRiskProfile(
+        *_ext._stope_risk_profile(layouts, econ, rho, real, recourse, _quantiles(quantiles))
     )
 
 

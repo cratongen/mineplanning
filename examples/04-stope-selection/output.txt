@@ -32,3 +32,13 @@ sill pillar 8 m: StopeDesignPool(3 parts, 648 candidates, 13 designs, 68380 edge
   design 1 (parent -1): cost 20,000, 3 stopes, value 1569897.9
   design 3 (parent -1): cost 20,000, 3 stopes, value 1566721.0
 levels at z = 0 alone: incumbent 3074702.7; the design alternatives add 1531951.4
+RealisationStopes(20 realisations, 2549 blocks in at least one layout): 240 blocks in at least 18 of the 20 layouts
+  levels opened: [0, 2] in 7 layouts, [1, 3] in 13 layouts
+  level 0: diluted tonnes P10 0.0, P50 0.0, P90 8524.3, mean 3001.4
+  level 1: diluted tonnes P10 0.0, P50 8791.0, P90 9234.8, mean 5847.3
+  level 2: diluted tonnes P10 0.0, P50 0.0, P90 8613.2, mean 3001.4
+  level 3: diluted tonnes P10 0.0, P50 8880.0, P90 9146.7, mean 5887.3
+risk-averse layout over 20 realisations: value P10 2839669.5, P50 2973818.4, P90 3461958.6
+  level 0: 3 stopes, diluted grade P10 3.93, P90 4.62, value P10 1330493.6, P90 1679257.7
+  level 2: 3 stopes, diluted grade P10 4.53, P90 5.41, value P10 1354520.7, P90 1726752.7
+single-realisation layouts, mean value over the ensemble: 2779410.7 to 3058520.0; expected-value layout 3100467.4

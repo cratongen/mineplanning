@@ -221,6 +221,62 @@ The result is a `StopeDesignSelection`. It holds `selected_ids` in merged ids,
 inside each part. The design calls take neither `fractions` nor a sub-blocked model.
 Performance: not measured.
 
+## Inventory over realisations
+
+`select_stopes_cvar` commits to one layout before anyone knows the grades. An early
+underground study also asks how many tonnes each level is likely to hold, whichever stopes
+end up mined there. Elkington and Santos (SMP2026 proceedings, p254 to p256) optimise
+mineable shapes on every realisation and read the inventory by level. In their case study
+the stope outlines move from one realisation to the next and the tonnes by level move less.
+
+`solve_realisation_stopes(framework, rules, pillars, econ, model, grade_realisations)` runs
+that study. Realisation $s$ gets its own candidates from `generate_stope_candidates`, its
+own conflict graph and its own exact selection, so `results[s]` is the
+`StopeSelectionResult` those three calls return on realisation $s$ alone, with its MIP
+report and proven bound. Stope ids number the pool of their realisation: one id names
+different shapes in two results. The `RealisationStopes` result also holds
+
+- `inclusion_probability`, one value per block: the share of the realisations in which the
+  diluted solids of the selected stopes hold more than $10^{-9}$ of the block's volume,
+- `by_realisation` and `level_by_realisation`: `n_stopes`, `diluted_tonnes`,
+  `diluted_metal`, `diluted_grade` and `value` of each layout and of each of its levels,
+- `summary` and `level_summary`: the `_mean`, `_min`, `_max` and one `_p<percent>` per
+  level of `quantiles` for each of those totals.
+
+A level without a stope in a realisation counts 0 there, and the level rows add up to the
+layout in every realisation. `value` sums the stope values from exact block fractions, net
+of level opening costs; the MIP objective in `results[s].report` uses the candidate values
+of the pool, as [Exact reserves](#exact-reserves) explains. The quantile at level $q$ is the
+smallest total whose cumulative frequency reaches $q$. `diluted_grade_mean` averages the
+grades of the layouts; divide `diluted_metal_mean` by `diluted_tonnes_mean` for the grade
+of the mean inventory.
+
+`stope_risk_profile(layouts, econ, model, grade_realisations, recourse=...)` holds the
+layout fixed. Realisation $s$ cuts stope $m$ out of its own density and grade with the
+stope's exact diluted fractions $\phi_{m,b}$,
+
+$$T_{m,s} = \sum_b \phi_{m,b} V_b \rho_{b,s}, \qquad Q_{m,s} = \sum_b \phi_{m,b} V_b \rho_{b,s} g_{b,s},$$
+
+and routes it by `recourse` as the CVaR selection does. The result is a
+`StopeRiskProfile` of six tables: `summary` and `by_realisation` for each layout,
+`level_summary` and `level_by_realisation` for its levels, `stope_summary` and
+`stope_by_realisation` for its stopes. Their totals are `diluted_tonnes`, `diluted_metal`,
+`diluted_grade`, `milled_tonnes`, `milled_metal` and `value`. Three balances hold:
+
+- stopes add up to their level and levels to the layout in every realisation, a level's
+  value being net of the opening cost the layout paid for it,
+- the mean of $T$ and $Q$ over the realisations equals the reserves on the mean density and
+  the tonnage-weighted mean grade, which are the `by_level` columns of
+  `select_stopes_cvar`,
+- with the `recourse` a CVaR layout was selected under, `value` per realisation equals its
+  `scenario_values`.
+
+Pass several layouts, or the `RealisationStopes` itself, for a cross-evaluation: the rows
+with `layout` $k$ hold layout $k$ in every realisation. Both functions read equally likely
+realisations. `solve_realisation_stopes` generates and selects $S$ times, one realisation
+after the other, and `stope_risk_profile` rejects a layout selected with `fractions`,
+which a result does not keep. Performance: not measured.
+
 ## Exact reserves
 
 Reserves come from the exact volume of each stope part inside each block: the library clips
@@ -447,6 +503,37 @@ print(f"incumbent {r.incumbent:,.0f}, bound {r.bound:,.0f}")
 StopeDesignPool(3 parts, 100 candidates, 5 designs, 1822 edges)
 designs [10, 20]: 2 stopes, optimal
 incumbent 830,423, bound 830,423
+```
+
+Eight seeded realisations scale the grade of each strike section. One layout per
+realisation gives the spread of the tonnes by level, and the fixed selection above gives
+the spread of its own value. The sill pillar keeps a layout on one level of this two-level
+model, and each of the eight realisations picks level 1:
+
+```python
+rng = np.random.default_rng(7)
+sims = model["columns"]["au"][:, None] * rng.lognormal(-0.08, 0.4, size=(10, 8))[iy.ravel()]
+exact = mp.MipSettings(rel_gap=0.0)
+inventory = mp.solve_realisation_stopes(fw, rules, pillars, econ, model, {"au": sims}, mip=exact)
+print(inventory)
+lv = inventory.level_summary
+mined = (inventory.level_by_realisation["n_stopes"].reshape(len(lv), 8) > 0).sum(axis=1)
+for row in range(len(lv)):
+    low, high = lv["diluted_tonnes_p10"][row], lv["diluted_tonnes_p90"][row]
+    print(f"level {lv['level'][row]}: mined in {mined[row]} of 8 layouts, diluted tonnes P10 {low:,.0f}, P90 {high:,.0f}")
+prof = mp.stope_risk_profile(sel, econ, model, {"au": sims})
+s = prof.summary
+print(f"fixed layout: value P10 {s['value_p10'][0]:,.0f}, P90 {s['value_p90'][0]:,.0f}")
+levels = prof.level_by_realisation["diluted_metal"].reshape(len(prof.level_summary), 8)
+print(f"levels add up: {np.allclose(levels.sum(axis=0), prof.by_realisation['diluted_metal'])}")
+```
+
+```text
+RealisationStopes(8 realisations, 410 blocks in at least one layout)
+level 0: mined in 0 of 8 layouts, diluted tonnes P10 0, P90 0
+level 1: mined in 8 of 8 layouts, diluted tonnes P10 3,552, P90 4,706
+fixed layout: value P10 565,981, P90 983,145
+levels add up: True
 ```
 
 The solvers on their own: five stopes in a ring, each in conflict with its two neighbours.

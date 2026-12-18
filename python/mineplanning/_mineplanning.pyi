@@ -6,7 +6,7 @@ from numpy.typing import NDArray
 
 from mineplanning._access import AccessJunction, ShaftLocation
 from mineplanning._pit_design import DesignedPit, RampVolume
-from mineplanning._protocol import DevelopmentFeedback, Mesh, Polylines, Table
+from mineplanning._protocol import DevelopmentFeedback, Mesh, Polylines, StopeRiskProfile, Table
 
 __version__: str
 
@@ -784,11 +784,32 @@ class StopeSelectionResult:
     @property
     def findings(self) -> list[tuple[str, str]]: ...
     @property
+    def rules(self) -> StopeRules: ...
+    @property
     def selected(self) -> tuple[StopeCandidate, ...]: ...
     def to_solids(self, *, part: Literal["core", "diluted"] = "diluted") -> tuple[Mesh, ...]: ...
     def to_json(self) -> str: ...
     @staticmethod
     def from_json(json_str: str) -> StopeSelectionResult: ...
+
+class RealisationStopes:
+    @property
+    def results(self) -> tuple[StopeSelectionResult, ...]: ...
+    @property
+    def inclusion_probability(self) -> NDArray[np.float64]: ...
+    @property
+    def quantiles(self) -> NDArray[np.float64]: ...
+    @property
+    def summary(self) -> Table: ...
+    @property
+    def by_realisation(self) -> Table: ...
+    @property
+    def level_summary(self) -> Table: ...
+    @property
+    def level_by_realisation(self) -> Table: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> RealisationStopes: ...
 
 class StopeDesignPool:
     @property
@@ -939,6 +960,30 @@ def stope_cvar_frontier(
     method: Literal["coupled", "benders"] = "coupled",
     recourse: Literal["always_mill", "cutoff_waste", "best_destination"] = "always_mill",
 ) -> tuple[StopeSelectionResult, ...]: ...
+def solve_realisation_stopes(
+    framework: StopeFramework,
+    rules: StopeRules,
+    pillars: PillarRules,
+    econ: EconomicModel,
+    model_or_density: Any,
+    grade_realisations: Mapping[str, NDArray[np.float64]],
+    *,
+    domain: NDArray[np.int32] | str | None = None,
+    exclusion: NDArray[np.float64] | NDArray[np.bool_] | str | None = None,
+    level_opening_costs: Mapping[int, float] | None = None,
+    mip: MipSettings | None = None,
+    cure_lag_days: float = 0.0,
+    quantiles: Sequence[float] | NDArray[np.float64] = (0.1, 0.5, 0.9),
+) -> RealisationStopes: ...
+def stope_risk_profile(
+    layouts: StopeSelectionResult | Sequence[StopeSelectionResult] | RealisationStopes,
+    econ: EconomicModel,
+    model_or_density: Any,
+    grade_realisations: Mapping[str, NDArray[np.float64]],
+    *,
+    recourse: Literal["always_mill", "cutoff_waste", "best_destination"] = "always_mill",
+    quantiles: Sequence[float] | NDArray[np.float64] = (0.1, 0.5, 0.9),
+) -> StopeRiskProfile: ...
 def stope_block_fractions(
     framework: StopeFramework, rules: StopeRules, candidate: StopeCandidate
 ) -> tuple[NDArray[np.uint64], NDArray[np.float64], NDArray[np.float64]]: ...
@@ -1035,6 +1080,29 @@ def _select_stopes_cvar(
     method: Literal["coupled", "benders"] = "coupled",
     recourse: Literal["always_mill", "cutoff_waste", "best_destination"] = "always_mill",
 ) -> StopeSelectionResult: ...
+def _solve_realisation_stopes(
+    framework: StopeFramework,
+    rules: StopeRules,
+    pillars: PillarRules,
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    realisations: NDArray[np.float64],
+    domain: NDArray[np.int32] | None,
+    exclusion: NDArray[np.float64] | None,
+    level_opening_costs: Mapping[int, float],
+    mip: MipSettings | None,
+    cure_lag_days: float,
+    quantiles: NDArray[np.float64],
+    test_domains: bool,
+) -> RealisationStopes: ...
+def _stope_risk_profile(
+    layouts: Sequence[StopeSelectionResult],
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    realisations: NDArray[np.float64],
+    recourse: Literal["always_mill", "cutoff_waste", "best_destination"],
+    quantiles: NDArray[np.float64],
+) -> tuple[Table, Table, Table, Table, Table, Table]: ...
 def _stope_cvar_frontier(
     framework: StopeFramework,
     rules: StopeRules,

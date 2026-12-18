@@ -428,7 +428,7 @@ pub struct Realisations<'a> {
 }
 
 /// Value of block `b` in realisation `k` from an array of `n` or `n * s` block-major values.
-fn pick<T: Copy>(v: &[T], n: usize, s: usize, b: usize, k: usize) -> T {
+pub(crate) fn pick<T: Copy>(v: &[T], n: usize, s: usize, b: usize, k: usize) -> T {
     if v.len() == n { v[b] } else { v[b * s + k] }
 }
 
@@ -476,7 +476,13 @@ impl Recourse {
 
     /// Whether a stope of `tonnes` and `metal` in one realisation is milled, and its value
     /// on that route before the development cost.
-    fn route(self, tonnes: f64, metal: f64, cutoff_grade: f64, econ: &EconParams) -> (bool, f64) {
+    pub(crate) fn route(
+        self,
+        tonnes: f64,
+        metal: f64,
+        cutoff_grade: f64,
+        econ: &EconParams,
+    ) -> (bool, f64) {
         let mill = metal * econ.p_net - tonnes * econ.c_stope;
         let waste = -tonnes * econ.c_waste;
         let milled = match self {
@@ -490,7 +496,7 @@ impl Recourse {
 
 /// Diluted tonnes and metal of one candidate in each realisation, summed in the order
 /// [`scenario_inputs`] sums them so both route a stope alike.
-fn scenario_mass(
+pub(crate) fn scenario_mass(
     f: &BlockFractions,
     real: &Realisations<'_>,
     n: usize,
@@ -542,18 +548,18 @@ impl Default for CvarOptions {
     }
 }
 
-struct ScenarioInputs {
-    ids: Vec<u32>,
-    levels: Vec<i32>,
+pub(crate) struct ScenarioInputs {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) levels: Vec<i32>,
     /// Candidate-major scenario values of the candidates that pass the probability target.
-    values: Vec<f64>,
-    fracs: BTreeMap<u32, BlockFractions>,
+    pub(crate) values: Vec<f64>,
+    pub(crate) fracs: BTreeMap<u32, BlockFractions>,
     failed: Vec<u32>,
     /// Mean density over the realisations, air counted as 0.
     mean_density: Vec<f64>,
     /// Tonnage-weighted mean grade, so mean density times mean grade is the mean metal.
     mean_grade: Vec<f64>,
-    econ_params: EconParams,
+    pub(crate) econ_params: EconParams,
     recourse: Recourse,
 }
 
@@ -592,7 +598,7 @@ fn graph_candidates<'p>(
 /// reading the `S` contiguous realisations of every block it touches. `recourse` then routes
 /// each candidate to the mill or to waste per realisation.
 #[allow(clippy::too_many_arguments)]
-fn scenario_inputs(
+pub(crate) fn scenario_inputs(
     framework: &StopeFramework,
     rules: &StopeRules,
     pool: &StopeCandidatePool,
@@ -1703,7 +1709,7 @@ fn primary_colouring(
     (primary, cycles)
 }
 
-fn f64_col(name: &str, unit: Option<&str>, v: Vec<f64>) -> Column {
+pub(crate) fn f64_col(name: &str, unit: Option<&str>, v: Vec<f64>) -> Column {
     Column {
         name: name.into(),
         unit: unit.map(Into::into),
@@ -1711,7 +1717,7 @@ fn f64_col(name: &str, unit: Option<&str>, v: Vec<f64>) -> Column {
     }
 }
 
-fn i32_col(name: &str, v: Vec<i32>) -> Column {
+pub(crate) fn i32_col(name: &str, v: Vec<i32>) -> Column {
     Column {
         name: name.into(),
         unit: None,

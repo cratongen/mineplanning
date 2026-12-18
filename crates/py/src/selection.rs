@@ -7,10 +7,11 @@ use mineplanning_solver::{
 use mineplanning_stope::reserves::exact_block_fractions;
 use mineplanning_stope::{
     BlockAttributes, ConflictGraph, CvarMethod, CvarOptions, DesignAlternatives, DesignPartInput,
-    DesignPool, DesignSelectionResult, PillarMode, PillarRules, PrecomputedFractions, Realisations,
-    Recourse, StopeSelectionResult, build_pillar_conflicts, cvar_frontier_and_evaluate,
-    merge_stope_pools, select_and_evaluate, select_and_evaluate_cvar, select_and_evaluate_designs,
-    select_and_evaluate_designs_cvar, select_and_evaluate_subblocked,
+    DesignPool, DesignSelectionResult, PillarMode, PillarRules, PrecomputedFractions,
+    RealisationStopes, Realisations, Recourse, StopeSelectionResult, build_pillar_conflicts,
+    cvar_frontier_and_evaluate, merge_stope_pools, select_and_evaluate, select_and_evaluate_cvar,
+    select_and_evaluate_designs, select_and_evaluate_designs_cvar, select_and_evaluate_subblocked,
+    solve_realisation_stopes, stope_risk_profile,
 };
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
@@ -661,6 +662,14 @@ impl PyStopeSelectionResult {
             .iter()
             .map(|f| (f.severity.as_str(), f.message.clone()))
             .collect()
+    }
+
+    /// The `StopeRules` the stopes were generated and valued with.
+    #[getter]
+    fn rules(&self) -> PyStopeRules {
+        PyStopeRules {
+            inner: self.inner.rules.clone(),
+        }
     }
 
     #[getter]
@@ -1391,6 +1400,200 @@ fn _select_stope_designs_cvar(
     .map_err(to_py)
 }
 
+/// One stope layout per grade realisation and the inclusion probability of each block.
+///
+/// `solve_realisation_stopes` builds it. `results[s]` is the selection on the candidates
+/// generated on realisation `s`, with its MIP report and its reserves on that realisation. The
+/// four tables give the tonnes, metal, grade and value of the layouts in every realisation and
+/// their spread, for the whole layout and for each level of the framework.
+#[pyclass(
+    module = "mineplanning",
+    name = "RealisationStopes",
+    frozen,
+    eq,
+    skip_from_py_object
+)]
+#[derive(Clone, PartialEq)]
+pub struct PyRealisationStopes {
+    pub(crate) inner: RealisationStopes,
+}
+
+#[pymethods]
+impl PyRealisationStopes {
+    /// One `StopeSelectionResult` per realisation. Stope ids number the pool of that
+    /// realisation, so one id names different shapes in two results.
+    #[getter]
+    fn results<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items = self
+            .inner
+            .results
+            .iter()
+            .map(|r| PyStopeSelectionResult { inner: r.clone() });
+        PyTuple::new(py, items)
+    }
+
+    /// Fraction of the realisations in which the diluted solids of the selected stopes hold
+    /// more than 1e-9 of each block's volume, one value per block.
+    #[getter]
+    fn inclusion_probability<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.inclusion_probability.clone())
+    }
+
+    /// Quantile levels of the summary tables.
+    #[getter]
+    fn quantiles<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.quantiles.clone())
+    }
+
+    /// One row: for each of `diluted_tonnes`, `diluted_metal`, `diluted_grade` and `value`
+    /// of the whole layout, the `_mean`, `_min`, `_max` and one `_p<percent>` per quantile
+    /// over the equally likely realisations. A quantile is the smallest total whose
+    /// cumulative frequency reaches its level. `diluted_grade_mean` is the mean of the
+    /// layouts' grades, not the grade of the mean tonnes.
+    #[getter]
+    fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        core_table_to_py(py, self.inner.total_tables().0)
+    }
+
+    /// One row per realisation: `realisation`, `n_stopes`, `diluted_tonnes`,
+    /// `diluted_metal`, `diluted_grade` and `value`. The value sums the stope values from
+    /// exact block fractions, net of the level opening costs.
+    #[getter]
+    fn by_realisation<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        core_table_to_py(py, self.inner.total_tables().1)
+    }
+
+    /// As `summary`, one row per level of the framework, keyed by `level`.
+    #[getter]
+    fn level_summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        core_table_to_py(py, self.inner.level_tables().0)
+    }
+
+    /// As `by_realisation`, one row per level and realisation, keyed by `level` and
+    /// `realisation`. A level without stopes in a realisation counts 0 there, a level's value
+    /// is net of its opening cost, and the levels add up to `by_realisation`.
+    #[getter]
+    fn level_by_realisation<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        core_table_to_py(py, self.inner.level_tables().1)
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        self.inner.to_json().map_err(to_py)
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Self> {
+        RealisationStopes::from_json(json_str)
+            .map(|inner| Self { inner })
+            .map_err(to_py)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RealisationStopes({} realisations, {} blocks in at least one layout)",
+            self.inner.results.len(),
+            self.inner
+                .inclusion_probability
+                .iter()
+                .filter(|&&p| p > 0.0)
+                .count()
+        )
+    }
+}
+
+#[pyfunction]
+fn _solve_realisation_stopes(
+    py: Python,
+    framework: PyRef<PyStopeFramework>,
+    rules: PyRef<PyStopeRules>,
+    pillars: PyRef<PyPillarRules>,
+    econ: PyRef<PyEconomicModel>,
+    density: PyReadonlyArray1<f64>,
+    realisations: PyReadonlyArray2<f64>,
+    domain: Option<PyReadonlyArray1<i32>>,
+    exclusion: Option<PyReadonlyArray1<f64>>,
+    level_opening_costs: BTreeMap<i32, f64>,
+    mip: Option<PyRef<PyMipSettings>>,
+    cure_lag_days: f64,
+    quantiles: PyReadonlyArray1<f64>,
+    test_domains: bool,
+) -> PyResult<PyRealisationStopes> {
+    let settings = mip.map(|m| m.inner).unwrap_or_default();
+    let real = Realisations {
+        density: density.as_slice()?,
+        grades: realisations.as_slice()?,
+        n_scenarios: realisations.as_array().ncols(),
+        domain: match &domain {
+            Some(d) => Some(d.as_slice()?),
+            None => None,
+        },
+        test_domains,
+    };
+    let excl = match &exclusion {
+        Some(x) => Some(x.as_slice()?),
+        None => None,
+    };
+    let qs = quantiles.as_slice()?;
+    let (fw, rl, pr, ec) = (&framework.inner, &rules.inner, &pillars.inner, &econ.inner);
+    py.detach(|| {
+        solve_realisation_stopes(
+            fw,
+            rl,
+            pr,
+            ec,
+            &real,
+            excl,
+            &level_opening_costs,
+            &settings,
+            cure_lag_days,
+            qs,
+        )
+    })
+    .map(|inner| PyRealisationStopes { inner })
+    .map_err(to_py)
+}
+
+#[pyfunction]
+fn _stope_risk_profile<'py>(
+    py: Python<'py>,
+    layouts: Vec<PyRef<'py, PyStopeSelectionResult>>,
+    econ: PyRef<PyEconomicModel>,
+    density: PyReadonlyArray1<f64>,
+    realisations: PyReadonlyArray2<f64>,
+    recourse: &str,
+    quantiles: PyReadonlyArray1<f64>,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let recourse = Recourse::parse(recourse).map_err(to_py)?;
+    let real = Realisations {
+        density: density.as_slice()?,
+        grades: realisations.as_slice()?,
+        n_scenarios: realisations.as_array().ncols(),
+        domain: None,
+        test_domains: false,
+    };
+    let qs = quantiles.as_slice()?;
+    let refs: Vec<&StopeSelectionResult> = layouts.iter().map(|l| &l.inner).collect();
+    let ec = &econ.inner;
+    let p = py
+        .detach(|| stope_risk_profile(&refs, ec, &real, recourse, qs))
+        .map_err(to_py)?;
+    let tables = [
+        p.summary,
+        p.by_realisation,
+        p.level_summary,
+        p.level_by_realisation,
+        p.stope_summary,
+        p.stope_by_realisation,
+    ];
+    PyTuple::new(
+        py,
+        tables
+            .into_iter()
+            .map(|t| core_table_to_py(py, t))
+            .collect::<PyResult<Vec<_>>>()?,
+    )
+}
+
 /// Exact fractions of each block inside one candidate's core and diluted solids.
 ///
 /// The solids are clipped against every block they cross, so fraction times block volume
@@ -1601,6 +1804,9 @@ pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_merge_stope_pools, m)?)?;
     m.add_function(wrap_pyfunction!(_select_stope_designs, m)?)?;
     m.add_function(wrap_pyfunction!(_select_stope_designs_cvar, m)?)?;
+    m.add_class::<PyRealisationStopes>()?;
+    m.add_function(wrap_pyfunction!(_solve_realisation_stopes, m)?)?;
+    m.add_function(wrap_pyfunction!(_stope_risk_profile, m)?)?;
     m.add_function(wrap_pyfunction!(stope_block_fractions, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lp, m)?)?;
     m.add_function(wrap_pyfunction!(solve_mip, m)?)?;

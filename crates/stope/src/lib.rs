@@ -1,11 +1,13 @@
 //! Underground stope coordinate frameworks, true-thickness and dilution-skin
 //! evaluation, section dynamic programming candidate generation, pillar conflict graphs,
-//! exact stope selection, and exact block-fraction reserves.
+//! exact stope selection, exact block-fraction reserves, and stope inventory risk over grade
+//! realisations.
 
 pub mod conflict;
 pub mod dilution;
 pub mod framework;
 pub mod reserves;
+pub mod risk;
 pub mod rules;
 pub mod section_dp;
 pub mod select;
@@ -23,6 +25,7 @@ pub use reserves::{
     exact_block_fractions, exact_subblock_fractions, select_and_evaluate, select_and_evaluate_cvar,
     select_and_evaluate_designs, select_and_evaluate_designs_cvar, select_and_evaluate_subblocked,
 };
+pub use risk::{RealisationStopes, StopeRiskProfile, solve_realisation_stopes, stope_risk_profile};
 pub use rules::{ObjectiveMode, RejectReason, StopeRules};
 pub use section_dp::{
     StopeCandidate, StopeCandidatePool, generate_stope_candidates, union_stope_pools,

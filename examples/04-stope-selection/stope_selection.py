@@ -538,3 +538,94 @@ assert (as_designs.report.incumbent, as_designs.report.bound) == (sel.report.inc
 gain = joint[5.0].report.incumbent - sel.report.incumbent
 assert gain >= -1e-6 and joint[8.0].report.incumbent <= joint[5.0].report.incumbent + 1e-6
 print(f"levels at z = 0 alone: incumbent {sel.report.incumbent:.1f}; the design alternatives add {gain:.1f}")
+
+# Inventory over the realisations. Every selection above fixes one layout before anyone knows
+# the grades. An early study also needs the tonnes each level is likely to hold, whichever
+# stopes end up mined there (Elkington and Santos, SMP2026 proceedings, p254 to p256).
+# solve_realisation_stopes optimises one layout per realisation: its own candidates, its own
+# conflicts and its own exact selection with a proven bound.
+per_real = mp.solve_realisation_stopes(
+    fw, rules, pillars, econ, model, {"au": sims}, level_opening_costs=costs, mip=exact
+)
+often = per_real.inclusion_probability
+print(f"{per_real}: {int((often >= 0.9).sum())} blocks in at least 18 of the {n_real} layouts")
+
+# Two adjacent levels cannot both be mined in "pillar" mode, so each realisation opens one
+# pair of levels and leaves the other. The level quantiles show that choice: a level holds
+# no tonnes in the layouts that open the other pair.
+opened = {}
+for layout in per_real.results:
+    pair = tuple(layout.opened_levels.tolist())
+    opened[pair] = opened.get(pair, 0) + 1
+print("  levels opened:", ", ".join(f"{list(pair)} in {n} layouts" for pair, n in sorted(opened.items())))
+lv = per_real.level_summary
+for row in range(len(lv)):
+    print(
+        f"  level {lv['level'][row]}: diluted tonnes P10 {lv['diluted_tonnes_p10'][row]:.1f}, "
+        f"P50 {lv['diluted_tonnes_p50'][row]:.1f}, P90 {lv['diluted_tonnes_p90'][row]:.1f}, "
+        f"mean {lv['diluted_tonnes_mean'][row]:.1f}"
+    )
+
+# Check 12: a layout is the three deterministic steps on its realisation, the inclusion
+# probability is the share of the layouts that hold the block, and the levels add up to the
+# layout, whose tonnes balance against the blocks.
+k = 7
+model_k = {**model.__minetypes__(), "columns": {"density": density, "au": sims[:, k], "domain": domain}}
+pool_k = mp.generate_stope_candidates(fw, rules, econ, model_k)
+graph_k = mp.build_pillar_conflicts(fw, rules, pool_k, pillars)
+alone = mp.select_stopes(fw, rules, pool_k, graph_k, econ, model_k, level_opening_costs=costs, mip=exact)
+layout_k = per_real.results[k]
+assert layout_k.selected_ids.tolist() == alone.selected_ids.tolist()
+assert (layout_k.report.incumbent, layout_k.report.bound) == (alone.report.incumbent, alone.report.bound)
+hits = np.zeros(cx.size)
+for j, layout in enumerate(per_real.results):
+    phi = np.zeros(cx.size)
+    for c in layout.selected:
+        nodes, _, diluted = mp.stope_block_fractions(fw, rules, c)
+        phi[nodes] += diluted
+    hits += phi > 1e-9
+    tonnes = float((phi * cell * density).sum())
+    assert abs(per_real.by_realisation["diluted_tonnes"][j] - tonnes) <= 1e-11 * tonnes
+assert np.array_equal(often, hits / n_real)
+by_level = per_real.level_by_realisation
+for name in ("diluted_tonnes", "diluted_metal", "value"):
+    levels = by_level[name].reshape(len(lv), n_real).sum(axis=0)
+    assert np.allclose(levels, per_real.by_realisation[name], rtol=1e-12, atol=1e-6)
+
+# One layout in every realisation. stope_risk_profile cuts the risk-averse layout of the
+# union pool out of each realisation with its exact block fractions and totals it by stope,
+# by level and overall.
+real = {"au": sims, "density": rho_real}
+prof = mp.stope_risk_profile(robust, econ, model, real)
+s = prof.summary
+print(
+    f"risk-averse layout over {n_real} realisations: value P10 {s['value_p10'][0]:.1f}, "
+    f"P50 {s['value_p50'][0]:.1f}, P90 {s['value_p90'][0]:.1f}"
+)
+ls = prof.level_summary
+for row in range(len(ls)):
+    print(
+        f"  level {ls['level'][row]}: {ls['n_stopes'][row]} stopes, diluted grade "
+        f"P10 {ls['diluted_grade_p10'][row]:.2f}, P90 {ls['diluted_grade_p90'][row]:.2f}, "
+        f"value P10 {ls['value_p10'][row]:.1f}, P90 {ls['value_p90'][row]:.1f}"
+    )
+
+# Check 13: mass, metal and value balance of the profile. The mean tonnes and metal of each
+# level are the reserves of the layout on the mean model, the levels add up to the layout
+# in every realisation, and the value of a realisation is the one the selection optimised.
+for name in ("diluted_tonnes", "diluted_metal"):
+    assert np.allclose(ls[f"{name}_mean"], robust.by_level[name], rtol=1e-9)
+    levels = prof.level_by_realisation[name].reshape(len(ls), n_real).sum(axis=0)
+    assert np.allclose(levels, prof.by_realisation[name], rtol=1e-12)
+assert np.allclose(prof.by_realisation["value"], robust.scenario_values, rtol=1e-9)
+
+# Cross-evaluation: each single-realisation layout in every realisation. No layout built on
+# one realisation is the plan; its mean over the ensemble says how it would do as one.
+cross = mp.stope_risk_profile(per_real, econ, model, {"au": sims})
+mean_value = cross.summary["value_mean"]
+neutral = mp.stope_risk_profile(risk[1.0], econ, model, {"au": sims}).summary["value_mean"][0]
+assert abs(neutral - risk[1.0].expected_value) <= 1e-9 * abs(neutral)
+print(
+    f"single-realisation layouts, mean value over the ensemble: {mean_value.min():.1f} to "
+    f"{mean_value.max():.1f}; expected-value layout {neutral:.1f}"
+)
