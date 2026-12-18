@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize};
 use crate::framework::{FrameworkKind, StopeFramework};
 use crate::rules::StopeRules;
 use crate::section_dp::{StopeCandidate, StopeCandidatePool};
+use crate::select::DesignAlternatives;
 use crate::solid::{
     LatticeBox, Parallelepiped, aabb_distance, frame_of, interiors_overlap, lattice_distance,
-    lattice_jacobian, parallelepiped_distance, stope_envelope, to_world,
+    lattice_jacobian, parallelepiped_distance, parallelepiped_penetration, stope_envelope,
+    to_world,
 };
 
 /// How touching stopes are treated.
@@ -405,6 +407,311 @@ pub fn build_pillar_conflicts(
     })
 }
 
+/// One framework's candidates in a [`DesignPool`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DesignPart {
+    pub framework: StopeFramework,
+    pub rules: StopeRules,
+    /// The part's candidates under merged ids: the id in the source pool plus `offset`.
+    pub pool: StopeCandidatePool,
+    pub offset: u32,
+    /// Design alternative of each level of this framework. A level left out has no design:
+    /// its candidates need none.
+    pub level_designs: BTreeMap<i32, u32>,
+}
+
+/// Candidate pools of several frameworks on one block model under one id space, each
+/// candidate tagged with the design alternative of its level, and the pillar conflicts
+/// within and across the frameworks. The frameworks are the alternatives a mine design
+/// chooses among: level base elevations that overlap vertically, or drift layouts shifted
+/// along strike on one elevation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DesignPool {
+    pub parts: Vec<DesignPart>,
+    /// The design alternatives, with the `(candidate, design)` tag of every viable
+    /// candidate on a level that has a design.
+    pub designs: DesignAlternatives,
+    /// Conflicts over the merged ids.
+    pub graph: ConflictGraph,
+}
+
+impl DesignPool {
+    /// `[start, end)` of the merged ids of part `k`.
+    pub fn id_range(&self, k: usize) -> (u32, u32) {
+        let end = self.parts.get(k + 1).map_or(u32::MAX, |p| p.offset);
+        (self.parts[k].offset, end)
+    }
+
+    pub fn to_json(&self) -> Result<String, MineplanningError> {
+        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
+        let pool: Self = serde_json::from_str(text)
+            .map_err(|e| MineplanningError::InvalidInput(format!("not a DesignPool JSON: {e}")))?;
+        pool.designs.validate()?;
+        Ok(pool)
+    }
+}
+
+/// One framework handed to [`merge_stope_pools`]: the framework, the rules and the pool
+/// generated on it, and the design alternative of each of its levels.
+pub type DesignPartInput<'a> = (
+    &'a StopeFramework,
+    &'a StopeRules,
+    &'a StopeCandidatePool,
+    &'a BTreeMap<i32, u32>,
+);
+
+/// Elevation range of a candidate's level at the lattice mid-width.
+fn elevation(
+    framework: &StopeFramework,
+    c: &StopeCandidate,
+) -> Result<(f64, f64), MineplanningError> {
+    let level = c.level as u32;
+    let vf = f64::from(level) * framework.level_interval_m;
+    let w = 0.5 * f64::from(framework.w_count) * framework.cell_m;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for i_u in c.u_start_idx..c.u_end_idx {
+        let u = (f64::from(i_u) + 0.5) * framework.section_spacing_m;
+        for v in [vf, vf + framework.level_interval_m] {
+            let p = framework.world_point(i_u, level, u, v, w).ok_or_else(|| {
+                MineplanningError::InvalidInput(format!(
+                    "section ({i_u}, {level}) has a vertical normal; its lattice has no world map"
+                ))
+            })?;
+            lo = lo.min(p[2]);
+            hi = hi.max(p[2]);
+        }
+    }
+    Ok((lo, hi))
+}
+
+/// Relation of two envelopes of different frameworks from their world parallelepipeds:
+/// they overlap when two pieces interpenetrate by more than `eps`.
+fn classify_world(a: &Envelope, b: &Envelope, width: f64, eps: f64) -> Relation {
+    let mut best = f64::INFINITY;
+    for pa in &a.pieces {
+        for pb in &b.pieces {
+            let gap = aabb_distance(&pa.aabb, &pb.aabb);
+            if gap > eps && gap >= width {
+                continue;
+            }
+            let d = parallelepiped_distance(&pa.world, &pb.world);
+            if d <= eps && parallelepiped_penetration(&pa.world, &pb.world) > eps {
+                return Relation::Overlap;
+            }
+            best = best.min(d);
+        }
+    }
+    if best <= eps {
+        Relation::Touch
+    } else if best < width - eps {
+        Relation::Near(best)
+    } else {
+        Relation::Clear
+    }
+}
+
+/// Merges the candidate pools of several frameworks into one design-tagged pool and builds
+/// its conflict graph.
+///
+/// Ids are renumbered part by part: a candidate keeps its id plus the offset of its part,
+/// the number of ids of the parts before it. Within a part the conflicts are those of
+/// [`build_pillar_conflicts`]. Across parts, two candidates whose designs can both be
+/// selected conflict when their envelopes overlap in world space, when they are closer
+/// than the pillar width, or, in `"pillar"` mode, when they touch. The width is
+/// `rib_pillar_m` when the elevation ranges of the two levels overlap (stopes side by
+/// side) and `sill_pillar_m` otherwise (one above the other); `substope_pillar_m` is
+/// read within a part only. Pairs whose designs exclude each other, directly or through an
+/// ancestor, get no edge: the design conflict already keeps them apart.
+///
+/// `designs` gives the ids, costs, parents, and conflict sets; its candidate tags must be
+/// empty and are filled here from the level designs of each part.
+pub fn merge_stope_pools(
+    parts: &[DesignPartInput<'_>],
+    pillars: &PillarRules,
+    designs: &DesignAlternatives,
+) -> Result<DesignPool, MineplanningError> {
+    let bad = MineplanningError::InvalidInput;
+    let Some(&(first, first_rules, _, _)) = parts.first() else {
+        return Err(bad("merge_stope_pools needs at least one part".into()));
+    };
+    if !designs.candidates.is_empty() {
+        return Err(bad(
+            "designs.candidates must be empty; the level designs of each part tag the candidates"
+                .into(),
+        ));
+    }
+    let dx = designs.index()?;
+    let mut out_parts: Vec<DesignPart> = Vec::with_capacity(parts.len());
+    let mut graphs = Vec::with_capacity(parts.len());
+    let mut tags = Vec::new();
+    let mut offset = 0u32;
+    for (k, &(framework, rules, pool, level_designs)) in parts.iter().enumerate() {
+        if framework.grid != first.grid {
+            return Err(bad(format!(
+                "part {k} reads another block grid than part 0; the parts must share one block model"
+            )));
+        }
+        if rules.grade_attr != first_rules.grade_attr {
+            return Err(bad(format!(
+                "part {k} has grade_attr {:?} and part 0 {:?}; the parts must share one grade",
+                rules.grade_attr, first_rules.grade_attr
+            )));
+        }
+        for (&level, d) in level_designs {
+            if level < 0 || level as u32 >= framework.v_count {
+                return Err(bad(format!(
+                    "part {k} has no level {level}; its framework has {} levels",
+                    framework.v_count
+                )));
+            }
+            if !dx.pos.contains_key(d) {
+                return Err(bad(format!(
+                    "part {k} puts level {level} on design {d}, which is not a design id"
+                )));
+            }
+        }
+        let span = pool.candidates.iter().map(|c| u64::from(c.id) + 1).max();
+        let next = u32::try_from(u64::from(offset) + span.unwrap_or(0)).map_err(|_| {
+            bad(format!(
+                "the merged pool needs more than {} candidate ids",
+                u32::MAX
+            ))
+        })?;
+        let mut merged = pool.clone();
+        for c in &mut merged.candidates {
+            c.id += offset;
+            if let (true, Some(&d)) = (c.is_viable(), level_designs.get(&c.level)) {
+                tags.push((c.id, d));
+            }
+        }
+        graphs.push(build_pillar_conflicts(framework, rules, &merged, pillars)?);
+        out_parts.push(DesignPart {
+            framework: framework.clone(),
+            rules: rules.clone(),
+            pool: merged,
+            offset,
+            level_designs: level_designs.clone(),
+        });
+        offset = next;
+    }
+
+    // Envelopes of every viable candidate with its part, design position, and elevation.
+    struct Tagged {
+        part: usize,
+        design: Option<usize>,
+        z: (f64, f64),
+        env: Envelope,
+    }
+    let mut all: Vec<Tagged> = Vec::new();
+    for (k, p) in out_parts.iter().enumerate() {
+        let viable: Vec<&StopeCandidate> =
+            p.pool.candidates.iter().filter(|c| c.is_viable()).collect();
+        let part: Vec<Tagged> = viable
+            .par_iter()
+            .map(|c| {
+                // The envelope checks that the candidate lies on the lattice.
+                let env = envelope(&p.framework, &p.rules, c)?;
+                Ok(Tagged {
+                    part: k,
+                    design: p.level_designs.get(&c.level).map(|d| dx.pos[d]),
+                    z: elevation(&p.framework, c)?,
+                    env,
+                })
+            })
+            .collect::<Result<_, MineplanningError>>()?;
+        all.extend(part);
+    }
+    all.sort_by(|a, b| {
+        a.env.aabb.0[0]
+            .total_cmp(&b.env.aabb.0[0])
+            .then(a.env.id.cmp(&b.env.id))
+    });
+    let extent = all
+        .iter()
+        .flat_map(|t| (0..3).map(move |k| t.env.aabb.1[k] - t.env.aabb.0[k]))
+        .fold(1.0_f64, f64::max);
+    let eps = 1e-9 * extent;
+    let w_max = pillars.rib_pillar_m.max(pillars.sill_pillar_m);
+    let n_designs = designs.ids.len();
+    let chains: Vec<Vec<usize>> = (0..n_designs).map(|d| dx.chain(d)).collect();
+    let banned: Vec<Vec<usize>> = (0..n_designs).map(|d| dx.banned(d)).collect();
+    let compatible = |a: Option<usize>, b: Option<usize>| match (a, b) {
+        (Some(a), Some(b)) => chains[b]
+            .iter()
+            .all(|x| banned[a].binary_search(x).is_err()),
+        _ => true,
+    };
+    let pairs: Vec<((u32, u32), Relation)> = (0..all.len())
+        .into_par_iter()
+        .flat_map_iter(|i| {
+            let a = &all[i];
+            let mut out = Vec::new();
+            for b in &all[i + 1..] {
+                if b.env.aabb.0[0] > a.env.aabb.1[0] + w_max + eps {
+                    break;
+                }
+                if a.part == b.part || !compatible(a.design, b.design) {
+                    continue;
+                }
+                let side_by_side = a.z.1.min(b.z.1) - a.z.0.max(b.z.0) > eps;
+                let width = if side_by_side {
+                    pillars.rib_pillar_m
+                } else {
+                    pillars.sill_pillar_m
+                };
+                let gap = aabb_distance(&a.env.aabb, &b.env.aabb);
+                if gap > eps && gap >= width {
+                    continue;
+                }
+                let rel = classify_world(&a.env, &b.env, width, eps);
+                if rel != Relation::Clear {
+                    out.push(((a.env.id.min(b.env.id), a.env.id.max(b.env.id)), rel));
+                }
+            }
+            out
+        })
+        .collect();
+
+    let mut ids = Vec::new();
+    let mut edges = Vec::new();
+    let mut touching = Vec::new();
+    let mut extra = Vec::new();
+    for g in graphs {
+        ids.extend(g.candidate_ids);
+        edges.extend(g.edges);
+        touching.extend(g.touching);
+        extra.extend(g.cliques);
+    }
+    for (pair, rel) in pairs {
+        match rel {
+            Relation::Touch if pillars.mode == PillarMode::Fill => touching.push(pair),
+            _ => edges.push(pair),
+        }
+    }
+    edges.sort_unstable();
+    touching.sort_unstable();
+    let cliques = clique_cover(&ids, &edges, extra);
+    let n_components = components(&ids, &edges).len();
+    Ok(DesignPool {
+        parts: out_parts,
+        designs: DesignAlternatives {
+            candidates: tags,
+            ..designs.clone()
+        },
+        graph: ConflictGraph {
+            pillars: *pillars,
+            candidate_ids: ids,
+            edges,
+            touching,
+            cliques,
+            n_components,
+        },
+    })
+}
+
 /// Every maximal clique of one level's conflict subgraph when, in `"pillar"` mode, it is
 /// the interval graph of the strike spans widened by the rib pillar; None otherwise.
 fn interval_cliques(
@@ -631,6 +938,208 @@ pub(crate) mod tests {
 
     fn box_gap(a: (f64, f64), b: (f64, f64)) -> f64 {
         (a.0 - b.1).max(b.0 - a.1)
+    }
+
+    #[test]
+    fn merged_pools_conflict_across_frameworks_between_compatible_designs_only() {
+        // Dip 90 and strike 0, so envelopes are boxes: u along +y, w along +x, v up. Part A
+        // has three 20 m levels from z = 0. Part B has two from z = 10, shifted 2 m along
+        // strike, so each of its levels overlaps two levels of A and excludes them by
+        // design. Part C sits at the elevations of A, inside its strike extent, with no design.
+        let spec = GridSpec {
+            origin: [0.0; 3],
+            size: [2.0; 3],
+            count: [40, 130, 30],
+            rotation: [0.0; 3],
+            index: None,
+            crs: None,
+            length_unit: None,
+        };
+        let fw = |y0: f64, z0: f64, u: u32, v: u32| {
+            StopeFramework::planar(
+                spec.clone(),
+                [0.0, y0, z0],
+                0.0,
+                90.0,
+                4.0,
+                20.0,
+                1.0,
+                u,
+                v,
+                20,
+            )
+            .unwrap()
+        };
+        let parts = [(0.0, 0.0, 30, 3), (2.0, 10.0, 30, 2), (60.0, 0.0, 8, 3)];
+        let fws: Vec<StopeFramework> = parts.iter().map(|&(y, z, u, v)| fw(y, z, u, v)).collect();
+        let r = rules((0.5, 1.0, 0.0, 0.0));
+        let mut s = 987_654_321u64;
+        let mut next = |m: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % m
+        };
+        let pools: Vec<StopeCandidatePool> = parts
+            .iter()
+            .map(|&(_, _, u, v)| StopeCandidatePool {
+                candidates: (0..24u32)
+                    .map(|id| {
+                        let u0 = next(u64::from(u) - 4) as u32;
+                        let f = 2.0 + next(10) as f64;
+                        let level = next(u64::from(v)) as i32;
+                        cand(
+                            id,
+                            level,
+                            u0,
+                            u0 + 1 + next(4) as u32,
+                            f,
+                            f + 1.0 + next(5) as f64,
+                            1.0,
+                        )
+                    })
+                    .collect(),
+            })
+            .collect();
+        let designs = DesignAlternatives {
+            ids: vec![10, 11, 12, 20, 21],
+            costs: vec![1.0; 5],
+            conflicts: vec![vec![10, 20], vec![11, 20], vec![11, 21], vec![12, 21]],
+            ..DesignAlternatives::default()
+        };
+        let levels = [
+            BTreeMap::from([(0, 10), (1, 11), (2, 12)]),
+            BTreeMap::from([(0, 20), (1, 21)]),
+            BTreeMap::new(),
+        ];
+        let input: Vec<DesignPartInput<'_>> = (0..3)
+            .map(|k| (&fws[k], &r, &pools[k], &levels[k]))
+            .collect();
+        // (part, candidate) under merged ids, and its box in world space.
+        let boxes: Vec<(usize, &StopeCandidate, [(f64, f64); 3])> = (0..3)
+            .flat_map(|k| pools[k].candidates.iter().map(move |c| (k, c)))
+            .map(|(k, c)| {
+                let (y0, z0, _, _) = parts[k];
+                let y = (
+                    y0 + f64::from(c.u_start_idx) * 4.0,
+                    y0 + f64::from(c.u_end_idx) * 4.0,
+                );
+                let z = (
+                    z0 + f64::from(c.level) * 20.0,
+                    z0 + f64::from(c.level + 1) * 20.0,
+                );
+                (k, c, [(c.walls[0].0 - 0.5, c.walls[0].1 + 1.0), y, z])
+            })
+            .collect();
+        let excluded = |a: i32, b: i32| b == a || b + 1 == a;
+        let mut seen = [0usize; 5];
+        for mode in [PillarMode::Pillar, PillarMode::Fill] {
+            let p = PillarRules::new(mode, 4.0, 12.0, 0.0).unwrap();
+            let merged = merge_stope_pools(&input, &p, &designs).unwrap();
+            let g = &merged.graph;
+            assert_eq!(
+                merged.parts.iter().map(|x| x.offset).collect::<Vec<_>>(),
+                [0, 24, 48]
+            );
+            assert_eq!(g.candidate_ids, (0..72).collect::<Vec<u32>>());
+            assert_eq!(merged.id_range(1), (24, 48));
+            assert_eq!(merged.designs.candidates.len(), 48);
+            assert!(
+                merged
+                    .designs
+                    .candidates
+                    .contains(&(24, 20 + pools[1].candidates[0].level as u32))
+            );
+            // Within a part the edges are those of the part alone, under merged ids.
+            for k in 0..3 {
+                let own = build_pillar_conflicts(&fws[k], &r, &pools[k], &p).unwrap();
+                let (lo, hi) = merged.id_range(k);
+                let inside = |x: &&(u32, u32)| x.0 >= lo && x.1 < hi.min(72);
+                let shifted =
+                    |e: &[(u32, u32)]| e.iter().map(|&(a, b)| (a + lo, b + lo)).collect::<Vec<_>>();
+                assert_eq!(
+                    g.edges.iter().filter(inside).copied().collect::<Vec<_>>(),
+                    shifted(&own.edges)
+                );
+                assert_eq!(
+                    g.touching
+                        .iter()
+                        .filter(inside)
+                        .copied()
+                        .collect::<Vec<_>>(),
+                    shifted(&own.touching)
+                );
+            }
+            for (i, &(ka, a, ba)) in boxes.iter().enumerate() {
+                for (j, &(kb, b, bb)) in boxes.iter().enumerate().skip(i + 1) {
+                    if ka == kb {
+                        continue;
+                    }
+                    let pair = (i as u32, j as u32);
+                    if (ka, kb) == (0, 1) && excluded(a.level, b.level) {
+                        // Their designs exclude each other, so no edge is needed.
+                        assert!(!g.edges.contains(&pair) && !g.touching.contains(&pair));
+                        seen[0] += 1;
+                        continue;
+                    }
+                    let gaps = [
+                        box_gap(ba[0], bb[0]),
+                        box_gap(ba[1], bb[1]),
+                        box_gap(ba[2], bb[2]),
+                    ];
+                    let overlap = gaps.iter().all(|&x| x < 0.0);
+                    let d = gaps.iter().map(|x| x.max(0.0).powi(2)).sum::<f64>().sqrt();
+                    let side_by_side = gaps[2] < 0.0;
+                    let w = if side_by_side { 4.0 } else { 12.0 };
+                    let conflict =
+                        overlap || (d > 0.0 && d < w) || (d == 0.0 && mode == PillarMode::Pillar);
+                    assert_eq!(g.edges.contains(&pair), conflict, "{i} {j} d={d}");
+                    let touch = !overlap && d == 0.0 && mode == PillarMode::Fill;
+                    assert_eq!(g.touching.contains(&pair), touch, "{i} {j}");
+                    seen[1] += usize::from(overlap);
+                    seen[2] += usize::from(d > 0.0 && d < w && side_by_side);
+                    seen[3] += usize::from(d > 0.0 && d < w && !side_by_side);
+                    seen[4] += usize::from(!overlap && d == 0.0);
+                }
+            }
+            for &(a, b) in &g.edges {
+                assert!(g.cliques.iter().any(|k| k.contains(&a) && k.contains(&b)));
+            }
+            for k in &g.cliques {
+                for i in 0..k.len() {
+                    for j in i + 1..k.len() {
+                        assert!(g.edges.contains(&(k[i], k[j])));
+                    }
+                }
+            }
+            assert_eq!(
+                DesignPool::from_json(&merged.to_json().unwrap()).unwrap(),
+                merged
+            );
+        }
+        // Excluded pairs, overlaps, rib and sill pillar conflicts, and touching pairs all occur.
+        assert!(seen.iter().all(|&n| n > 4), "{seen:?}");
+
+        let p = PillarRules::new(PillarMode::Pillar, 4.0, 12.0, 0.0).unwrap();
+        let err = |input: &[DesignPartInput<'_>], d: &DesignAlternatives| {
+            merge_stope_pools(input, &p, d).unwrap_err().to_string()
+        };
+        assert!(err(&[], &designs).contains("at least one part"));
+        let mut other = spec.clone();
+        other.count[0] = 41;
+        let far =
+            StopeFramework::planar(other, [0.0; 3], 0.0, 90.0, 4.0, 20.0, 1.0, 30, 3, 20).unwrap();
+        assert!(
+            err(&[input[0], (&far, &r, &pools[0], &levels[2])], &designs).contains("block grid")
+        );
+        assert!(err(&[(&fws[1], &r, &pools[1], &levels[0])], &designs).contains("no level 2"));
+        let unknown = BTreeMap::from([(0, 99)]);
+        assert!(err(&[(&fws[0], &r, &pools[0], &unknown)], &designs).contains("not a design id"));
+        let tagged = DesignAlternatives {
+            candidates: vec![(0, 10)],
+            ..designs.clone()
+        };
+        assert!(err(&input, &tagged).contains("must be empty"));
     }
 
     #[test]

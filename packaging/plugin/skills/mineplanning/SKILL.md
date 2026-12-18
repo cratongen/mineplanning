@@ -41,7 +41,7 @@ Match the task to the object kind and its entry points.
 | Economic model | `Destination`, `EconomicModel`, `BlockValuation` | `mp.evaluate_economics`, `with_revenue_factor`, `marginal_cutoff`, `breakeven_cutoff` | `to_json` / `from_json`, pickle (`BlockValuation` has `to_table`) |
 | Slope precedence | `SlopeSectorRow`, `SlopeSectorTable`, `PrecedenceGraph` | `mp.build_slope_precedence`, `inter_ramp_angle`, `is_closed`, `closure_of`, `arcs` | `to_json` / `from_json`, pickle |
 | Pits and pushbacks | `PitResult`, `NestedShellsResult`, `RealisationPits`, `PushbackRules`, `PushbackResult`, `SolveRecord` | `mp.pseudoflow_max_closure`, `mp.solve_ultimate_pit`, `mp.solve_nested_shells`, `mp.solve_realisation_pits`, `RealisationPits.probability_shells`, `mp.shell_risk_profile`, `mp.select_pushbacks`, `mp.evaluate_pit_reserves` | `to_json` / `from_json`, pickle, `Table` |
-| Stope optimization | `StopeFramework`, `StopeRules`, `StopeCandidate`, `StopeCandidatePool`, `PillarRules`, `ConflictGraph`, `StopeSelectionResult` | `mp.generate_stope_candidates`, `mp.build_pillar_conflicts`, `mp.select_stopes`, `mp.select_stopes_cvar`, `mp.stope_cvar_frontier`, `mp.stope_block_fractions` | `to_json` / `from_json`, pickle, `Table`, `Mesh` |
+| Stope optimization | `StopeFramework`, `StopeRules`, `StopeCandidate`, `StopeCandidatePool`, `PillarRules`, `ConflictGraph`, `StopeSelectionResult`, `StopeDesignPool`, `StopeDesignSelection` | `mp.generate_stope_candidates`, `mp.build_pillar_conflicts`, `mp.select_stopes`, `mp.select_stopes_cvar`, `mp.stope_cvar_frontier`, `mp.merge_stope_pools`, `mp.select_stope_designs`, `mp.select_stope_designs_cvar`, `mp.stope_block_fractions` | `to_json` / `from_json`, pickle, `Table`, `Mesh` |
 | Underground development | `DevelopmentRules`, `DubinsPath3D`, `DevelopmentLayout`, `DevelopmentFeedback`, `FeedbackPass`, `ShaftLocation`, `AccessJunction` | `mp.dubins_path_2d`, `mp.dubins_path_3d`, `mp.design_underground_development`, `mp.optimize_stopes_with_development`, `mp.locate_shaft_and_orepass`, `mp.npv_access_junction` | `to_json` / `from_json`, pickle, `Polylines`, `Mesh`, `Table` |
 | Pit and dump design | `RampRule`, `BenchString`, `DesignRecipe`, `DesignedPit`, `PitReconciliation`, `DesignedDump` | `mp.design_pit`, `mp.replay_pit_design`, `mp.pit_panels`, `mp.design_dump`, `mp.offset_polygon`, `mp.polygon_boolean`, `mp.clean_string` | `DesignRecipe.to_json`, `Polylines`, `Mesh`, `Table` |
 | Slope stability | `DomainStrength`, `StrengthUncertainty`, `SlopeAcceptance`, `SlopeCheckParams`, `SlopeSection`, `SectionSlopeResult`, `SlopeCheckResult` | `mp.cut_slope_sections`, `mp.check_pit_slopes`, `mp.check_section_2d`, `mp.solve_gle_surface`, `mp.validate_slope_inputs` | `to_json` / `from_json`, pickle, `Table` |
@@ -206,6 +206,12 @@ assert dev.min_stope_clearance_m >= 10.0 - 1e-6
   `"cutoff_waste"` and `"best_destination"` send a stope to waste per realisation for its mining cost
   (the waste destination's `mining_cost_per_t`). Both read the realised grade at the blast, so their
   values are an upper bound on what grade control can deliver.
+- **Design alternatives.** Level elevations that overlap, or drift layouts shifted along strike, are
+  alternatives a design cannot combine. Generate one pool per alternative on its own
+  `mp.StopeFramework`, join them with `mp.merge_stope_pools(parts, pillars, design_costs=...,
+  design_parents=..., design_conflicts=...)`, and solve with `mp.select_stope_designs` or
+  `mp.select_stope_designs_cvar`. Read `selected_designs`, `report.bound`, `by_design`, and `parts`
+  (one `StopeSelectionResult` per framework, ids offset by `design_pool.offsets`).
 
 ## Missing values
 

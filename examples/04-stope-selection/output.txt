@@ -21,3 +21,14 @@ development cost 150,000: 6 stopes, mean length 12.0 m, 22201.1 t, net value 270
 always_mill: 5 stopes, E=267821.2, CVaR=192373.7, mean mill feed 11538.7 t, mean waste 0.0 t in 0 of 20 realisations
 cutoff_waste: 5 stopes, E=257941.4, CVaR=189038.0, mean mill feed 10739.9 t, mean waste 798.8 t in 12 of 20 realisations
 best_destination: 5 stopes, E=263251.1, CVaR=192527.0, mean mill feed 11339.0 t, mean waste 199.7 t in 3 of 20 realisations
+sill pillar 5 m: StopeDesignPool(3 parts, 648 candidates, 13 designs, 42300 edges), 10448 between two frameworks
+  designs [0, 3, 11, 21]: 9 stopes, optimal, incumbent 4606654.1, bound 4606654.1, gap 0.0e+00
+  design 0 (parent -1): cost 20,000, 3 stopes, value 1566506.9
+  design 3 (parent -1): cost 20,000, 3 stopes, value 1566721.0
+  design 11 (parent -1): cost 12,000, 0 stopes, value 0.0
+  design 21 (parent 11): cost 8,000, 3 stopes, value 1568257.0
+sill pillar 8 m: StopeDesignPool(3 parts, 648 candidates, 13 designs, 68380 edges), 34576 between two frameworks
+  designs [1, 3]: 6 stopes, optimal, incumbent 3074702.7, bound 3074702.7, gap 0.0e+00
+  design 1 (parent -1): cost 20,000, 3 stopes, value 1569897.9
+  design 3 (parent -1): cost 20,000, 3 stopes, value 1566721.0
+levels at z = 0 alone: incumbent 3074702.7; the design alternatives add 1531951.4

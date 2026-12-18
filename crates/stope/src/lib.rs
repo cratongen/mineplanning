@@ -11,21 +11,24 @@ pub mod section_dp;
 pub mod select;
 pub mod solid;
 
-pub use conflict::{ConflictGraph, PillarMode, PillarRules, build_pillar_conflicts};
+pub use conflict::{
+    ConflictGraph, DesignPart, DesignPartInput, DesignPool, PillarMode, PillarRules,
+    build_pillar_conflicts, merge_stope_pools,
+};
 pub use dilution::{SectionEvaluator, true_thickness};
 pub use framework::{FrameworkKind, GridSpec, StopeFramework};
 pub use reserves::{
-    BlockAttributes, BlockFractions, CvarOptions, PrecomputedFractions, Realisations, Recourse,
-    StopeSelectionResult, cvar_frontier_and_evaluate, exact_block_fractions,
-    exact_subblock_fractions, select_and_evaluate, select_and_evaluate_cvar,
-    select_and_evaluate_subblocked,
+    BlockAttributes, BlockFractions, CvarOptions, DesignSelectionResult, PrecomputedFractions,
+    Realisations, Recourse, StopeSelectionResult, cvar_frontier_and_evaluate,
+    exact_block_fractions, exact_subblock_fractions, select_and_evaluate, select_and_evaluate_cvar,
+    select_and_evaluate_designs, select_and_evaluate_designs_cvar, select_and_evaluate_subblocked,
 };
 pub use rules::{ObjectiveMode, RejectReason, StopeRules};
 pub use section_dp::{
     StopeCandidate, StopeCandidatePool, generate_stope_candidates, union_stope_pools,
 };
 pub use select::{
-    CvarMethod, CvarProblem, CvarSelection, MAX_FRONTIER_POINTS, Selection, cvar_frontier,
-    lower_tail_cvar, select_stopes, solve_cvar_selection,
+    CvarMethod, CvarProblem, CvarSelection, DesignAlternatives, MAX_FRONTIER_POINTS, Selection,
+    cvar_frontier, lower_tail_cvar, select_stopes, solve_cvar_selection,
 };
 pub use solid::TriMesh;

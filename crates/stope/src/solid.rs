@@ -378,6 +378,45 @@ pub fn parallelepiped_distance(a: &Parallelepiped, b: &Parallelepiped) -> f64 {
         .sqrt()
 }
 
+/// Depth by which two parallelepipeds interpenetrate: the smallest overlap of their
+/// projections on the separating axes of two convex polyhedra (the face normals of each and
+/// the cross products of their edges). Positive when the interiors meet, zero when they
+/// touch, negative when they are apart.
+pub fn parallelepiped_penetration(a: &Parallelepiped, b: &Parallelepiped) -> f64 {
+    let (ca, cb) = (a.corners(), b.corners());
+    let mut axes = Vec::with_capacity(15);
+    for p in [a, b] {
+        for k in 0..3 {
+            axes.push((p.edges[k], p.edges[(k + 1) % 3]));
+        }
+    }
+    for ea in a.edges {
+        for eb in b.edges {
+            axes.push((ea, eb));
+        }
+    }
+    let mut depth = f64::INFINITY;
+    for (e, f) in axes {
+        let n = cross(e, f);
+        let len = dot(n, n).sqrt();
+        // Parallel edges span no axis.
+        if !(len > 1e-12 * (dot(e, e) * dot(f, f)).sqrt()) {
+            continue;
+        }
+        let span = |corners: &[[f64; 3]; 8]| {
+            corners
+                .iter()
+                .map(|p| dot(*p, n) / len)
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| {
+                    (lo.min(t), hi.max(t))
+                })
+        };
+        let ((a0, a1), (b0, b1)) = (span(&ca), span(&cb));
+        depth = depth.min(a1.min(b1) - a0.max(b0));
+    }
+    depth
+}
+
 /// World distance between two lattice boxes of one frame with Jacobian `jac`: the
 /// smallest world length of a lattice vector in the Minkowski difference `a - b`.
 pub fn lattice_distance(jac: &[[f64; 3]; 3], a: &LatticeBox, b: &LatticeBox) -> f64 {
@@ -920,6 +959,42 @@ mod tests {
 
     fn grid(origin: [f64; 3], size: [f64; 3], count: [u32; 3], az: f64) -> BlockGrid {
         BlockGrid::regular(origin, size, count, [az, 0.0, 0.0], None, None).unwrap()
+    }
+
+    #[test]
+    fn penetration_separates_overlapping_touching_and_apart_parallelepipeds() {
+        let unit = |origin: [f64; 3]| Parallelepiped {
+            origin,
+            edges: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        };
+        let a = unit([0.0; 3]);
+        // Axis-aligned boxes: the depth is the smallest per-axis overlap.
+        assert!((parallelepiped_penetration(&a, &unit([0.75, 0.5, 0.25])) - 0.25).abs() < 1e-12);
+        assert!(parallelepiped_penetration(&a, &unit([1.0, 0.3, 0.2])).abs() < 1e-12);
+        assert!((parallelepiped_penetration(&a, &unit([1.5, 0.0, 0.0])) + 0.5).abs() < 1e-12);
+        // A box turned 45 degrees about z, its corner at x = 1 + gap: face normals of the
+        // first box separate them by the gap.
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        for gap in [-0.2, 0.0, 0.3] {
+            let b = Parallelepiped {
+                origin: [1.0 + gap, 0.5, 0.0],
+                edges: [[h, h, 0.0], [h, -h, 0.0], [0.0, 0.0, 1.0]],
+            };
+            assert!(
+                (parallelepiped_penetration(&a, &b) + gap).abs() < 1e-12,
+                "{gap}"
+            );
+            assert_eq!(parallelepiped_distance(&a, &b) > 1e-12, gap > 0.0);
+        }
+        // Skew edges: two rods crossing at right angles, apart by 0.5 along z. Only the cross
+        // product of their long edges separates them.
+        let rod = |origin: [f64; 3], long: [f64; 3], wide: [f64; 3]| Parallelepiped {
+            origin,
+            edges: [long, wide, [0.0, 0.0, 0.1]],
+        };
+        let x_rod = rod([-2.0, -0.05, 0.0], [4.0, 0.0, 0.0], [0.0, 0.1, 0.0]);
+        let y_rod = rod([-0.05, -2.0, 0.6], [0.0, 4.0, 0.0], [0.1, 0.0, 0.0]);
+        assert!((parallelepiped_penetration(&x_rod, &y_rod) + 0.5).abs() < 1e-12);
     }
 
     #[test]

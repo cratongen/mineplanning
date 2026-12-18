@@ -240,6 +240,17 @@ Given an MIP with integer/binary variable subset $\mathcal{I} \subseteq \{0, \do
      Sum the component incumbents and component dual bounds to form the global incumbent and global dual bound. Candidates not selected receive `RejectReason::LostInSelection { winner }` naming the highest-value selected neighbour in their conflict clique.
    - **Per-stope development cost (L20)**: $v_m$ is the pool value, net of the fixed development cost $D$ of one stope (`StopeRules.stope_development_cost`, default $0$), after Nhleko, Mabala and Musingwini (AusIMM Strategic Mine Planning 2026 proceedings, p607 and p611 to p612). $-D$ is a constant shift of the objective coefficient of $z_m$, so the clique rows, the decomposition, and the dual bound are unchanged. The `by_stope` value recomputed from exact fractions deducts the same $D$, and in section 3.4 every $v_{m,s}$ carries $-D$.
 
+4. **Design alternatives over several frameworks (L23)**: after MacRae and Petro (AusIMM Strategic Mine Planning 2026 proceedings, p592 to p596), a design alternative $d$ is a layout the mine either develops or not: a level base elevation, or a drift layout on an elevation. It has a binary $y_d$ and an opening cost $C_d \ge 0$, which generalises the level cost $C_\ell$ of step 3.
+   - **Model** (`DesignAlternatives` in `select.rs`, optional on `SelectionProblem` and `CvarProblem`): design ids and costs, parent links $p(d)$ (one parent per design, no cycle, any depth), conflict sets $K_D$, and a tag $d(m)$ per candidate. A candidate without a tag needs no design. The rows added to the component MIP are
+     $$z_m \le y_{d(m)}, \qquad y_d \le y_{p(d)}, \qquad \sum_{d \in K_D} y_d \le 1 .$$
+     Only designs in use enter: the designs of the kept candidates and their ancestors.
+   - **Decomposition**: Step 2 also links the candidates of one design, and the designs that a parent link or a conflict set joins (union-find over the designs in use). Each such group lands in one component, so the per-component optima still add up to the global optimum and the component bounds to a valid global bound.
+   - **Equivalence with level costs**: with one design per costed level in level order, no parents and no conflict sets, the design columns and rows take the places of the level columns and rows, and the greedy start makes the same choices. The MIP is the same matrix; `select.rs` tests compare incumbent, bound, node and iteration counts, and the CVaR scenario values bit for bit.
+   - **Merged pools** (`merge_stope_pools` in `conflict.rs`): each alternative is a `StopeFramework` on the same block grid with its own pool. Part $k$ keeps its candidate ids plus an offset, the number of ids of the parts before it. Inside a part the edges are those of item 1. Across parts, pairs whose designs exclude each other (a conflict set holds a design of one chain and a different design of the other) get no edge. Every other pair is classified in world space: overlap when two envelope parallelepipeds interpenetrate (separating-axis depth over the 6 face normals and 9 edge cross products, `parallelepiped_penetration` in `solid.rs`), otherwise by the exact distance against $W_{\text{rib}}$ when the elevation ranges of the two levels overlap and against $W_{\text{sill}}$ when they do not. $W_{\text{sub}}$ is read inside a part only. The clique cover runs once over the merged edge list, seeded with the cliques of every part.
+   - **Reserves** (`select_and_evaluate_designs` and `select_and_evaluate_designs_cvar` in `reserves.rs`): the joint selection is split by id range, and each part goes through the reserve evaluation of section 3.5 on its own framework. `DesignSelectionResult` holds the joint selection and report, the selected designs, one `StopeSelectionResult` per part, and the touching pairs and primary colouring over the whole pool. Level costs do not enter the design path; a level cost is a design.
+   - **Left out**: `vertical_arcs` across frameworks, precomputed `fractions`, sub-blocked models, and a design frontier (`cvar_frontier` accepts designs in Rust; no Python entry point). The scheduling of design development belongs to `minescheduling` L23, which reads `selected_designs`, `by_design`, and the parts through arrays.
+   - **Acceptance**: `python/tests/test_stope_design_alternatives.py` enumerates every feasible selection of a 21-candidate layout (levels at $z = 0$ and $20$, the elevation $z = 10$ with two drift layouts) for the deterministic MIP and for the CVaR MIP over 10 realisations, both methods; checks cross-framework sill conflicts against box distances on a 24-candidate layout; and compares one design per level with `level_opening_costs` exactly.
+
 ### 3.4 CVaR Risk-Aware Stope Selection and $\varepsilon$-Constraint Frontier
 
 Over $S$ realisations streamed in block-major chunks (`grade_realisations`):
@@ -260,6 +271,7 @@ Over $S$ realisations streamed in block-major chunks (`grade_realisations`):
    - Both waste routes need `ObjectiveMode::TotalSubjectToCutoff`: the excess-metal objective holds no cost to price the waste route, and the call is an error.
    - Reporting: `scenario_milled_tonnes`, `scenario_waste_tonnes` and `scenario_milled_metal` hold the mill feed and the waste of the selection in each scenario, with $\text{milled}_s + \text{waste}_s = \sum_{m \in \text{selected}} T_{m,s}$. Under a waste route `by_stope.value` is $\frac{1}{S}\sum_s v_{m,s}$, since the value at the mean grade no longer equals the mean value; tonnes and metal columns still count all blasted rock.
    - Limit: the route reads the realised grade of the whole stope, as if grade control knew it at the blast. The values under `"cutoff_waste"` and `"best_destination"` are therefore an upper bound on what grade control can deliver.
+   - Design alternatives (L23): with designs, the programme of step 3 gains the columns $y_d$ and the rows of section 3.3 item 4, and every scenario value loses the cost of the selected designs: $V_s(z, y) = \sum_m v_{m,s} z_m - \sum_d C_d y_d$. The Benders cuts carry the same design terms, so both methods keep their proven bound.
    - Acceptance: `python/tests/test_stope_recourse.py` holds the two-realisation hand calculation of the issue, the brute-force optimum for `"coupled"` and `"benders"` under each rule, and the mass and value balance per scenario.
 
 ### 3.5 Exact Solid-Block Fraction Reserves (`wireframes` Integration)
@@ -290,9 +302,9 @@ crates/
         ├── rules.rs        # (M2)
         ├── dilution.rs     # (M2)
         ├── section_dp.rs   # (M2)
-        ├── conflict.rs     # PillarRules, ConflictGraph, greedy maximal-clique cover, components
-        ├── select.rs       # select_stopes, select_stopes_cvar, epsilon-constraint frontier
-        └── reserves.rs     # wireframes lofted stope solids, exact block-fraction reserve tables
+        ├── conflict.rs     # PillarRules, ConflictGraph, greedy maximal-clique cover, components, DesignPool, merge_stope_pools
+        ├── select.rs       # select_stopes, select_stopes_cvar, epsilon-constraint frontier, DesignAlternatives
+        └── reserves.rs     # wireframes lofted stope solids, exact block-fraction reserve tables, DesignSelectionResult
 ```
 
 ## 5. Acceptance Tests and Mass/Metal Balance Assertions

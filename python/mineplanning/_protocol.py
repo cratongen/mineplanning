@@ -1504,6 +1504,289 @@ def select_stopes_cvar(
     )
 
 
+def _design_id(value: Any, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or not 0 <= value < 2**32:
+        raise InvalidInput(f"{what} must be an integer in [0, 2**32); got {value!r}")
+    return int(value)
+
+
+def merge_stope_pools(
+    parts: Any,
+    pillars: _ext.PillarRules,
+    *,
+    design_costs: Mapping[int, float],
+    design_parents: Mapping[int, int] | None = None,
+    design_conflicts: Any = (),
+) -> _ext.StopeDesignPool:
+    """Merge the candidate pools of several frameworks into one pool tagged by design alternative.
+
+    A mine design chooses among alternatives that cannot coexist: level base elevations that
+    overlap vertically, or drift layouts shifted along strike on one elevation (MacRae and
+    Petro, SMP2026 proceedings, pp. 592-596). Generate one candidate pool per alternative,
+    each on its own :class:`StopeFramework` over the same block model, and merge them here.
+    :func:`select_stope_designs` then picks stopes and designs in one MIP.
+
+    Candidates are renumbered part by part: a candidate keeps its id plus the offset of its
+    part, the number of ids of the parts before it. Inside a part the conflicts are those of
+    :func:`build_pillar_conflicts`. Across parts, two candidates whose designs can both be
+    selected conflict when their envelopes overlap in world space, when they are closer
+    than the pillar width, or, in ``"pillar"`` mode, when they touch. The width is
+    ``rib_pillar_m`` when the elevation ranges of the two levels overlap and
+    ``sill_pillar_m`` otherwise; ``substope_pillar_m`` applies inside a part only. A pair
+    whose designs exclude each other, directly or through a parent, gets no edge, because
+    the design conflict already keeps the two apart.
+
+    Parameters
+    ----------
+    parts
+        A sequence of ``(framework, rules, pool, level_designs)``, one per framework.
+        ``level_designs`` maps a level index of that framework to the id of its design
+        alternative. Candidates on a level left out need no design. The frameworks must
+        read the same block grid, and the rules the same ``grade_attr``.
+    pillars
+        The :class:`PillarRules` of every part and of the pairs across parts.
+    design_costs
+        ``{design id: opening cost}``, one entry per design alternative. A selection pays
+        the cost once when it takes the design. This generalises the
+        ``level_opening_costs`` of :func:`select_stopes`.
+    design_parents
+        ``{child: parent}``. A child design can be selected only with its parent, for
+        example a drift layout with its level elevation. Chains of any depth are accepted.
+    design_conflicts
+        Sets of design ids of which a selection takes at most one. A conflict on a parent
+        also separates its children.
+
+    Returns
+    -------
+    StopeDesignPool
+        The parts under merged ids (``frameworks``, ``rules``, ``pools``, ``offsets``,
+        ``level_designs``), the designs (``design_ids``, ``design_costs``,
+        ``design_parents``, ``design_conflicts``, ``candidate_designs``), and the merged
+        ``conflicts`` graph.
+
+    Raises
+    ------
+    InvalidInput
+        On no parts, frameworks on different block grids, rules with different grade
+        attributes, a level a framework does not have, an unknown design id, a negative or
+        non-finite cost, a design with two parents, a cycle of parents, a conflict set with
+        fewer than two distinct designs, or the errors of :func:`build_pillar_conflicts`.
+
+    Examples
+    --------
+    >>> merged = mp.merge_stope_pools(  # doctest: +SKIP
+    ...     [(fw_a, rules, pool_a, {0: 0, 1: 1}), (fw_b, rules, pool_b, {0: 2})],
+    ...     pillars,
+    ...     design_costs={0: 5.0e4, 1: 5.0e4, 2: 8.0e4},
+    ...     design_conflicts=[(0, 2), (1, 2)],
+    ... )
+    >>> merged.offsets, merged.conflicts.edges  # doctest: +SKIP
+    """
+    if not isinstance(pillars, _ext.PillarRules):
+        raise InvalidInput(f"pillars must be a PillarRules; got {type(pillars).__name__}")
+    if isinstance(parts, (str, bytes, Mapping)) or not hasattr(parts, "__iter__"):
+        raise InvalidInput("parts must be a sequence of (framework, rules, pool, level_designs)")
+    checked = []
+    for k, part in enumerate(parts):
+        if not isinstance(part, (tuple, list)) or len(part) != 4:
+            raise InvalidInput(f"parts[{k}] must be (framework, rules, pool, level_designs)")
+        framework, rules, pool, level_designs = part
+        for name, value, cls in (
+            ("framework", framework, _ext.StopeFramework),
+            ("rules", rules, _ext.StopeRules),
+            ("pool", pool, _ext.StopeCandidatePool),
+        ):
+            if not isinstance(value, cls):
+                raise InvalidInput(f"parts[{k}] {name} must be a {cls.__name__}; got {type(value).__name__}")
+        if not isinstance(level_designs, Mapping):
+            raise InvalidInput(f"parts[{k}] level_designs must map level index to design id")
+        levels = {}
+        for level, design in level_designs.items():
+            if isinstance(level, bool) or not isinstance(level, (int, np.integer)):
+                raise InvalidInput(f"parts[{k}] level {level!r} must be an integer level index")
+            levels[int(level)] = _design_id(design, f"parts[{k}] design of level {level}")
+        checked.append((framework, rules, pool, levels))
+    if not isinstance(design_costs, Mapping):
+        raise InvalidInput("design_costs must map design id to opening cost")
+    costs = {_design_id(d, "a design id in design_costs"): float(c) for d, c in design_costs.items()}
+    ids = sorted(costs)
+    if not isinstance(design_parents or {}, Mapping):
+        raise InvalidInput("design_parents must map child design id to parent design id")
+    parents = sorted(
+        (_design_id(c, "a child in design_parents"), _design_id(p, "a parent in design_parents"))
+        for c, p in (design_parents or {}).items()
+    )
+    conflicts = [
+        [_design_id(d, "a design id in design_conflicts") for d in group] for group in design_conflicts
+    ]
+    return _ext._merge_stope_pools(checked, pillars, ids, [costs[d] for d in ids], parents, conflicts)
+
+
+def _design_inputs(design_pool: Any, econ: Any, mip: Any) -> _ext.StopeRules:
+    """Checks the arguments of a design selection; returns the rules that read the block columns."""
+    for name, value, cls in (
+        ("design_pool", design_pool, _ext.StopeDesignPool),
+        ("econ", econ, _ext.EconomicModel),
+    ):
+        if not isinstance(value, cls):
+            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
+    if mip is not None and not isinstance(mip, _ext.MipSettings):
+        raise InvalidInput(f"mip must be a MipSettings; got {type(mip).__name__}")
+    rules = design_pool.rules
+    if not rules:
+        raise InvalidInput("design_pool has no parts")
+    # Every part reads the same grade; a part with allowed domains makes the model's domain
+    # column required.
+    return next((r for r in rules if r.allowed_domains is not None), rules[0])
+
+
+def select_stope_designs(
+    design_pool: _ext.StopeDesignPool,
+    econ: _ext.EconomicModel,
+    model_or_density: Any,
+    grades: Mapping[str, Any] | None = None,
+    *,
+    domain: Any = None,
+    mip: _ext.MipSettings | None = None,
+    cure_lag_days: float = 0.0,
+) -> _ext.StopeDesignSelection:
+    """Select stopes and design alternatives together, exactly, over a merged pool.
+
+    The MIP has a binary ``z`` per candidate with a positive value and a binary ``y`` per
+    design alternative in use. It maximizes the sum of selected candidate values minus the
+    opening costs of the selected designs, subject to one row ``sum z <= 1`` per clique of
+    the merged conflict graph, ``z <= y`` from each candidate to its design, ``y_child <=
+    y_parent`` along the design hierarchy, and ``sum y <= 1`` per design conflict set.
+    Candidates are split into connected components of the conflict graph after linking the
+    candidates of one design and the designs joined by a parent or a conflict, so the
+    decomposition stays exact. The in-house branch-and-bound solver solves each component,
+    and the incumbents and proven bounds add up to the reported totals.
+
+    Parameters
+    ----------
+    design_pool
+        The :class:`StopeDesignPool` of :func:`merge_stope_pools`.
+    econ
+        The :class:`EconomicModel`; reserve values are recomputed from exact tonnes and
+        metal as in :func:`select_stopes`.
+    model_or_density
+        A ``__minetypes__`` ``block_model`` or ``grid``, a mapping with ``origin``,
+        ``size``, ``count`` and ``columns``, or a density array in t/m3 matching the block
+        grid of the pool. Sub-blocked models are not taken here.
+    grades
+        Grade arrays keyed by attribute name; missing keys are read from the model columns.
+    domain
+        Domain column name or integer array for the ``by_domain`` table of each part.
+    mip
+        :class:`MipSettings`; defaults to a relative gap of 1e-4 and 600 s.
+    cure_lag_days
+        Backfill cure time copied into ``by_stope`` for a scheduler.
+
+    Returns
+    -------
+    StopeDesignSelection
+        ``selected_ids`` in merged ids, ``selected_designs``, the summed ``report`` with
+        ``incumbent``, ``bound`` and ``gap_rel``, the per-component reports, the
+        ``by_design`` table, and ``parts``: one :class:`StopeSelectionResult` per framework
+        with the reserve tables and solids of its selected stopes. The ``value`` columns of
+        the parts sum to the incumbent plus the opening costs of the selected designs when
+        the pools were generated from the same block model.
+
+    Raises
+    ------
+    InvalidInput
+        On block arrays that do not match the block grid of the pool, or a negative
+        ``cure_lag_days``.
+
+    Examples
+    --------
+    >>> sel = mp.select_stope_designs(merged, econ, model)  # doctest: +SKIP
+    >>> sel.selected_designs, sel.report.bound, sel.report.gap_rel  # doctest: +SKIP
+    """
+    rules = _design_inputs(design_pool, econ, mip)
+    rho, cols, dom, _ = _stope_inputs(
+        "select_stope_designs", rules, model_or_density, grades, domain, model_domain=True
+    )
+    return _ext._select_stope_designs(
+        design_pool, econ, rho, cols[rules.grade_attr], dom, mip, float(cure_lag_days)
+    )
+
+
+def select_stope_designs_cvar(
+    design_pool: _ext.StopeDesignPool,
+    econ: _ext.EconomicModel,
+    model_or_density: Any,
+    grade_realisations: Mapping[str, Any],
+    *,
+    lambda_ev: float = 0.5,
+    alpha: float = 0.10,
+    probability_target: float = 0.0,
+    domain: Any = None,
+    mip: _ext.MipSettings | None = None,
+    method: Literal["coupled", "benders"] = "coupled",
+    recourse: Literal["always_mill", "cutoff_waste", "best_destination"] = "always_mill",
+    cure_lag_days: float = 0.0,
+) -> _ext.StopeDesignSelection:
+    """Risk-aware selection of stopes and design alternatives over grade realisations.
+
+    One MIP over the whole merged pool maximizes ``lambda_ev * E[value] + (1 - lambda_ev) *
+    CVaR_alpha[value]``, as :func:`select_stopes_cvar` does on one framework, with the
+    design binaries, linkage rows, and conflict rows of :func:`select_stope_designs`. A
+    selected design pays its opening cost in every realisation.
+
+    Parameters
+    ----------
+    design_pool
+        The :class:`StopeDesignPool` of :func:`merge_stope_pools`.
+    econ, model_or_density, domain, mip, cure_lag_days
+        As in :func:`select_stope_designs`.
+    grade_realisations
+        ``{grade_attr: array}`` with shape ``(N, S)`` or ``(S, N)``, and optionally a 2D
+        ``"density"``, as in :func:`select_stopes_cvar`.
+    lambda_ev, alpha, probability_target, method, recourse
+        As in :func:`select_stopes_cvar`. ``method="benders"`` solves the same MIP with
+        scenario cuts.
+
+    Returns
+    -------
+    StopeDesignSelection
+        The joint selection with ``expected_value``, ``cvar``, ``alpha``, and
+        ``scenario_values`` net of design costs, and one :class:`StopeSelectionResult` per
+        part at the mean grade. The ``scenario_values`` of the parts count the stopes
+        alone: summed over the parts, less the opening costs of the selected designs, they
+        give the joint ``scenario_values``.
+
+    Raises
+    ------
+    InvalidInput
+        On the errors of :func:`select_stopes_cvar` and :func:`select_stope_designs`.
+
+    Examples
+    --------
+    >>> sel = mp.select_stope_designs_cvar(merged, econ, model, {"au": sims}, lambda_ev=0.0)  # doctest: +SKIP
+    >>> sel.selected_designs, sel.cvar  # doctest: +SKIP
+    """
+    rules = _design_inputs(design_pool, econ, mip)
+    rho, real, dom = _realisation_inputs(
+        "select_stope_designs_cvar", rules, model_or_density, grade_realisations, domain
+    )
+    return _ext._select_stope_designs_cvar(
+        design_pool,
+        econ,
+        rho,
+        real,
+        dom,
+        mip,
+        float(cure_lag_days),
+        float(lambda_ev),
+        float(alpha),
+        float(probability_target),
+        domain is not None or any(r.allowed_domains is not None for r in design_pool.rules),
+        method,
+        recourse,
+    )
+
+
 def stope_cvar_frontier(
     framework: _ext.StopeFramework,
     rules: _ext.StopeRules,

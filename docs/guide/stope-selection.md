@@ -166,6 +166,61 @@ sweep of `lambda_ev` misses them. A non-dominated point closer than
 $10^{-3} \Delta_{\mathrm{CVaR}}$ in CVaR to the previous one can be skipped. Pass
 `MipSettings(rel_gap=0.0)` for exactly non-dominated points.
 
+## Design alternatives
+
+A mine design chooses between layouts that cannot coexist. Two sets of levels at different
+base elevations overlap vertically. Two drift layouts on one elevation, shifted along
+strike, cut the same rock into different stopes. MacRae and Petro (SMP2026 proceedings,
+p592 to p596) give each layout a binary variable, charge its development once, and let the
+optimizer choose among them together with the stopes. `level_opening_costs` on
+`select_stopes` covers one fixed set of levels; design alternatives cover the choice
+between sets.
+
+Generate one pool per alternative, each on its own `StopeFramework` over the same block
+model, and pass them to `merge_stope_pools` as `(framework, rules, pool, level_designs)`.
+`level_designs` maps a level of that framework to a design id. Three more arguments
+describe the designs:
+
+- `design_costs={design: cost}` is the opening cost $C_d \ge 0$, paid once.
+- `design_parents={child: parent}` lets a child open only with its parent, for example a
+  drift layout with its elevation. A parent can have a parent of its own.
+- `design_conflicts=[(a, b), ...]` lists sets of designs of which a selection takes at
+  most one. A conflict on a parent also separates its children.
+
+`merge_stope_pools` renumbers the candidates, each id plus the offset of its part
+(`offsets`), and builds one conflict graph. Inside a part the conflicts are those of
+`build_pillar_conflicts`. Across parts the library compares the world envelopes of two
+candidates whose designs can both be selected. They conflict when the envelopes overlap,
+when they are closer than the pillar width, or, in `"pillar"` mode, when they touch. The
+width is `rib_pillar_m` when the elevation ranges of the two levels overlap and
+`sill_pillar_m` otherwise; `substope_pillar_m` applies inside a part only. A pair whose
+designs exclude each other gets no edge, because the design conflict keeps the two apart.
+
+`select_stope_designs(design_pool, econ, model)` solves
+
+$$\max_{z, y} \sum_m v_m z_m - \sum_d C_d y_d \quad \text{s.t.} \quad \sum_{m \in K} z_m \le 1, \quad z_m \le y_{d(m)}, \quad y_d \le y_{p(d)}, \quad \sum_{d \in K_D} y_d \le 1$$
+
+with $z_m, y_d \in \{0, 1\}$, $d(m)$ the design of candidate $m$, $p(d)$ the parent of
+design $d$, $K$ the cliques of the merged graph, and $K_D$ the design conflict sets. The
+decomposition stays exact: the candidates of one design share a component, and so do the
+designs that a parent link or a conflict set joins. The report sums the incumbents and the
+proven bounds of the components, as `select_stopes` does. With one design per level, ids
+ascending with the level index, no parents, and no conflict sets, the MIP is the level MIP
+of `select_stopes`: the two calls return the same stopes, incumbent, and bound.
+
+`select_stope_designs_cvar` adds the same variables and rows to the CVaR programme above,
+under `method="coupled"` or `"benders"`. A selected design pays its cost in every
+realisation.
+
+The result is a `StopeDesignSelection`. It holds `selected_ids` in merged ids,
+`selected_designs`, the MIP `report`, the `by_design` table, and `parts`, one
+`StopeSelectionResult` per framework with the reserve tables and solids of its stopes. The
+`value` columns of the parts count the stopes alone; `expected_value` and
+`scenario_values` on the joint result subtract the opening costs. `shared_faces` and
+`by_stope["is_primary"]` follow touching pairs across frameworks, and `vertical_arcs` stay
+inside each part. The design calls take neither `fractions` nor a sub-blocked model.
+Performance: not measured.
+
 ## Exact reserves
 
 Reserves come from the exact volume of each stope part inside each block: the library clips
@@ -347,6 +402,51 @@ print(
 
 ```text
 largest block fraction 1.000, tonnes balance: True
+```
+
+A second set of levels starts half a level higher, with its drifts on the section lines or
+1 m along strike from them. Opening that elevation with either drift layout costs less than
+opening a level of the first set:
+
+```python
+frames, pools = [], []
+for shift, sections in ((0.0, 10), (1.0, 9)):
+    alt = mp.StopeFramework.planar(
+        model,
+        origin=(-7.5 / np.tan(np.radians(dip)), shift, 7.5),
+        strike_deg=0.0,
+        dip_deg=dip,
+        section_spacing_m=2.0,
+        level_interval_m=15.0,
+        cell_m=1.0,
+        u_count=sections,
+        v_count=1,
+        w_count=30,
+    )
+    frames.append(alt)
+    pools.append(mp.generate_stope_candidates(alt, rules, econ, model))
+merged = mp.merge_stope_pools(
+    [
+        (fw, rules, pool, {0: 0, 1: 1}),
+        (frames[0], rules, pools[0], {0: 20}),
+        (frames[1], rules, pools[1], {0: 21}),
+    ],
+    pillars,
+    design_costs={0: 30_000.0, 1: 30_000.0, 10: 12_000.0, 20: 8_000.0, 21: 6_000.0},
+    design_parents={20: 10, 21: 10},
+    design_conflicts=[(0, 10), (1, 10), (20, 21)],
+)
+joint = mp.select_stope_designs(merged, econ, model, mip=mp.MipSettings(rel_gap=0.0))
+r = joint.report
+print(merged)
+print(f"designs {joint.selected_designs.tolist()}: {len(joint.selected_ids)} stopes, {r.status}")
+print(f"incumbent {r.incumbent:,.0f}, bound {r.bound:,.0f}")
+```
+
+```text
+StopeDesignPool(3 parts, 100 candidates, 5 designs, 1822 edges)
+designs [10, 20]: 2 stopes, optimal
+incumbent 830,423, bound 830,423
 ```
 
 The solvers on their own: five stopes in a ring, each in conflict with its two neighbours.

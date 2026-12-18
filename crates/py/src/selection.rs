@@ -6,10 +6,11 @@ use mineplanning_solver::{
 };
 use mineplanning_stope::reserves::exact_block_fractions;
 use mineplanning_stope::{
-    BlockAttributes, ConflictGraph, CvarMethod, CvarOptions, PillarMode, PillarRules,
-    PrecomputedFractions, Realisations, Recourse, StopeSelectionResult, build_pillar_conflicts,
-    cvar_frontier_and_evaluate, select_and_evaluate, select_and_evaluate_cvar,
-    select_and_evaluate_subblocked,
+    BlockAttributes, ConflictGraph, CvarMethod, CvarOptions, DesignAlternatives, DesignPartInput,
+    DesignPool, DesignSelectionResult, PillarMode, PillarRules, PrecomputedFractions, Realisations,
+    Recourse, StopeSelectionResult, build_pillar_conflicts, cvar_frontier_and_evaluate,
+    merge_stope_pools, select_and_evaluate, select_and_evaluate_cvar, select_and_evaluate_designs,
+    select_and_evaluate_designs_cvar, select_and_evaluate_subblocked,
 };
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
@@ -999,6 +1000,397 @@ fn _stope_cvar_frontier<'py>(
     )
 }
 
+/// Candidate pools of several frameworks merged under one id space, with the design
+/// alternative of every candidate and the pillar conflicts within and across the frameworks.
+///
+/// `merge_stope_pools` builds it. Part `k` holds the candidates of framework `k` under
+/// merged ids: the id in the source pool plus `offsets[k]`.
+#[pyclass(
+    module = "mineplanning",
+    name = "StopeDesignPool",
+    frozen,
+    eq,
+    skip_from_py_object
+)]
+#[derive(Clone, PartialEq)]
+pub struct PyStopeDesignPool {
+    pub(crate) inner: DesignPool,
+}
+
+/// Design-tagged candidates of several frameworks and their conflict graph.
+#[pymethods]
+impl PyStopeDesignPool {
+    #[getter]
+    fn frameworks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items = self.inner.parts.iter().map(|p| PyStopeFramework {
+            inner: p.framework.clone(),
+        });
+        PyTuple::new(py, items)
+    }
+
+    #[getter]
+    fn rules<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items = self.inner.parts.iter().map(|p| PyStopeRules {
+            inner: p.rules.clone(),
+        });
+        PyTuple::new(py, items)
+    }
+
+    /// The pool of each part, its candidates under merged ids.
+    #[getter]
+    fn pools<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items = self.inner.parts.iter().map(|p| PyStopeCandidatePool {
+            inner: p.pool.clone(),
+        });
+        PyTuple::new(py, items)
+    }
+
+    /// Merged id of candidate 0 of each part.
+    #[getter]
+    fn offsets<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
+        frozen(py, self.inner.parts.iter().map(|p| p.offset).collect())
+    }
+
+    /// `{level: design id}` of each part.
+    #[getter]
+    fn level_designs(&self) -> Vec<BTreeMap<i32, u32>> {
+        self.inner
+            .parts
+            .iter()
+            .map(|p| p.level_designs.clone())
+            .collect()
+    }
+
+    #[getter]
+    fn design_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
+        frozen(py, self.inner.designs.ids.clone())
+    }
+
+    /// Opening cost of each design, in the order of `design_ids`.
+    #[getter]
+    fn design_costs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.designs.costs.clone())
+    }
+
+    /// `{child: parent}`: a child design is selected only with its parent.
+    #[getter]
+    fn design_parents(&self) -> BTreeMap<u32, u32> {
+        self.inner.designs.parents.iter().copied().collect()
+    }
+
+    /// Sets of designs of which at most one is selected.
+    #[getter]
+    fn design_conflicts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items = self
+            .inner
+            .designs
+            .conflicts
+            .iter()
+            .map(|k| frozen(py, k.clone()))
+            .collect::<PyResult<Vec<_>>>()?;
+        PyTuple::new(py, items)
+    }
+
+    /// `(candidate id, design id)` of every viable candidate on a level with a design,
+    /// shape `(T, 2)`.
+    #[getter]
+    fn candidate_designs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        pairs(py, &self.inner.designs.candidates)
+    }
+
+    /// Conflicts over the merged ids: those of each part, and those across parts between
+    /// candidates whose designs can both be selected.
+    #[getter]
+    fn conflicts(&self) -> PyConflictGraph {
+        PyConflictGraph {
+            inner: self.inner.graph.clone(),
+        }
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        self.inner.to_json().map_err(to_py)
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Self> {
+        DesignPool::from_json(json_str)
+            .map(|inner| Self { inner })
+            .map_err(to_py)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "StopeDesignPool({} parts, {} candidates, {} designs, {} edges)",
+            self.inner.parts.len(),
+            self.inner.graph.candidate_ids.len(),
+            self.inner.designs.ids.len(),
+            self.inner.graph.edges.len()
+        )
+    }
+}
+
+/// The stopes and design alternatives `select_stope_designs` or
+/// `select_stope_designs_cvar` chose over a `StopeDesignPool`.
+///
+/// It holds the joint selection in merged ids with its MIP report, the selected designs, and
+/// one `StopeSelectionResult` per part with the reserves of that framework's stopes.
+#[pyclass(
+    module = "mineplanning",
+    name = "StopeDesignSelection",
+    frozen,
+    eq,
+    skip_from_py_object
+)]
+#[derive(Clone, PartialEq)]
+pub struct PyStopeDesignSelection {
+    pub(crate) inner: DesignSelectionResult,
+}
+
+/// Selected stopes and design alternatives, the MIP report, and reserves per framework.
+#[pymethods]
+impl PyStopeDesignSelection {
+    /// Selected candidates in merged ids, ascending.
+    #[getter]
+    fn selected_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
+        frozen(py, self.inner.selection.selected_ids.clone())
+    }
+
+    /// Design alternatives whose opening cost the selection pays, ascending.
+    #[getter]
+    fn selected_designs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
+        frozen(py, self.inner.selection.selected_designs.clone())
+    }
+
+    /// Joint report: incumbent, proven bound, and gap of the selection over every part. A
+    /// deterministic selection sums them over its independent components.
+    #[getter]
+    fn report(&self) -> PyMipReport {
+        PyMipReport {
+            inner: self.inner.selection.report,
+        }
+    }
+
+    /// One report per connected component, ordered by smallest member id.
+    #[getter]
+    fn component_reports<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items: Vec<PyMipReport> = self
+            .inner
+            .selection
+            .components
+            .iter()
+            .map(|c| PyMipReport { inner: c.report })
+            .collect();
+        PyTuple::new(py, items)
+    }
+
+    /// Member ids of each component, matching `component_reports`.
+    #[getter]
+    fn components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items = self
+            .inner
+            .selection
+            .components
+            .iter()
+            .map(|c| frozen(py, c.candidate_ids.clone()))
+            .collect::<PyResult<Vec<_>>>()?;
+        PyTuple::new(py, items)
+    }
+
+    /// One `StopeSelectionResult` per part of the pool, in merged ids, with the reserve
+    /// tables and solids of that framework's selected stopes. Its `report` repeats the joint
+    /// report, and its `expected_value`, `cvar` and `scenario_values` count the part's
+    /// stopes alone, before design costs.
+    #[getter]
+    fn parts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items = self
+            .inner
+            .parts
+            .iter()
+            .map(|p| PyStopeSelectionResult { inner: p.clone() });
+        PyTuple::new(py, items)
+    }
+
+    /// One row per design alternative: `design`, `parent` (-1 for none), `opening_cost`,
+    /// `selected`, and the `n_stopes` and summed `value` of the selected stopes on it.
+    #[getter]
+    fn by_design<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        core_table_to_py(py, self.inner.by_design_table())
+    }
+
+    /// Selected pairs whose envelopes touch, within and across frameworks (`"fill"` mode),
+    /// shape `(F, 2)`.
+    #[getter]
+    fn shared_faces<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        pairs(py, &self.inner.shared_faces)
+    }
+
+    /// Objective of a deterministic selection (candidate values less the opening costs of
+    /// the selected designs), or the mean net value over the realisations.
+    #[getter]
+    fn expected_value(&self) -> f64 {
+        self.inner.expected_value
+    }
+
+    /// Lower-tail CVaR of the net value at `alpha`; None for a deterministic selection.
+    #[getter]
+    fn cvar(&self) -> Option<f64> {
+        self.inner.cvar
+    }
+
+    /// Tail fraction of `cvar`; None for a deterministic selection.
+    #[getter]
+    fn alpha(&self) -> Option<f64> {
+        self.inner.alpha
+    }
+
+    /// Net value of the joint selection in each realisation, design costs subtracted; empty
+    /// for a deterministic selection.
+    #[getter]
+    fn scenario_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.scenario_values.clone())
+    }
+
+    /// `(severity, message)` findings on the joint selection: an odd cycle of touching
+    /// `"fill"` stopes over the whole pool is an `"error"` finding.
+    #[getter]
+    fn findings(&self) -> Vec<(&'static str, String)> {
+        self.inner
+            .validation
+            .findings
+            .iter()
+            .map(|f| (f.severity.as_str(), f.message.clone()))
+            .collect()
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        self.inner.to_json().map_err(to_py)
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Self> {
+        DesignSelectionResult::from_json(json_str)
+            .map(|inner| Self { inner })
+            .map_err(to_py)
+    }
+
+    fn __repr__(&self) -> String {
+        let r = &self.inner.selection.report;
+        format!(
+            "StopeDesignSelection({} stopes, designs={:?}, status={:?}, incumbent={:?}, bound={}, gap_rel={:.3e})",
+            self.inner.selection.selected_ids.len(),
+            self.inner.selection.selected_designs,
+            r.status.as_str(),
+            r.incumbent,
+            r.bound,
+            r.gap_rel
+        )
+    }
+}
+
+type PyDesignPart<'py> = (
+    PyRef<'py, PyStopeFramework>,
+    PyRef<'py, PyStopeRules>,
+    PyRef<'py, PyStopeCandidatePool>,
+    BTreeMap<i32, u32>,
+);
+
+#[pyfunction]
+fn _merge_stope_pools(
+    py: Python,
+    parts: Vec<PyDesignPart>,
+    pillars: PyRef<PyPillarRules>,
+    design_ids: Vec<u32>,
+    design_costs: Vec<f64>,
+    design_parents: Vec<(u32, u32)>,
+    design_conflicts: Vec<Vec<u32>>,
+) -> PyResult<PyStopeDesignPool> {
+    let designs = DesignAlternatives {
+        ids: design_ids,
+        costs: design_costs,
+        parents: design_parents,
+        conflicts: design_conflicts,
+        candidates: Vec::new(),
+    };
+    let input: Vec<DesignPartInput<'_>> = parts
+        .iter()
+        .map(|(f, r, p, l)| (&f.inner, &r.inner, &p.inner, l))
+        .collect();
+    let pr = &pillars.inner;
+    py.detach(|| merge_stope_pools(&input, pr, &designs))
+        .map(|inner| PyStopeDesignPool { inner })
+        .map_err(to_py)
+}
+
+#[pyfunction]
+fn _select_stope_designs(
+    py: Python,
+    design_pool: PyRef<PyStopeDesignPool>,
+    econ: PyRef<PyEconomicModel>,
+    density: PyReadonlyArray1<f64>,
+    grade: PyReadonlyArray1<f64>,
+    domain: Option<PyReadonlyArray1<i32>>,
+    mip: Option<PyRef<PyMipSettings>>,
+    cure_lag_days: f64,
+) -> PyResult<PyStopeDesignSelection> {
+    let settings = mip.map(|m| m.inner).unwrap_or_default();
+    let blocks = BlockAttributes {
+        density: density.as_slice()?,
+        grade: grade.as_slice()?,
+        domain: match &domain {
+            Some(d) => Some(d.as_slice()?),
+            None => None,
+        },
+    };
+    let (pool, ec) = (&design_pool.inner, &econ.inner);
+    py.detach(|| select_and_evaluate_designs(pool, ec, &blocks, &settings, cure_lag_days))
+        .map(|inner| PyStopeDesignSelection { inner })
+        .map_err(to_py)
+}
+
+#[pyfunction]
+#[pyo3(signature = (design_pool, econ, density, realisations, domain, mip, cure_lag_days, lambda_ev, alpha, probability_target, test_domains = false, method = "coupled", recourse = "always_mill"))]
+fn _select_stope_designs_cvar(
+    py: Python,
+    design_pool: PyRef<PyStopeDesignPool>,
+    econ: PyRef<PyEconomicModel>,
+    density: PyReadonlyArray1<f64>,
+    realisations: PyReadonlyArray2<f64>,
+    domain: Option<PyReadonlyArray1<i32>>,
+    mip: Option<PyRef<PyMipSettings>>,
+    cure_lag_days: f64,
+    lambda_ev: f64,
+    alpha: f64,
+    probability_target: f64,
+    test_domains: bool,
+    method: &str,
+    recourse: &str,
+) -> PyResult<PyStopeDesignSelection> {
+    let options = CvarOptions {
+        lambda_ev,
+        alpha,
+        probability_target,
+        method: CvarMethod::parse(method).map_err(to_py)?,
+        recourse: Recourse::parse(recourse).map_err(to_py)?,
+    };
+    let settings = mip.map(|m| m.inner).unwrap_or_default();
+    let real = Realisations {
+        density: density.as_slice()?,
+        grades: realisations.as_slice()?,
+        n_scenarios: realisations.as_array().ncols(),
+        domain: match &domain {
+            Some(d) => Some(d.as_slice()?),
+            None => None,
+        },
+        test_domains,
+    };
+    let (pool, ec) = (&design_pool.inner, &econ.inner);
+    py.detach(|| {
+        select_and_evaluate_designs_cvar(pool, ec, &real, &options, &settings, cure_lag_days)
+    })
+    .map(|inner| PyStopeDesignSelection { inner })
+    .map_err(to_py)
+}
+
 /// Exact fractions of each block inside one candidate's core and diluted solids.
 ///
 /// The solids are clipped against every block they cross, so fraction times block volume
@@ -1200,10 +1592,15 @@ pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyLpResult>()?;
     m.add_class::<PyConflictGraph>()?;
     m.add_class::<PyStopeSelectionResult>()?;
+    m.add_class::<PyStopeDesignPool>()?;
+    m.add_class::<PyStopeDesignSelection>()?;
     m.add_function(wrap_pyfunction!(_build_pillar_conflicts, m)?)?;
     m.add_function(wrap_pyfunction!(_select_stopes, m)?)?;
     m.add_function(wrap_pyfunction!(_select_stopes_cvar, m)?)?;
     m.add_function(wrap_pyfunction!(_stope_cvar_frontier, m)?)?;
+    m.add_function(wrap_pyfunction!(_merge_stope_pools, m)?)?;
+    m.add_function(wrap_pyfunction!(_select_stope_designs, m)?)?;
+    m.add_function(wrap_pyfunction!(_select_stope_designs_cvar, m)?)?;
     m.add_function(wrap_pyfunction!(stope_block_fractions, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lp, m)?)?;
     m.add_function(wrap_pyfunction!(solve_mip, m)?)?;

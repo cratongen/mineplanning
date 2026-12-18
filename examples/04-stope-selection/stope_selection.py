@@ -428,3 +428,113 @@ for recourse in ("always_mill", "cutoff_waste", "best_destination"):
 # CVaR is at least theirs.
 assert routed["always_mill"].scenario_waste_tonnes.max() == 0.0
 assert routed["best_destination"].cvar >= max(routed["always_mill"].cvar, routed["cutoff_waste"].cvar) - 1e-6
+
+# Design alternatives. The levels above start at z = 0, and in "pillar" mode two adjacent
+# levels cannot both be mined, so the selection opens two of the four. A second set of
+# levels starts half a level higher, at z = 7.5, and its drifts sit either on the section
+# lines or 1 m along strike from them. Each choice is a design alternative with an opening
+# cost: a level of the first set, an elevation of the second set, and a drift layout on
+# that elevation (MacRae and Petro, SMP2026 proceedings, p592 to p596). An elevation
+# excludes the two levels it overlaps, and its two drift layouts exclude each other. One
+# MIP chooses the stopes and the designs together.
+half = 7.5
+frames, pools = [fw], [pool]
+for shift, sections in ((0.0, 20), (1.0, 19)):
+    alt = mp.StopeFramework.planar(
+        model,
+        # The x shift keeps the lattice cells of the second set on the planes of the first.
+        origin=(-half / np.tan(np.radians(dip_deg)), shift, half),
+        strike_deg=0.0,
+        dip_deg=dip_deg,
+        section_spacing_m=2.0,
+        level_interval_m=15.0,
+        cell_m=1.0,
+        u_count=sections,
+        v_count=3,
+        w_count=30,
+    )
+    frames.append(alt)
+    pools.append(mp.generate_stope_candidates(alt, rules, econ, model))
+
+elevation_cost, drift_cost = 1.2e4, (8.0e3, 6.0e3)
+design_costs = dict(costs)
+design_parents, design_conflicts = {}, []
+for k in range(3):
+    elevation, on_line, shifted = 10 + k, 20 + k, 30 + k
+    design_costs |= {elevation: elevation_cost, on_line: drift_cost[0], shifted: drift_cost[1]}
+    design_parents |= {on_line: elevation, shifted: elevation}
+    design_conflicts += [(k, elevation), (k + 1, elevation), (on_line, shifted)]
+parts = [
+    (frames[0], rules, pools[0], {k: k for k in range(4)}),
+    (frames[1], rules, pools[1], {k: 20 + k for k in range(3)}),
+    (frames[2], rules, pools[2], {k: 30 + k for k in range(3)}),
+]
+
+# A level at z = 0 to 15 and an elevation at z = 22.5 to 37.5 can coexist as designs, and
+# their stopes are 7.5 m apart. The 5 m sill pillar of this example lets both be mined. An
+# 8 m sill pillar does not: the merged graph then holds conflicts between stopes of two
+# frameworks, and the middle elevation loses its place.
+joint = {}
+for sill in (5.0, 8.0):
+    rule = mp.PillarRules(mode="pillar", rib_pillar_m=4.0, sill_pillar_m=sill, substope_pillar_m=2.0)
+    merged = mp.merge_stope_pools(
+        parts,
+        rule,
+        design_costs=design_costs,
+        design_parents=design_parents,
+        design_conflicts=design_conflicts,
+    )
+    part_of = np.searchsorted(merged.offsets, merged.conflicts.edges, side="right")
+    crossing = int((part_of[:, 0] != part_of[:, 1]).sum())
+    print(f"sill pillar {sill:.0f} m: {merged}, {crossing} between two frameworks")
+
+    j = joint[sill] = mp.select_stope_designs(merged, econ, model, mip=exact)
+    r = j.report
+    print(
+        f"  designs {j.selected_designs.tolist()}: {len(j.selected_ids)} stopes, {r.status}, "
+        f"incumbent {r.incumbent:.1f}, bound {r.bound:.1f}, gap {r.gap_rel:.1e}"
+    )
+    d = j.by_design
+    for row in np.flatnonzero(d["selected"]):
+        print(
+            f"  design {d['design'][row]} (parent {d['parent'][row]}): cost {d['opening_cost'][row]:,.0f}, "
+            f"{d['n_stopes'][row]} stopes, value {d['value'][row]:.1f}"
+        )
+
+    # Check 9: the design rules hold. No conflict set has two selected designs, every
+    # selected stope has its design and that design's parent, and no two selected stopes
+    # share a conflict edge, within a framework or across two.
+    chosen = set(j.selected_designs.tolist())
+    assert all(len(chosen & set(k)) <= 1 for k in design_conflicts)
+    tag = dict(merged.candidate_designs.tolist())
+    for stope in j.selected_ids.tolist():
+        assert tag[stope] in chosen and design_parents.get(tag[stope], tag[stope]) in chosen
+    merged_edges = {tuple(e) for e in merged.conflicts.edges.tolist()}
+    assert not any(pair in merged_edges for pair in itertools.combinations(j.selected_ids.tolist(), 2))
+
+    # Check 10: mass and metal balance across the frameworks. The stopes of all parts
+    # together take no block twice, and the parts' tables sum to the block fraction totals.
+    phi = np.zeros(cx.size)
+    for part, frame in zip(j.parts, merged.frameworks):
+        for c in part.selected:
+            nodes, _, diluted = mp.stope_block_fractions(frame, rules, c)
+            phi[nodes] += diluted
+    assert phi.max() <= 1.0 + 1e-12
+    tonnes = float((phi * cell * density).sum())
+    metal = float((phi * cell * density * au_gpt).sum())
+    assert abs(sum(p.by_stope["diluted_tonnes"].sum() for p in j.parts) - tonnes) <= 1e-11 * tonnes
+    assert abs(sum(p.by_stope["diluted_metal"].sum() for p in j.parts) - metal) <= 1e-11 * metal
+
+# Check 11: one design per level and nothing else is the level selection at the top of this
+# example: same stopes, same incumbent and bound. That selection stays feasible among the
+# alternatives, so the joint optimum is worth at least as much, and a wider pillar only
+# adds conflicts, so it never raises the optimum.
+as_designs = mp.select_stope_designs(
+    mp.merge_stope_pools([parts[0]], pillars, design_costs=costs), econ, model, mip=exact
+)
+assert as_designs.selected_ids.tolist() == sel.selected_ids.tolist()
+assert as_designs.selected_designs.tolist() == sel.opened_levels.tolist()
+assert (as_designs.report.incumbent, as_designs.report.bound) == (sel.report.incumbent, sel.report.bound)
+gain = joint[5.0].report.incumbent - sel.report.incumbent
+assert gain >= -1e-6 and joint[8.0].report.incumbent <= joint[5.0].report.incumbent + 1e-6
+print(f"levels at z = 0 alone: incumbent {sel.report.incumbent:.1f}; the design alternatives add {gain:.1f}")

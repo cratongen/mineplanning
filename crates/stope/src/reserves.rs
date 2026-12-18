@@ -11,13 +11,14 @@ use mineplanning_solver::MipSettings;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::conflict::{ConflictGraph, PillarMode};
+use crate::conflict::{ConflictGraph, DesignPool, PillarMode};
 use crate::framework::StopeFramework;
 use crate::rules::{ObjectiveMode, StopeRules};
 use crate::section_dp::{EconParams, StopeCandidate, StopeCandidatePool, extract_econ_params};
 use crate::select::{
-    CvarMethod, CvarProblem, CvarSelection, NO_WINNER, Selection, cvar_frontier, select_stopes,
-    solve_cvar_selection,
+    CvarMethod, CvarProblem, CvarSelection, DesignAlternatives, NO_WINNER, Selection,
+    SelectionProblem, cvar_frontier, lower_tail_cvar, select_stopes, solve_cvar_selection,
+    solve_selection,
 };
 use crate::solid::{
     Part, TriMesh, stope_block_volumes, stope_parts, stope_subblock_volumes, to_world, union_mesh,
@@ -933,6 +934,7 @@ pub fn select_and_evaluate_cvar(
         edges: &graph.edges,
         cliques: &graph.cliques,
         level_opening_costs,
+        designs: None,
     };
     let point = solve_cvar_selection(
         &problem,
@@ -997,6 +999,7 @@ pub fn cvar_frontier_and_evaluate(
         edges: &graph.edges,
         cliques: &graph.cliques,
         level_opening_costs,
+        designs: None,
     };
     cvar_frontier(&problem, alpha, max_points, method, settings)?
         .into_iter()
@@ -1016,6 +1019,374 @@ pub fn cvar_frontier_and_evaluate(
             )
         })
         .collect()
+}
+
+/// A joint selection over the frameworks of a [`DesignPool`]: the selected stopes and design
+/// alternatives under one MIP report, and the exact reserves of each framework's share.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DesignSelectionResult {
+    pub designs: DesignAlternatives,
+    /// The joint selection in merged ids, with the selected designs.
+    pub selection: Selection,
+    /// One result per part of the pool, in merged ids: the part's selected stopes with their
+    /// reserves and solids. Its `expected_value`, `cvar`, and `scenario_values` count the
+    /// part's stopes alone, before design costs, and its `selection` repeats the joint
+    /// report without components, levels, or designs.
+    pub parts: Vec<StopeSelectionResult>,
+    /// Selected pairs whose envelopes touch, within and across frameworks (`"fill"` mode).
+    pub shared_faces: Vec<(u32, u32)>,
+    /// Objective of a deterministic selection, or the mean net value over the realisations.
+    pub expected_value: f64,
+    pub cvar: Option<f64>,
+    pub alpha: Option<f64>,
+    /// Net value of the joint selection in each realisation, design costs subtracted; empty
+    /// for a deterministic selection.
+    pub scenario_values: Vec<f64>,
+    /// An odd cycle of touching `"fill"` stopes over the whole pool is an error finding.
+    pub validation: ValidationReport,
+}
+
+/// The share of a joint selection whose merged ids lie in `[lo, hi)`.
+fn part_selection(joint: &Selection, (lo, hi): (u32, u32)) -> Selection {
+    let own = |id: u32| id >= lo && id < hi;
+    Selection {
+        selected_ids: joint
+            .selected_ids
+            .iter()
+            .copied()
+            .filter(|&id| own(id))
+            .collect(),
+        opened_levels: Vec::new(),
+        selected_designs: Vec::new(),
+        report: joint.report,
+        components: Vec::new(),
+        lost: joint
+            .lost
+            .iter()
+            .copied()
+            .filter(|&(id, _)| own(id))
+            .collect(),
+    }
+}
+
+/// Assembles the joint result; primary and secondary stopes alternate over the touching
+/// pairs of the whole pool, so the colouring of each part is redone here.
+fn design_result(
+    pool: &DesignPool,
+    selection: Selection,
+    mut parts: Vec<StopeSelectionResult>,
+    risk: (f64, Option<f64>, Option<f64>, Vec<f64>),
+) -> DesignSelectionResult {
+    let sel_set: BTreeSet<u32> = selection.selected_ids.iter().copied().collect();
+    let shared_faces: Vec<(u32, u32)> = pool
+        .graph
+        .touching
+        .iter()
+        .filter(|(a, b)| sel_set.contains(a) && sel_set.contains(b))
+        .copied()
+        .collect();
+    let (primary, odd_cycles) = primary_colouring(
+        &selection.selected_ids,
+        &shared_faces,
+        pool.graph.pillars.mode,
+    );
+    let mut validation = ValidationReport::default();
+    for cycle in &odd_cycles {
+        validation.push_error(format!(
+            "fill-mode stopes {cycle:?} of the design pool touch in an odd cycle, so no alternating primary and secondary pattern exists and is_primary marks two touching stopes alike; set the primary stopes by hand"
+        ));
+    }
+    for part in &mut parts {
+        for s in &mut part.by_stope {
+            s.is_primary = primary.contains(&s.stope_id);
+        }
+    }
+    let (expected_value, cvar, alpha, scenario_values) = risk;
+    DesignSelectionResult {
+        designs: pool.designs.clone(),
+        selection,
+        parts,
+        shared_faces,
+        expected_value,
+        cvar,
+        alpha,
+        scenario_values,
+        validation,
+    }
+}
+
+fn no_parts() -> MineplanningError {
+    MineplanningError::InvalidInput("the design pool has no parts".into())
+}
+
+/// Selects stopes and design alternatives over a [`DesignPool`] in one exact selection
+/// ([`solve_selection`] with the pool's designs), then evaluates the exact reserves of each
+/// part's stopes on its own framework. The joint objective is the value of the selected
+/// candidates less the opening cost of the selected designs.
+pub fn select_and_evaluate_designs(
+    pool: &DesignPool,
+    econ: &EconomicModel,
+    blocks: &BlockAttributes<'_>,
+    settings: &MipSettings,
+    cure_lag_days: f64,
+) -> Result<DesignSelectionResult, MineplanningError> {
+    check_cure_lag(cure_lag_days)?;
+    let first = pool.parts.first().ok_or_else(no_parts)?;
+    validate_blocks(blocks, first.framework.grid.to_block_grid()?.n_blocks())?;
+    let by_id: HashMap<u32, &StopeCandidate> = pool
+        .parts
+        .iter()
+        .flat_map(|p| &p.pool.candidates)
+        .filter(|c| c.is_viable())
+        .map(|c| (c.id, c))
+        .collect();
+    let ids = &pool.graph.candidate_ids;
+    let mut values = Vec::with_capacity(ids.len());
+    let mut levels = Vec::with_capacity(ids.len());
+    for id in ids {
+        let c = by_id.get(id).ok_or_else(|| {
+            MineplanningError::InvalidInput(format!(
+                "conflict graph candidate {id} is not a viable candidate of the design pool"
+            ))
+        })?;
+        values.push(c.value);
+        levels.push(c.level);
+    }
+    let none = BTreeMap::new();
+    let selection = solve_selection(
+        &SelectionProblem {
+            ids,
+            values: &values,
+            levels: &levels,
+            edges: &pool.graph.edges,
+            cliques: &pool.graph.cliques,
+            level_opening_costs: &none,
+            designs: Some(&pool.designs),
+        },
+        settings,
+    )?;
+    let parts = pool
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(k, part)| {
+            let own = part_selection(&selection, pool.id_range(k));
+            let econ_params = extract_econ_params(econ, &part.rules.grade_attr)?;
+            let fracs: BTreeMap<u32, BlockFractions> = own
+                .selected_ids
+                .par_iter()
+                .map(|id| {
+                    exact_block_fractions(&part.framework, &part.rules, by_id[id]).map(|f| (*id, f))
+                })
+                .collect::<Result<_, _>>()?;
+            let risk = Risk {
+                expected_value: own.selected_ids.iter().map(|id| by_id[id].value).sum(),
+                ..Risk::default()
+            };
+            evaluate(
+                &part.framework,
+                &part.rules,
+                &part.pool,
+                &pool.graph,
+                &econ_params,
+                blocks,
+                &none,
+                own,
+                &fracs,
+                false,
+                cure_lag_days,
+                risk,
+                None,
+                None,
+            )
+        })
+        .collect::<Result<Vec<_>, MineplanningError>>()?;
+    let objective = selection.report.incumbent.unwrap_or(0.0);
+    Ok(design_result(
+        pool,
+        selection,
+        parts,
+        (objective, None, None, Vec::new()),
+    ))
+}
+
+/// Risk-aware selection of stopes and design alternatives over a [`DesignPool`]: one CVaR
+/// MIP ([`solve_cvar_selection`] with the pool's designs) over the scenario values of every
+/// part's candidates, then the reserves of each part at the mean grade. A selected design
+/// pays its opening cost in every realisation.
+pub fn select_and_evaluate_designs_cvar(
+    pool: &DesignPool,
+    econ: &EconomicModel,
+    real: &Realisations<'_>,
+    options: &CvarOptions,
+    settings: &MipSettings,
+    cure_lag_days: f64,
+) -> Result<DesignSelectionResult, MineplanningError> {
+    check_cure_lag(cure_lag_days)?;
+    if pool.parts.is_empty() {
+        return Err(no_parts());
+    }
+    let s = real.n_scenarios;
+    let inputs: Vec<ScenarioInputs> = pool
+        .parts
+        .iter()
+        .map(|part| {
+            // scenario_inputs reads the candidates of a graph; here, the part's viable ones.
+            let mut own = ConflictGraph {
+                pillars: pool.graph.pillars,
+                candidate_ids: part.pool.viable_candidates().iter().map(|c| c.id).collect(),
+                edges: Vec::new(),
+                touching: Vec::new(),
+                cliques: Vec::new(),
+                n_components: 0,
+            };
+            own.candidate_ids.sort_unstable();
+            scenario_inputs(
+                &part.framework,
+                &part.rules,
+                &part.pool,
+                &own,
+                econ,
+                real,
+                options.probability_target,
+                options.recourse,
+                None,
+            )
+        })
+        .collect::<Result<_, _>>()?;
+    let ids: Vec<u32> = inputs.iter().flat_map(|i| &i.ids).copied().collect();
+    let levels: Vec<i32> = inputs.iter().flat_map(|i| &i.levels).copied().collect();
+    let values: Vec<f64> = inputs.iter().flat_map(|i| &i.values).copied().collect();
+    let none = BTreeMap::new();
+    let problem = CvarProblem {
+        ids: &ids,
+        levels: &levels,
+        values: &values,
+        n_scenarios: s,
+        edges: &pool.graph.edges,
+        cliques: &pool.graph.cliques,
+        level_opening_costs: &none,
+        designs: Some(&pool.designs),
+    };
+    let point = solve_cvar_selection(
+        &problem,
+        options.lambda_ev,
+        options.alpha,
+        None,
+        options.method,
+        settings,
+    )?
+    .ok_or_else(|| MineplanningError::InvalidInput("set packing is always feasible".into()))?;
+    let parts = pool
+        .parts
+        .iter()
+        .zip(&inputs)
+        .enumerate()
+        .map(|(k, (part, input))| {
+            let own = part_selection(&point.selection, pool.id_range(k));
+            let rows: HashMap<u32, usize> = input
+                .ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, i))
+                .collect();
+            let mut scenario_values = vec![0.0; s];
+            for id in &own.selected_ids {
+                let row = &input.values[rows[id] * s..(rows[id] + 1) * s];
+                for (total, v) in scenario_values.iter_mut().zip(row) {
+                    *total += v;
+                }
+            }
+            let own_point = CvarSelection {
+                selection: own,
+                expected_value: scenario_values.iter().sum::<f64>() / s as f64,
+                cvar: lower_tail_cvar(&scenario_values, options.alpha)?,
+                scenario_values,
+            };
+            cvar_result(
+                &part.framework,
+                &part.rules,
+                &part.pool,
+                &pool.graph,
+                input,
+                real,
+                &none,
+                own_point,
+                options.alpha,
+                false,
+                cure_lag_days,
+            )
+        })
+        .collect::<Result<Vec<_>, MineplanningError>>()?;
+    Ok(design_result(
+        pool,
+        point.selection,
+        parts,
+        (
+            point.expected_value,
+            Some(point.cvar),
+            Some(options.alpha),
+            point.scenario_values,
+        ),
+    ))
+}
+
+impl DesignSelectionResult {
+    /// One row per design alternative, in the order of the design ids: its parent (-1 for
+    /// none), its opening cost, whether it is selected, and the number and the summed value
+    /// of the selected stopes tagged with it.
+    pub fn by_design_table(&self) -> Table {
+        let d = &self.designs;
+        let of: HashMap<u32, u32> = d.candidates.iter().copied().collect();
+        let parent: HashMap<u32, u32> = d.parents.iter().copied().collect();
+        let mut stopes: HashMap<u32, (i32, f64)> = HashMap::new();
+        for s in self.parts.iter().flat_map(|p| &p.by_stope) {
+            if let Some(design) = of.get(&s.stope_id) {
+                let e = stopes.entry(*design).or_default();
+                e.0 += 1;
+                e.1 += s.value;
+            }
+        }
+        let on = |id: &u32| self.selection.selected_designs.contains(id);
+        let stope = |id: &u32| stopes.get(id).copied().unwrap_or_default();
+        let grid = self.parts.first().map(|p| &p.framework.grid);
+        Table {
+            columns: vec![
+                i32_col("design", d.ids.iter().map(|&id| id as i32).collect()),
+                i32_col(
+                    "parent",
+                    d.ids
+                        .iter()
+                        .map(|id| parent.get(id).map_or(-1, |&p| p as i32))
+                        .collect(),
+                ),
+                f64_col("opening_cost", Some("currency"), d.costs.clone()),
+                Column {
+                    name: "selected".into(),
+                    unit: None,
+                    values: ColumnValues::Bool(d.ids.iter().map(on).collect()),
+                },
+                i32_col("n_stopes", d.ids.iter().map(|id| stope(id).0).collect()),
+                f64_col(
+                    "value",
+                    Some("currency"),
+                    d.ids.iter().map(|id| stope(id).1).collect(),
+                ),
+            ],
+            crs: grid.and_then(|g| g.crs.clone()),
+            length_unit: grid.and_then(|g| g.length_unit.clone()),
+        }
+    }
+
+    pub fn to_json(&self) -> Result<String, MineplanningError> {
+        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
+        serde_json::from_str(text).map_err(|e| {
+            MineplanningError::InvalidInput(format!("not a DesignSelectionResult JSON: {e}"))
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

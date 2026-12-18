@@ -593,6 +593,7 @@ pub fn cvar_selection(case: &Rc<CvarCase>, names: [&'static str; 2]) -> Res<[Wor
             edges: &case.edges,
             cliques: &case.cliques,
             level_opening_costs: &BTreeMap::new(),
+            designs: None,
         };
         solve_cvar_selection(&p, 0.5, 0.1, None, method, &exact_mip())
     };

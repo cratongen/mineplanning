@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal, TypeAlias
 
 import numpy as np
@@ -790,9 +790,100 @@ class StopeSelectionResult:
     @staticmethod
     def from_json(json_str: str) -> StopeSelectionResult: ...
 
+class StopeDesignPool:
+    @property
+    def frameworks(self) -> tuple[StopeFramework, ...]: ...
+    @property
+    def rules(self) -> tuple[StopeRules, ...]: ...
+    @property
+    def pools(self) -> tuple[StopeCandidatePool, ...]: ...
+    @property
+    def offsets(self) -> NDArray[np.uint32]: ...
+    @property
+    def level_designs(self) -> list[dict[int, int]]: ...
+    @property
+    def design_ids(self) -> NDArray[np.uint32]: ...
+    @property
+    def design_costs(self) -> NDArray[np.float64]: ...
+    @property
+    def design_parents(self) -> dict[int, int]: ...
+    @property
+    def design_conflicts(self) -> tuple[NDArray[np.uint32], ...]: ...
+    @property
+    def candidate_designs(self) -> NDArray[np.uint32]: ...
+    @property
+    def conflicts(self) -> ConflictGraph: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> StopeDesignPool: ...
+
+class StopeDesignSelection:
+    @property
+    def selected_ids(self) -> NDArray[np.uint32]: ...
+    @property
+    def selected_designs(self) -> NDArray[np.uint32]: ...
+    @property
+    def report(self) -> MipReport: ...
+    @property
+    def component_reports(self) -> tuple[MipReport, ...]: ...
+    @property
+    def components(self) -> tuple[NDArray[np.uint32], ...]: ...
+    @property
+    def parts(self) -> tuple[StopeSelectionResult, ...]: ...
+    @property
+    def by_design(self) -> Table: ...
+    @property
+    def shared_faces(self) -> NDArray[np.uint32]: ...
+    @property
+    def expected_value(self) -> float: ...
+    @property
+    def cvar(self) -> float | None: ...
+    @property
+    def alpha(self) -> float | None: ...
+    @property
+    def scenario_values(self) -> NDArray[np.float64]: ...
+    @property
+    def findings(self) -> list[tuple[str, str]]: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> StopeDesignSelection: ...
+
 def build_pillar_conflicts(
     framework: StopeFramework, rules: StopeRules, pool: StopeCandidatePool, pillars: PillarRules
 ) -> ConflictGraph: ...
+def merge_stope_pools(
+    parts: Sequence[tuple[StopeFramework, StopeRules, StopeCandidatePool, Mapping[int, int]]],
+    pillars: PillarRules,
+    *,
+    design_costs: Mapping[int, float],
+    design_parents: Mapping[int, int] | None = None,
+    design_conflicts: Iterable[Iterable[int]] = (),
+) -> StopeDesignPool: ...
+def select_stope_designs(
+    design_pool: StopeDesignPool,
+    econ: EconomicModel,
+    model_or_density: Any,
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
+    *,
+    domain: NDArray[np.int32] | str | None = None,
+    mip: MipSettings | None = None,
+    cure_lag_days: float = 0.0,
+) -> StopeDesignSelection: ...
+def select_stope_designs_cvar(
+    design_pool: StopeDesignPool,
+    econ: EconomicModel,
+    model_or_density: Any,
+    grade_realisations: Mapping[str, NDArray[np.float64]],
+    *,
+    lambda_ev: float = 0.5,
+    alpha: float = 0.10,
+    probability_target: float = 0.0,
+    domain: NDArray[np.int32] | str | None = None,
+    mip: MipSettings | None = None,
+    method: Literal["coupled", "benders"] = "coupled",
+    recourse: Literal["always_mill", "cutoff_waste", "best_destination"] = "always_mill",
+    cure_lag_days: float = 0.0,
+) -> StopeDesignSelection: ...
 def select_stopes(
     framework: StopeFramework,
     rules: StopeRules,
@@ -876,6 +967,38 @@ def solve_mip(
 def _build_pillar_conflicts(
     framework: StopeFramework, rules: StopeRules, pool: StopeCandidatePool, pillars: PillarRules
 ) -> ConflictGraph: ...
+def _merge_stope_pools(
+    parts: Sequence[tuple[StopeFramework, StopeRules, StopeCandidatePool, Mapping[int, int]]],
+    pillars: PillarRules,
+    design_ids: Sequence[int],
+    design_costs: Sequence[float],
+    design_parents: Sequence[tuple[int, int]],
+    design_conflicts: Sequence[Sequence[int]],
+) -> StopeDesignPool: ...
+def _select_stope_designs(
+    design_pool: StopeDesignPool,
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    grade: NDArray[np.float64],
+    domain: NDArray[np.int32] | None,
+    mip: MipSettings | None,
+    cure_lag_days: float,
+) -> StopeDesignSelection: ...
+def _select_stope_designs_cvar(
+    design_pool: StopeDesignPool,
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    realisations: NDArray[np.float64],
+    domain: NDArray[np.int32] | None,
+    mip: MipSettings | None,
+    cure_lag_days: float,
+    lambda_ev: float,
+    alpha: float,
+    probability_target: float,
+    test_domains: bool = False,
+    method: Literal["coupled", "benders"] = "coupled",
+    recourse: Literal["always_mill", "cutoff_waste", "best_destination"] = "always_mill",
+) -> StopeDesignSelection: ...
 def _select_stopes(
     framework: StopeFramework,
     rules: StopeRules,
