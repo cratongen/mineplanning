@@ -312,3 +312,43 @@ report, _ = mp.solve_mip(
 print(f"C7: LP bound {lp.objective:.2f}, root bound after cuts {report.bound:.2f}, {report.status}")
 assert abs(lp.objective - 3.5) <= 1e-9 and abs(report.bound - 3.0) <= 1e-9
 assert report.status == "optimal" and report.nodes_explored == 1
+
+# A fixed development cost per stope (its access and slot raise), paid once by every selected
+# stope. In "fill" mode with no rib pillar, touching stopes are compatible, so one stretch of
+# vein can go to a few long stopes or to more short ones. A longer stope spreads the cost
+# over more tonnes (Nhleko, Mabala and Musingwini, SMP2026 proceedings, p607 and p611 to
+# p612), and the selection moves to fewer, longer stopes as the cost grows.
+fill = mp.PillarRules(mode="fill", rib_pillar_m=0.0, sill_pillar_m=5.0, substope_pillar_m=2.0)
+p_net, c_stope = 60.0 * 0.92, 45.0 + 25.0
+layouts = []
+for dev_cost in (0.0, 5.0e4, 1.5e5):
+    dev_rules = mp.StopeRules(
+        length_m=(6.0, 12.0),
+        true_width_m=(3.0, 10.0),
+        skins_m=(0.5, 0.5, 0.3, 0.3),
+        cutoff_grade=2.5,
+        grade_attr="au",
+        stope_development_cost=dev_cost,
+    )
+    dev_pool = mp.generate_stope_candidates(fw, dev_rules, econ, model)
+    dev_graph = mp.build_pillar_conflicts(fw, dev_rules, dev_pool, fill)
+    dev = mp.select_stopes(
+        fw, dev_rules, dev_pool, dev_graph, econ, model, level_opening_costs=costs, mip=exact
+    )
+    t = dev.by_stope
+    print(
+        f"development cost {dev_cost:,.0f}: {len(dev.selected_ids)} stopes, "
+        f"mean length {(t['u_end'] - t['u_start']).mean():.1f} m, "
+        f"{t['diluted_tonnes'].sum():.1f} t, net value {dev.report.incumbent:.1f}"
+    )
+    # Check 7: value balance. Each stope is worth its exact metal and tonnes at the model
+    # prices, less the development cost.
+    margin = t["diluted_metal"] * p_net - t["diluted_tonnes"] * c_stope
+    assert np.allclose(t["value"], margin - dev_cost, rtol=1e-12, atol=1e-6)
+    layouts.append((dev_cost, len(dev.selected_ids), dev.report.incumbent))
+
+# A layout chosen under a cost is also feasible without it, so its net value is at most the
+# value of the free selection less the cost of each of its stopes, and the count never grows.
+free_value = layouts[0][2]
+assert all(value <= free_value - d * k + 1e-6 for d, k, value in layouts)
+assert all(a[1] >= b[1] for a, b in itertools.pairwise(layouts))

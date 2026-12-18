@@ -238,6 +238,7 @@ Given an MIP with integer/binary variable subset $\mathcal{I} \subseteq \{0, \do
    - **Step 3 (Per-component MIP)**: solve each component independently with `BranchAndBoundSolver`:
      $$\max_{z, y} \sum_{m \in C_a} v_m z_m - \sum_{\ell \in L(C_a)} C_\ell y_\ell \quad \text{s.t.} \quad \sum_{m \in K} z_m \le 1 \;\; \forall K \in \mathcal{K}(C_a), \quad z_m \le y_{\ell(m)}, \quad z_m, y_\ell \in \{0, 1\}$$
      Sum the component incumbents and component dual bounds to form the global incumbent and global dual bound. Candidates not selected receive `RejectReason::LostInSelection { winner }` naming the highest-value selected neighbour in their conflict clique.
+   - **Per-stope development cost (L20)**: $v_m$ is the pool value, net of the fixed development cost $D$ of one stope (`StopeRules.stope_development_cost`, default $0$), after Nhleko, Mabala and Musingwini (AusIMM Strategic Mine Planning 2026 proceedings, p607 and p611 to p612). $-D$ is a constant shift of the objective coefficient of $z_m$, so the clique rows, the decomposition, and the dual bound are unchanged. The `by_stope` value recomputed from exact fractions deducts the same $D$, and in section 3.4 every $v_{m,s}$ carries $-D$.
 
 ### 3.4 CVaR Risk-Aware Stope Selection and $\varepsilon$-Constraint Frontier
 

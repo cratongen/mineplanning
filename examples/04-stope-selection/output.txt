@@ -15,3 +15,6 @@ benders, lambda_ev=0.0: 6 stopes, CVaR=2819696.3, optimal
 union pool: 534 viable shapes from [264, 218, 264] (E-type, P10, P90)
 union pool, lambda_ev=0.0: 6 stopes, E=3070393.2, CVaR=2838150.9
 C7: LP bound 3.50, root bound after cuts 3.00, optimal
+development cost 0: 10 stopes, mean length 8.0 m, 24598.7 t, net value 3865923.1
+development cost 50,000: 8 stopes, mean length 10.0 m, 24598.7 t, net value 3465923.1
+development cost 150,000: 6 stopes, mean length 12.0 m, 22201.1 t, net value 2705013.4

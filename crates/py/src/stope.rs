@@ -327,6 +327,14 @@ impl PyStopeFramework {
 /// They hold the strike length and true width ranges in metres, the dilution skins
 /// `(footwall, hangingwall, roof, floor)` in metres, the cut-off grade on `grade_attr`, the wall
 /// step limit between sections, and the objective of the section programme.
+///
+/// `stope_development_cost` (default 0) is the fixed cost of developing one stope, such as its
+/// access and slot raise, in the currency of the economic model. Every candidate pays it once:
+/// `generate_stope_candidates` deducts it from `StopeCandidate.value` before the
+/// `"non_positive_value"` test, `select_stopes` deducts it from the `by_stope` values, and
+/// `select_stopes_cvar` and `stope_cvar_frontier` deduct it in every realisation. It must be
+/// finite and at least 0, or the constructor raises `InvalidInput`. Generate the pool and
+/// select with the same rules.
 #[pyclass(
     module = "mineplanning",
     name = "StopeRules",
@@ -356,6 +364,7 @@ impl PyStopeRules {
         max_dip_change_deg = None,
         max_strike_change_deg = None,
         max_exclusion_fraction = None,
+        stope_development_cost = 0.0,
     ))]
     fn new(
         length_m: (f64, f64),
@@ -370,6 +379,7 @@ impl PyStopeRules {
         max_dip_change_deg: Option<f64>,
         max_strike_change_deg: Option<f64>,
         max_exclusion_fraction: Option<f64>,
+        stope_development_cost: f64,
     ) -> PyResult<Self> {
         if wall_step_cells < 0 || wall_step_cells > i64::from(u32::MAX) {
             return Err(invalid(format!(
@@ -391,6 +401,7 @@ impl PyStopeRules {
             max_strike_change_deg,
             max_exclusion_fraction,
         )
+        .and_then(|r| r.with_stope_development_cost(stope_development_cost))
         .map(|inner| Self { inner })
         .map_err(to_py)
     }
@@ -451,6 +462,12 @@ impl PyStopeRules {
     #[getter]
     fn max_exclusion_fraction(&self) -> Option<f64> {
         self.inner.max_exclusion_fraction
+    }
+
+    /// Fixed development cost of one stope, deducted once from each candidate's value.
+    #[getter]
+    fn stope_development_cost(&self) -> f64 {
+        self.inner.stope_development_cost
     }
 
     #[getter]

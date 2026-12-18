@@ -640,6 +640,8 @@ fn solve_window(
         0.0
     };
 
+    // The development cost is the same on every wall path of a window, so it shifts the
+    // value without changing the path the DP chose.
     let value = match rules.objective {
         ObjectiveMode::TotalSubjectToCutoff => {
             diluted_metal * econ.p_net - diluted_tonnes * econ.c_stope
@@ -647,7 +649,7 @@ fn solve_window(
         ObjectiveMode::NetAboveCutoff => {
             (diluted_metal - rules.cutoff_grade * diluted_tonnes) * econ.p_net
         }
-    };
+    } - rules.stope_development_cost;
 
     // Multi-reason rejection checks (no short-circuiting).
     let mut reject_reasons = Vec::new();

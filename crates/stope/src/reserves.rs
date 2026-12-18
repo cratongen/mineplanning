@@ -616,14 +616,18 @@ fn scenario_inputs(
                     }
                 }
             }
+            // A selected stope pays its development cost in every realisation.
             let values: Vec<f64> = (0..s)
-                .map(|j| match rules.objective {
-                    ObjectiveMode::TotalSubjectToCutoff => {
-                        metal[j] * econ_params.p_net - tonnes[j] * econ_params.c_stope
-                    }
-                    ObjectiveMode::NetAboveCutoff => {
-                        (metal[j] - rules.cutoff_grade * tonnes[j]) * econ_params.p_net
-                    }
+                .map(|j| {
+                    let gross = match rules.objective {
+                        ObjectiveMode::TotalSubjectToCutoff => {
+                            metal[j] * econ_params.p_net - tonnes[j] * econ_params.c_stope
+                        }
+                        ObjectiveMode::NetAboveCutoff => {
+                            (metal[j] - rules.cutoff_grade * tonnes[j]) * econ_params.p_net
+                        }
+                    };
+                    gross - rules.stope_development_cost
                 })
                 .collect();
             let mut passed = 0usize;
@@ -948,7 +952,7 @@ fn evaluate(
                 md * econ_params.p_net - td * econ_params.c_stope
             }
             ObjectiveMode::NetAboveCutoff => (md - rules.cutoff_grade * td) * econ_params.p_net,
-        };
+        } - rules.stope_development_cost;
         let (centroid, volume) = solid_centroid(framework, rules, c)?;
         let du = framework.section_spacing_m;
         by_stope.push(StopeReserve {
@@ -1719,5 +1723,126 @@ mod tests {
         assert!((value - loose.expected_value).abs() < 1e-9 * value.abs());
         let mean: f64 = loose.scenario_values.iter().sum::<f64>() / s as f64;
         assert!((mean - loose.expected_value).abs() < 1e-9 * mean.abs());
+    }
+
+    #[test]
+    fn stope_development_cost_is_paid_once_per_stope_and_in_every_realisation() {
+        use crate::rules::RejectReason;
+        use crate::section_dp::generate_stope_candidates;
+
+        // Uniform grade on two sections: candidate 1 spans both, candidates 0 and 2 one each,
+        // and in fill mode with no pillar the two short stopes are compatible.
+        let fw = framework(90.0, 2, 1, 10);
+        let n = fw.grid.to_block_grid().unwrap().n_blocks();
+        let (density, s) = (vec![2.5; n], 3usize);
+        let grades = BTreeMap::from([("au".to_string(), vec![4.0; n])]);
+        let sims: Vec<f64> = (0..n * s)
+            .map(|i| 3.0 + (i % s) as f64 + 0.01 * (i / s % 5) as f64)
+            .collect();
+        let p = PillarRules::new(PillarMode::Fill, 0.0, 0.0, 0.0).unwrap();
+        let run = |cost: f64| {
+            let r = rules((0.0, 0.0, 0.0, 0.0))
+                .with_stope_development_cost(cost)
+                .unwrap();
+            let pool =
+                generate_stope_candidates(&fw, &r, &econ(), &density, &grades, None, None).unwrap();
+            let g = build_pillar_conflicts(&fw, &r, &pool, &p).unwrap();
+            let blocks = BlockAttributes {
+                density: &density,
+                grade: &grades["au"],
+                domain: None,
+            };
+            let exact = MipSettings {
+                rel_gap: 0.0,
+                abs_gap: 0.0,
+                ..MipSettings::default()
+            };
+            let det = select_and_evaluate(
+                &fw,
+                &r,
+                &pool,
+                &g,
+                &econ(),
+                &blocks,
+                &BTreeMap::new(),
+                &exact,
+                None,
+                0.0,
+            )
+            .unwrap();
+            let real = Realisations {
+                density: &density,
+                grades: &sims,
+                n_scenarios: s,
+                domain: None,
+                test_domains: false,
+            };
+            let options = CvarOptions {
+                lambda_ev: 1.0,
+                ..CvarOptions::default()
+            };
+            let risk = select_and_evaluate_cvar(
+                &fw,
+                &r,
+                &pool,
+                &g,
+                &econ(),
+                &real,
+                &BTreeMap::new(),
+                &options,
+                &exact,
+                None,
+                0.0,
+            )
+            .unwrap();
+            (pool, det, risk)
+        };
+        let (free, det_free, risk_free) = run(0.0);
+        let gross = free.candidates[1].value;
+        let tol = 1e-9 * gross;
+        assert!(gross > 0.0);
+        assert!((free.candidates[0].value + free.candidates[2].value - gross).abs() <= tol);
+        let total = |r: &StopeSelectionResult| r.by_stope.iter().map(|x| x.value).sum::<f64>();
+        assert!((total(&det_free) - gross).abs() <= tol);
+
+        // A cost every candidate can pay: the single stope pays it once and wins.
+        let cost = 0.1 * gross;
+        let (pool, det, risk) = run(cost);
+        for (c, c0) in pool.candidates.iter().zip(&free.candidates) {
+            assert!(c.is_viable());
+            assert!((c.value - (c0.value - cost)).abs() <= tol);
+            assert_eq!(
+                (c.diluted_tonnes, c.diluted_metal),
+                (c0.diluted_tonnes, c0.diluted_metal)
+            );
+        }
+        for r in [&det, &risk] {
+            assert_eq!(r.selection.selected_ids, vec![1]);
+        }
+        let split = pool.candidates[0].value + pool.candidates[2].value;
+        assert!((total(&det) - split - cost).abs() <= tol);
+        assert!((det.expected_value - (gross - cost)).abs() <= tol);
+        let st = &det.by_stope[0];
+        assert_eq!(
+            (st.diluted_tonnes, st.diluted_metal),
+            (
+                det_free.by_stope.iter().map(|x| x.diluted_tonnes).sum(),
+                det_free.by_stope.iter().map(|x| x.diluted_metal).sum()
+            )
+        );
+        assert_eq!(risk.scenario_values.len(), s);
+        for (v, v0) in risk.scenario_values.iter().zip(&risk_free.scenario_values) {
+            assert!((v - (v0 - cost)).abs() <= tol, "{v} vs {v0}");
+        }
+
+        // A cost between the value of a short stope and of the long one rejects the short ones.
+        let (pool, det, _) = run(0.75 * gross);
+        for k in [0, 2] {
+            let c = &pool.candidates[k];
+            assert_eq!(c.reject_reasons, vec![RejectReason::NonPositiveValue]);
+            assert_eq!(c.diluted_tonnes, free.candidates[k].diluted_tonnes);
+        }
+        assert_eq!(det.selection.selected_ids, vec![1]);
+        assert!((total(&det) - 0.25 * gross).abs() <= tol);
     }
 }

@@ -91,6 +91,10 @@ pub struct StopeRules {
     /// Largest fraction of the diluted volume that may lie in excluded blocks.
     #[serde(default)]
     pub max_exclusion_fraction: Option<f64>,
+    /// Fixed development cost of one stope (access, slot raise), in currency, deducted once
+    /// from the value of every candidate. Set with [`StopeRules::with_stope_development_cost`].
+    #[serde(default)]
+    pub stope_development_cost: f64,
 }
 
 impl StopeRules {
@@ -194,7 +198,19 @@ impl StopeRules {
             max_dip_change_deg,
             max_strike_change_deg,
             max_exclusion_fraction,
+            stope_development_cost: 0.0,
         })
+    }
+
+    /// The same rules with a fixed development cost per stope, finite and at least 0.
+    pub fn with_stope_development_cost(mut self, cost: f64) -> Result<Self, MineplanningError> {
+        if !(cost.is_finite() && cost >= 0.0) {
+            return Err(MineplanningError::InvalidInput(format!(
+                "stope_development_cost must be finite and >= 0; got {cost}"
+            )));
+        }
+        self.stope_development_cost = cost;
+        Ok(self)
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
@@ -217,6 +233,46 @@ impl StopeRules {
             parsed.max_dip_change_deg,
             parsed.max_strike_change_deg,
             parsed.max_exclusion_fraction,
+        )?
+        .with_stope_development_cost(parsed.stope_development_cost)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stope_development_cost_validates_and_loads_from_older_json() {
+        let base = StopeRules::new(
+            (15.0, 30.0),
+            (1.0, 10.0),
+            (0.0, 0.0, 0.0, 0.0),
+            0.0,
+            "au".into(),
+            1,
+            ObjectiveMode::TotalSubjectToCutoff,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
+        .unwrap();
+        assert_eq!(base.stope_development_cost, 0.0);
+        let costed = base.clone().with_stope_development_cost(150_000.0).unwrap();
+        let json = costed.to_json().unwrap();
+        assert_eq!(StopeRules::from_json(&json).unwrap(), costed);
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(base.clone().with_stope_development_cost(bad).is_err());
+        }
+        assert!(json.contains("150000.0"), "{json}");
+        assert!(StopeRules::from_json(&json.replace("150000.0", "-1.0")).is_err());
+        // JSON written before the field existed loads with no development cost.
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old.as_object_mut()
+            .unwrap()
+            .remove("stope_development_cost");
+        assert_eq!(StopeRules::from_json(&old.to_string()).unwrap(), base);
     }
 }

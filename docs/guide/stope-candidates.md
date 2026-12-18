@@ -79,6 +79,16 @@ bounds the share of the diluted volume that falls in excluded blocks, given by t
 `exclusion` argument of `generate_stope_candidates` as a fraction in `[0, 1]` per
 block (old workings, a crown pillar, a no-go zone).
 
+`stope_development_cost` (default 0) charges each stope a fixed cost $D$ for its own
+development, such as the access and the slot raise, in the currency of the economic
+model. A candidate's `value` is its margin less $D$, so a window whose margin does not
+exceed $D$ fails `"non_positive_value"`. $D$ is the same on every wall path of a window:
+the walls, tonnes and metal of a candidate do not depend on it. A stope twice as long
+pays $D$ once where two stopes pay it twice. Nhleko, Mabala and Musingwini (AusIMM
+Strategic Mine Planning 2026 proceedings, p607 and p611 to p612) deduct a cost of this
+kind from each developed stope. On their panel stope width changes the value little
+without the cost, and larger stopes win once each stope pays it.
+
 To cover grade uncertainty, generate pools on the E-type field and on quantile fields
 such as P10 and P90, then merge them with `union_stope_pools`. It keeps one copy of
 each shape (level, strike window and walls), the first viable one it meets, and

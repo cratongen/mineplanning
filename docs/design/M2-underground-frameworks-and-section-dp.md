@@ -298,7 +298,7 @@ For a fixed level $i_v \in \{0, \dots, N_v - 1\}$, floating strike start section
 
 Every generated shape runs every admissibility test without short-circuiting, appending all applicable reason codes to `reject_reasons`:
 - `"below_cutoff"`: $\bar{g}_{\text{diluted}} < g_c - 10^{-12}$.
-- `"non_positive_value"`: $v(S) \le 10^{-9}$.
+- `"non_positive_value"`: $v(S) \le 10^{-9}$. Since L20, $v(S)$ is the value of section 3.3 less the fixed per-stope development cost $D \ge 0$ (`StopeRules.stope_development_cost`, default $0$), after Nhleko, Mabala and Musingwini (AusIMM Strategic Mine Planning 2026 proceedings, p607 and p611 to p612). $D$ is constant over the wall paths of a window, so the section weights and the path the DP returns do not change; only `StopeCandidate.value` and this test do.
 - `"incompatible_domains"`: `allowed_domains` is set and the shape contains blocks outside the allowed set, or spans more than one structural domain when single-domain stopes are required.
 - `"true_width_below_min"` / `"true_width_above_max"`: triggered if $\mathcal{P}$ was empty on the lattice for the requested $[W_{\min}, W_{\max}]$.
 - `"dip_out_of_range"`: section dip $\alpha_k \notin (0^\circ, 180^\circ)$.

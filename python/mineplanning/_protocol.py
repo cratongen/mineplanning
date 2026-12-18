@@ -967,7 +967,9 @@ def generate_stope_candidates(
     rules
         A :class:`StopeRules` specifying strike length bounds, true-thickness
         bounds, footwall/hangingwall/roof/floor dilution skins, cut-off grade,
-        wall-step continuity limit, and objective mode.
+        wall-step continuity limit, and objective mode. Each candidate's value is
+        its margin less ``rules.stope_development_cost``, deducted once before the
+        ``"non_positive_value"`` test.
     econ
         The :class:`EconomicModel` with a process destination matching
         ``rules.grade_attr``.
@@ -1188,7 +1190,9 @@ def select_stopes(
         :func:`build_pillar_conflicts` built from them.
     econ
         The :class:`EconomicModel`; reserve values are recomputed from exact tonnes and
-        metal with the process destination of ``rules.grade_attr``.
+        metal with the process destination of ``rules.grade_attr``, less
+        ``rules.stope_development_cost`` per stope. The pool values the selection
+        maximizes carry the same deduction when the pool comes from the same rules.
     model_or_density
         A ``__minetypes__`` ``block_model`` or ``grid``, a mapping with ``origin``, ``size``,
         ``count`` and ``columns``, or a density array in t/m3 matching ``framework``. A
@@ -1378,7 +1382,8 @@ def select_stopes_cvar(
 
     Every viable candidate is valued in every realisation in one pass over its exact diluted
     block fractions, ``V = Phi G``. With ``V_s(z)`` the value of a selection in
-    realisation ``s`` net of level opening costs, the Rockafellar-Uryasev MIP maximizes
+    realisation ``s`` net of level opening costs and of ``rules.stope_development_cost``
+    for each selected stope, the Rockafellar-Uryasev MIP maximizes
     ``lambda_ev * mean_s V_s(z) + (1 - lambda_ev) * CVaR_alpha(V(z))``, where the lower-tail
     CVaR is ``max_eta eta - sum_s max(0, eta - V_s(z)) / (alpha S)``: the mean of the worst
     ``alpha`` fraction of the realisations. Clique rows keep the selection conflict-free.

@@ -59,6 +59,13 @@ relative and absolute gaps, the time limit, and an optional node limit. The solv
 without randomness and without threads inside a component, so a rerun gives the same
 selection.
 
+Each $v_m$ is the candidate value of the pool, net of `rules.stope_development_cost`: the
+fixed cost $D$ a stope pays once for its own development. $D$ shifts the objective
+coefficient of $z_m$ by a constant, so the clique rows and the proven bound keep their
+form. Where one long stope or two short ones can mine the same ore, the long stope saves
+one $D$. Generate the pool and select with the same rules, because the selection reads
+$D$ from the pool values and the reserve tables read it from `rules`.
+
 ## Risk-aware selection
 
 `select_stopes_cvar(framework, rules, pool, conflicts, econ, model, grade_realisations, ...)`
@@ -66,8 +73,8 @@ selects over $S$ equally likely grade realisations, passed as
 `{grade_attr: array}` with shape `(N, S)` (block-major) or `(S, N)`. Every viable candidate
 is valued in every realisation in one pass over its exact diluted block fractions,
 $V = \Phi G$, so memory grows with the fraction non-zeros plus $M S$. With $V_s(z)$ the
-value of a selection in realisation $s$ net of level opening costs, the
-Rockafellar-Uryasev mixed-integer programme is
+value of a selection in realisation $s$ net of level opening costs and of the development
+cost $D$ of each selected stope, the Rockafellar-Uryasev mixed-integer programme is
 
 $$\max_{z, \eta, u} \; \lambda \frac{1}{S} \sum_s V_s(z) + (1 - \lambda) \Bigl(\eta - \frac{1}{\alpha S} \sum_s u_s\Bigr) \quad \text{s.t.} \quad u_s \ge \eta - V_s(z), \;\; u_s \ge 0, \;\; \sum_{m \in K} z_m \le 1 \;\; \forall K$$
 
@@ -136,8 +143,9 @@ stopes have disjoint solids, so their fractions sum to at most one per block, an
 - `by_stope`, `by_level`, and `by_domain` sum to the same tonnes and metal, equal to
   $\sum_b \phi_b \rho_b V_b$ and $\sum_b \phi_b \rho_b V_b g_b$.
 
-Reserve values are recomputed from these exact tonnes and metal; the selection itself uses
-the candidate values of the pool. Pass `fractions={stope_id: (core, diluted)}` to use dense
+Reserve values are recomputed from these exact tonnes and metal, less
+`rules.stope_development_cost` per stope; the selection itself uses the candidate values of
+the pool. Pass `fractions={stope_id: (core, diluted)}` to use dense
 fractions from another solid engine, for example a mesh block-fraction routine applied to
 `to_solids()`.
 
@@ -266,6 +274,28 @@ print(f"{len(sel.selected_ids)} stopes, {sel.report.status}, value {sel.by_stope
 ```text
 ConflictGraph(52 candidates, 1286 edges, 9 cliques, 1 components)
 2 stopes, optimal, value 855,156
+```
+
+A development cost of 150,000 per stope goes on the rules that generate the pool. Two
+stopes would pay 300,000 on the 855,156 above, and one longer stope keeps more:
+
+```python
+costed = mp.StopeRules(
+    length_m=(6.0, 12.0),
+    true_width_m=(3.0, 10.0),
+    skins_m=(0.5, 0.5, 0.3, 0.3),
+    cutoff_grade=2.5,
+    grade_attr="au",
+    stope_development_cost=150_000.0,
+)
+pool_c = mp.generate_stope_candidates(fw, costed, econ, model)
+graph_c = mp.build_pillar_conflicts(fw, costed, pool_c, pillars)
+sel_c = mp.select_stopes(fw, costed, pool_c, graph_c, econ, model, mip=mp.MipSettings(rel_gap=0.0))
+print(f"{len(sel_c.selected_ids)} stopes, value {sel_c.by_stope['value'].sum():,.0f}")
+```
+
+```text
+1 stopes, value 629,969
 ```
 
 The exact block fractions of the selected stopes never sum past one block, and the stope table balances against them:
