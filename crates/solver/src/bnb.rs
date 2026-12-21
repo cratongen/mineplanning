@@ -250,6 +250,7 @@ impl MipSettings {
                 self.time_limit_s
             )));
         }
+        self.lp.validate()?;
         Ok(())
     }
 }

@@ -305,8 +305,7 @@ pub struct SubBlocks {
 
 impl SubBlocks {
     /// Checks that `parent` is non-decreasing and inside `grid`, that each extent lies in
-    /// its cell, and that the sub-blocks of a cell hold at most its volume (more means they
-    /// overlap).
+    /// its cell, and that the sub-blocks of a cell neither exceed its volume nor overlap.
     pub fn new(
         grid: &BlockGrid,
         parent: Vec<u64>,
@@ -323,6 +322,7 @@ impl SubBlocks {
         }
         let n_cells = n_parent(grid.count)?;
         let mut held = 0.0;
+        let mut cell_start = 0usize;
         for i in 0..n {
             let p = parent[i];
             if p >= n_cells {
@@ -337,6 +337,7 @@ impl SubBlocks {
             }
             if i == 0 || p != parent[i - 1] {
                 held = 0.0;
+                cell_start = i;
             }
             let (a, b) = (lo[i], hi[i]);
             if (0..3).any(|k| !(a[k] >= 0.0 && a[k] < b[k] && b[k] <= 1.0)) {
@@ -350,6 +351,14 @@ impl SubBlocks {
                 return Err(MineplanningError::InvalidInput(format!(
                     "the sub-blocks of parent cell {p} hold more than its volume, so they overlap"
                 )));
+            }
+            for j in cell_start..i {
+                let (c, d) = (lo[j], hi[j]);
+                if (0..3).all(|k| a[k].max(c[k]) + 1e-6 < b[k].min(d[k])) {
+                    return Err(MineplanningError::InvalidInput(format!(
+                        "sub-blocks {j} and {i} of parent cell {p} overlap"
+                    )));
+                }
             }
         }
         Ok(Self { parent, lo, hi })

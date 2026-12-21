@@ -625,7 +625,11 @@ pub fn triangulate(rings: &[(Vec<u32>, Vec<P2>)]) -> Result<Vec<[u32; 3]>, Strin
         if (0..pts.len()).any(|i| pts[i] == pts[(i + 1) % pts.len()]) {
             return Err(format!("ring {k} repeats a vertex"));
         }
-        if signed_area(pts) > 0.0 {
+        let area = signed_area(pts);
+        if !area.is_finite() || area.abs() <= 1e-18 {
+            return Err(format!("ring {k} has zero area"));
+        }
+        if area > 0.0 {
             outers.push(k);
         } else {
             holes.push(k);

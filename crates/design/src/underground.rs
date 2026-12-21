@@ -639,6 +639,9 @@ pub fn design_underground_development(
 pub fn sweep_profile(c: &Centreline, width: f64, height: f64, step: f64) -> TriMesh {
     let states = c.sample(step);
     let mut mesh = TriMesh::default();
+    if states.len() <= 1 {
+        return mesh;
+    }
     let (hw, hh) = (0.5 * width, 0.5 * height);
     for st in &states {
         let n = (1.0 + st.gradient * st.gradient).sqrt();

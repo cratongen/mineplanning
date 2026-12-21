@@ -82,6 +82,7 @@ impl RealisationPits {
                     .into(),
             ));
         }
+        check_probabilities(&res.probabilities)?;
         Ok(res)
     }
 }
@@ -531,6 +532,8 @@ impl PitRiskFrontier {
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
         let res: Self = from_json_str(text, "PitRiskFrontier")?;
+        check_probabilities(&res.probabilities)?;
+        check_downside(res.target, res.alpha)?;
         let s = res.probabilities.len();
         let n = res.points.first().map_or(0, |p| p.pit.mask.len());
         if res.points.is_empty()
@@ -643,7 +646,7 @@ pub fn pit_risk_frontier(
     let s = p.len();
     let ev = evaluate_expected_economics(grid, econ, attrs, Some(revenue_factor))?;
     MemoryBudget::resolve(None).ensure(
-        8 * n as u64 * s as u64,
+        8u64.saturating_mul(n as u64).saturating_mul(s as u64),
         "pit_risk_frontier holds one value per block and realisation",
     )?;
     let mut values = Vec::with_capacity(s);

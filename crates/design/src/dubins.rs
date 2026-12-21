@@ -187,11 +187,21 @@ impl Centreline {
             psi,
             gradient: self.segments.first().map_or(0.0, |s| s.gradient),
         }];
+        let valid_step = step.is_finite() && step > 0.0;
         for seg in &self.segments {
             if !(seg.plan_length > 0.0) {
                 continue;
             }
-            let n = ((seg.plan_length / step).ceil() as usize).max(1);
+            let n = if valid_step {
+                let count = (seg.plan_length / step).ceil();
+                if count.is_finite() && count >= 1.0 {
+                    count as usize
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
             for i in 1..=n {
                 let s = seg.plan_length * i as f64 / n as f64;
                 let (q, h) = advance(p, psi, seg, s);
@@ -350,6 +360,12 @@ fn local(start: [f64; 4], end: [f64; 4]) -> (f64, f64, f64) {
 
 /// Every admissible planar word at `radius`, in `Word::ALL` order.
 pub fn planar_words(start: [f64; 4], end: [f64; 4], radius: f64) -> Vec<PlanarWord> {
+    if !(radius.is_finite() && radius > 0.0)
+        || !start.iter().all(|v| v.is_finite())
+        || !end.iter().all(|v| v.is_finite())
+    {
+        return Vec::new();
+    }
     let (alpha, beta, chord) = local(start, end);
     Word::ALL
         .iter()

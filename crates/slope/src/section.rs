@@ -653,6 +653,13 @@ pub fn block_section_grid(
             grid.n_blocks()
         )));
     }
+    let az_deg = grid.check_level_benches("slope checks")?;
+    let (s_rot, c_rot) = az_deg.to_radians().sin_cos();
+    let to_local = |p: [f64; 2]| {
+        let dx = p[0] - grid.origin[0];
+        let dy = p[1] - grid.origin[1];
+        [dx * c_rot - dy * s_rot, dx * s_rot + dy * c_rot]
+    };
     let prof = &cut.profile;
     let (x0, x1) = (prof[0][0], prof[prof.len() - 1][0]);
     let plan = |x: f64| {
@@ -662,16 +669,21 @@ pub fn block_section_grid(
             cut.origin[1] + s * cut.direction[1],
         ]
     };
+    let a_loc = to_local(plan(0.0));
+    let d_loc = [
+        -cut.direction[0] * c_rot + cut.direction[1] * s_rot,
+        -cut.direction[0] * s_rot - cut.direction[1] * c_rot,
+    ];
     let mut xb = Vec::new();
     let count = [grid.nx(), grid.ny()];
     for axis in 0..2 {
-        let d = -cut.direction[axis];
+        let d = d_loc[axis];
         if d.abs() < 1e-12 {
             continue;
         }
-        let a = plan(0.0)[axis];
+        let a = a_loc[axis];
         for k in 0..=count[axis] {
-            let x = (grid.origin[axis] + f64::from(k) * grid.size[axis] - a) / d;
+            let x = (f64::from(k) * grid.size[axis] - a) / d;
             if x > x0 && x < x1 {
                 xb.push(x);
             }
@@ -693,9 +705,9 @@ pub fn block_section_grid(
             .filter(|p| p[0] > a && p[0] < b)
             .map(|p| p[1])
             .fold(interp(prof, a).max(interp(prof, b)), f64::max);
-        let pt = plan(mid);
-        let ix = ((pt[0] - grid.origin[0]) / grid.size[0]).floor();
-        let iy = ((pt[1] - grid.origin[1]) / grid.size[1]).floor();
+        let pt = to_local(plan(mid));
+        let ix = (pt[0] / grid.size[0]).floor();
+        let iy = (pt[1] / grid.size[1]).floor();
         for band in 0..=zb.len() {
             let code = if band == 0 || band == zb.len() || zb[band - 1] >= top {
                 fallback

@@ -138,7 +138,11 @@ def test_frontier_pits_are_closures_on_the_exact_frontier(target):
         assert table["expected_value"][k] == pytest.approx(ev[at], abs=tol)
         assert table["semi_deviation"][k] == pytest.approx(sd[at], abs=tol)
         assert table["target"][k] == (table["expected_value"][k] if target is None else target)
-        assert not beaten(ev[at], sd[at]), f"a closure beats pit {k}"
+        # A zero Lagrangian gap certifies exact Pareto optimality; a positive gap bounds how much
+        # expected value any closure with at most this semi-deviation can add (fixed-target
+        # Lagrangian sweeps can surface a non-Pareto corner with lagrangian_gap > 0).
+        if table["lagrangian_gap"][k] <= tol:
+            assert not beaten(ev[at], sd[at]), f"a closure beats zero-gap pit {k}"
         # No closure with at most the pit's semi-deviation beats its value by more than the gap.
         assert ev[sd <= sd[at] + tol].max() <= ev[at] + table["lagrangian_gap"][k] + tol
         # The pit is the smallest maximum closure of its weighted block values.

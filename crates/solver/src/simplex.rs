@@ -208,7 +208,12 @@ impl LpModel {
             }
         }
         for &(j, _) in entries {
-            self.cols[j].retain(|&(r, v)| r != i || v != 0.0);
+            if self.cols[j]
+                .last()
+                .is_some_and(|&(r, v)| r == i && v == 0.0)
+            {
+                self.cols[j].pop();
+            }
         }
         Ok(i)
     }
@@ -364,6 +369,24 @@ impl Default for LpSettings {
     }
 }
 
+impl LpSettings {
+    pub fn validate(&self) -> Result<(), MineplanningError> {
+        for (name, v) in [("primal_tol", self.primal_tol), ("dual_tol", self.dual_tol)] {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "{name} must be finite and > 0; got {v}"
+                )));
+            }
+        }
+        if self.max_iterations == Some(0) {
+            return Err(MineplanningError::InvalidInput(
+                "max_iterations must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Revised dual simplex solver.
 ///
 /// Rows and columns are equilibrated by powers of two. The basis has a sparse LU
@@ -475,6 +498,7 @@ impl SimplexSolver {
         bounds: Option<(&[f64], &[f64])>,
         warm: Option<&WarmStart>,
     ) -> Result<(LpSolution, Option<WarmStart>), MineplanningError> {
+        self.settings.validate()?;
         let n = model.num_cols();
         let m = model.num_rows();
         let (col_lo, col_up) = match bounds {
@@ -491,9 +515,14 @@ impl SimplexSolver {
             None => (model.col_lower.as_slice(), model.col_upper.as_slice()),
         };
         for j in 0..n {
-            if col_lo[j].is_nan() || col_up[j].is_nan() {
+            if col_lo[j].is_nan()
+                || col_up[j].is_nan()
+                || col_lo[j] == f64::INFINITY
+                || col_up[j] == f64::NEG_INFINITY
+            {
                 return Err(MineplanningError::InvalidInput(format!(
-                    "column {j} has a NaN bound"
+                    "column {j} bounds must be non-NaN with lower < +inf and upper > -inf; got [{}, {}]",
+                    col_lo[j], col_up[j]
                 )));
             }
             if col_lo[j] > col_up[j] {

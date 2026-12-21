@@ -54,6 +54,28 @@ impl NestedShellsResult {
                     .into(),
             ));
         }
+        for (k, &rf) in res.revenue_factors.iter().enumerate() {
+            if !(rf.is_finite() && rf > 0.0) {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "NestedShellsResult revenue_factors[{k}] must be finite and > 0; got {rf}"
+                )));
+            }
+        }
+        let is_increasing = res.revenue_factors.windows(2).all(|w| w[1] > w[0]);
+        let is_decreasing = res.revenue_factors.windows(2).all(|w| w[1] < w[0]);
+        if !is_increasing && !is_decreasing {
+            return Err(MineplanningError::InvalidInput(
+                "NestedShellsResult revenue_factors must be strictly increasing or strictly decreasing"
+                    .into(),
+            ));
+        }
+        let n = res.shells[0].mask.len();
+        if res.shell_of_block.len() != n || res.shells.iter().any(|s| s.mask.len() != n) {
+            return Err(MineplanningError::InvalidInput(
+                "NestedShellsResult shell_of_block and every shell mask must have the same length"
+                    .into(),
+            ));
+        }
         Ok(res)
     }
 }

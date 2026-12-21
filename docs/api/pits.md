@@ -18,6 +18,10 @@
 
 ::: mineplanning.shell_risk_profile
 
+::: mineplanning.pit_risk_frontier
+
+::: mineplanning.PitRiskFrontier
+
 ::: mineplanning.SolveRecord
 
 ::: mineplanning.PushbackRules

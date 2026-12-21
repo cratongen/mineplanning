@@ -192,6 +192,8 @@ impl Section {
         let nc = grid.x_breaks.len() + 1;
         if grid.material.len() != nc * grid.n_bands()
             || grid.material.iter().any(|&m| m >= self.materials.len())
+            || !grid.x_breaks.iter().all(|v| v.is_finite())
+            || !grid.z_breaks.iter().all(|v| v.is_finite())
             || grid.x_breaks.windows(2).any(|w| !(w[1] > w[0]))
             || grid.z_breaks.windows(2).any(|w| !(w[1] > w[0]))
         {
@@ -840,6 +842,9 @@ pub fn root_f(sl: &Slices, f: &[f64], lam: f64, o: [f64; 2], moment: bool) -> Op
     if !ra.is_finite() {
         return None;
     }
+    if ra == 0.0 {
+        return Some(top);
+    }
     loop {
         let fb = grid.max(bot);
         let rb = resid(fb);
@@ -983,10 +988,14 @@ pub fn solve_method(
         done.ok_or(Reject::NoRoot)?
     };
     march(&work, &f, fos, lam, o, Some(&mut detail));
-    let min_d = detail.d.iter().copied().fold(f64::INFINITY, f64::min);
-    if !(min_d >= p.m_alpha_min) {
+    if detail
+        .d
+        .iter()
+        .any(|&d| !d.is_finite() || d < p.m_alpha_min)
+    {
         return Err(Reject::MAlpha);
     }
+    let min_d = detail.d.iter().copied().fold(f64::INFINITY, f64::min);
     Ok(Solution {
         fos,
         lambda: lam,

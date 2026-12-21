@@ -58,59 +58,7 @@ impl Destination {
         depth_cost_per_t_m: f64,
         reference_z: Option<f64>,
     ) -> Result<Self, MineplanningError> {
-        if name.is_empty() {
-            return Err(MineplanningError::InvalidInput(
-                "destination name is empty".into(),
-            ));
-        }
-        for (label, value) in [
-            ("price", price),
-            ("selling_cost", selling_cost),
-            ("mining_cost_per_t", mining_cost_per_t),
-            ("processing_cost_per_t", processing_cost_per_t),
-            ("depth_cost_per_t_m", depth_cost_per_t_m),
-        ] {
-            if !value.is_finite() {
-                return Err(MineplanningError::InvalidInput(format!(
-                    "destination {name} {label} is not finite"
-                )));
-            }
-        }
-        if let Some(z) = reference_z
-            && !z.is_finite()
-        {
-            return Err(MineplanningError::InvalidInput(format!(
-                "destination {name} reference_z is not finite"
-            )));
-        }
-        match kind {
-            DestinationKind::Waste => {
-                if grade_attr.is_some() {
-                    return Err(MineplanningError::InvalidInput(format!(
-                        "waste destination {name} does not take a grade attribute"
-                    )));
-                }
-            }
-            DestinationKind::Process => {
-                let attr = grade_attr.as_deref().unwrap_or("");
-                if attr.is_empty() {
-                    return Err(MineplanningError::InvalidInput(format!(
-                        "process destination {name} needs grade_attr"
-                    )));
-                }
-                if !(recovery > 0.0 && recovery <= 1.0) {
-                    return Err(MineplanningError::InvalidInput(format!(
-                        "destination {name} recovery must be in (0, 1]"
-                    )));
-                }
-                if !(grade_scale.is_finite() && grade_scale > 0.0) {
-                    return Err(MineplanningError::InvalidInput(format!(
-                        "destination {name} grade_scale must be finite and > 0"
-                    )));
-                }
-            }
-        }
-        Ok(Self {
+        let dest = Self {
             name,
             kind,
             grade_attr,
@@ -124,7 +72,67 @@ impl Destination {
             reference_z,
             revenue_per_t_attr: None,
             cost_per_t_attr: None,
-        })
+        };
+        dest.validate()?;
+        Ok(dest)
+    }
+
+    pub fn validate(&self) -> Result<(), MineplanningError> {
+        let name = &self.name;
+        if name.is_empty() {
+            return Err(MineplanningError::InvalidInput(
+                "destination name is empty".into(),
+            ));
+        }
+        for (label, value) in [
+            ("price", self.price),
+            ("selling_cost", self.selling_cost),
+            ("mining_cost_per_t", self.mining_cost_per_t),
+            ("processing_cost_per_t", self.processing_cost_per_t),
+            ("depth_cost_per_t_m", self.depth_cost_per_t_m),
+        ] {
+            if !value.is_finite() {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "destination {name} {label} is not finite"
+                )));
+            }
+        }
+        if let Some(z) = self.reference_z
+            && !z.is_finite()
+        {
+            return Err(MineplanningError::InvalidInput(format!(
+                "destination {name} reference_z is not finite"
+            )));
+        }
+        match self.kind {
+            DestinationKind::Waste => {
+                if self.grade_attr.is_some() {
+                    return Err(MineplanningError::InvalidInput(format!(
+                        "waste destination {name} does not take a grade attribute"
+                    )));
+                }
+            }
+            DestinationKind::Process => {
+                let attr = self.grade_attr.as_deref().unwrap_or("");
+                if attr.is_empty() {
+                    return Err(MineplanningError::InvalidInput(format!(
+                        "process destination {name} needs grade_attr"
+                    )));
+                }
+                if !(self.recovery > 0.0 && self.recovery <= 1.0) {
+                    return Err(MineplanningError::InvalidInput(format!(
+                        "destination {name} recovery must be in (0, 1]"
+                    )));
+                }
+                if !(self.grade_scale.is_finite() && self.grade_scale > 0.0) {
+                    return Err(MineplanningError::InvalidInput(format!(
+                        "destination {name} grade_scale must be finite and > 0"
+                    )));
+                }
+            }
+        }
+        self.check_value_attrs()?;
+        Ok(())
     }
 
     /// The destination with revenue and cost read from block attributes, on top of its
@@ -211,7 +219,7 @@ impl EconomicModel {
         }
         let mut seen = BTreeMap::<String, usize>::new();
         for (i, dest) in destinations.iter().enumerate() {
-            dest.check_value_attrs()?;
+            dest.validate()?;
             if let Some(prev) = seen.insert(dest.name.clone(), i) {
                 return Err(MineplanningError::InvalidInput(format!(
                     "destination name {} is repeated (first at index {prev})",

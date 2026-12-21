@@ -369,16 +369,21 @@ pub fn void_below(
         let (seg, group) = &walls[k];
         wall_below(&facets, *seg, group, &mut weld, &mut lower);
     }
+    let n_pit = lower.len();
+    lower.extend(upper);
+    let mut coords = weld.coords;
+    split_pinches(&mut coords, &mut lower);
     // Daylight: directed edges of the pit pieces with no reversed partner among them.
+    let pit_tris = &lower[..n_pit];
     let mut edges: HashMap<(u32, u32), usize> = HashMap::new();
-    for t in &lower {
+    for t in pit_tris {
         for k in 0..3 {
             *edges.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
         }
     }
     let mut next: HashMap<u32, u32> = HashMap::new();
     let mut starts: Vec<u32> = Vec::new();
-    for t in &lower {
+    for t in pit_tris {
         for k in 0..3 {
             let (a, b) = (t[k], t[(k + 1) % 3]);
             if !edges.contains_key(&(b, a)) {
@@ -391,12 +396,8 @@ pub fn void_below(
         .expect("non-strict tracing never fails")
         .into_iter()
         .filter(|ids| ids.len() >= 3)
-        .map(|ids| ids.into_iter().map(|c| weld.coords[c as usize]).collect())
+        .map(|ids| ids.into_iter().map(|c| coords[c as usize]).collect())
         .collect();
-    let n_pit = lower.len();
-    lower.extend(upper);
-    let mut coords = weld.coords;
-    split_pinches(&mut coords, &mut lower);
     Ok(Void {
         coords,
         triangles: lower,

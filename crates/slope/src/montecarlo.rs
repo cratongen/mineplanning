@@ -183,7 +183,7 @@ pub fn run_monte_carlo(
                 let (z1, z2) = (r * th.cos(), r * th.sin());
                 let c = mc.at(z1);
                 let phi = mf.at(rho * z1 + (1.0 - rho * rho).sqrt() * z2);
-                if c >= 0.0 && phi > 0.0 && phi < 90.0 {
+                if c >= 0.0 && (0.0..90.0).contains(&phi) {
                     drawn = Some((c, phi));
                     break;
                 }

@@ -2013,8 +2013,21 @@ fn validate_ramp(
             dr += dist(st[i].right, st[i + 1].right);
             dc += dist(xy(&st[i]), xy(&st[i + 1]));
         }
-        let gi = dz.abs() / dl.min(dr);
-        let gc = dz.abs() / dc;
+        let edge = dl.min(dr);
+        let gi = if edge > 0.0 {
+            dz.abs() / edge
+        } else if dz.abs() == 0.0 {
+            0.0
+        } else {
+            f64::INFINITY
+        };
+        let gc = if dc > 0.0 {
+            dz.abs() / dc
+        } else if dz.abs() == 0.0 {
+            0.0
+        } else {
+            f64::INFINITY
+        };
         gi_max = gi_max.max(gi);
         gc_max = gc_max.max(gc);
         if gi > g * (1.0 + 1e-9) {
@@ -2852,5 +2865,127 @@ mod tests {
             assert!((got - want).abs() < 1e-12, "block {node}: {got} vs {want}");
         }
         assert!(sums.iter().any(|&s| s > 0.0 && s < 1.0));
+    }
+
+    #[test]
+    fn validate_ramp_handles_zero_run_without_nan_bypass() {
+        let grid = BlockGrid::regular(
+            [0.0; 3],
+            [10.0; 3],
+            [10, 10, 2],
+            [0.0; 3],
+            None,
+            Some("m".into()),
+        )
+        .unwrap();
+        let n = grid.n_blocks();
+        let domain = vec![1; n];
+        let shell = vec![true; n];
+        let slopes = SlopeSectorTable::new(
+            vec![SlopeSectorRow {
+                domain: 1,
+                azimuth_deg: 0.0,
+                face_angle_deg: 70.0,
+                bench_height_m: 10.0,
+                berm_width_m: 6.0,
+                min_berm_width_m: 4.0,
+                inter_ramp_deg: None,
+                ramp_allowance_deg: None,
+            }],
+            AzimuthInterp::Cosine,
+        )
+        .unwrap();
+        let rule = RampRule {
+            exit_point: [50.0, 50.0, 20.0],
+            exit_azimuth_deg: 0.0,
+            width_m: 10.0,
+            max_gradient: 0.10,
+            clockwise: true,
+            single_lane_width_m: None,
+            single_lane_benches: 0,
+            min_turn_radius_m: 15.0,
+            switchback_radius_m: 15.0,
+            switchback_graded: false,
+            switchback_azimuths_deg: Vec::new(),
+        };
+        let params = PitDesignParams {
+            min_floor_width_m: 20.0,
+            smoothing_radius_m: 0.0,
+            arc_step_deg: 5.0,
+            ramps: vec![rule.clone()],
+            topography: None,
+        };
+        let ctx = context(&grid, &domain, &shell, &slopes, &params).unwrap();
+        let square_ring = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+        let make_station = |z: f64| RampStation {
+            chainage: 0.0,
+            p: [50.0, 50.0, z],
+            width: 10.0,
+            radius: f64::INFINITY,
+            left: [45.0, 50.0],
+            right: [55.0, 50.0],
+            level: 0,
+            centre_gradient: 0.0,
+            inside_gradient: 0.0,
+            ramp: 0,
+            switchback: false,
+            exit: false,
+        };
+        let mk_built = |z1: f64| Built {
+            levels: vec![Level {
+                toe: vec![square_ring.clone()],
+                toe_segs: vec![],
+                toe_pinned: vec![],
+                crest: vec![square_ring.clone()],
+                crest_segs: vec![],
+                crest_pinned: vec![],
+            }],
+            ramp: vec![make_station(0.0), make_station(z1)],
+            ramp_sets: vec![vec![make_station(0.0), make_station(z1)]],
+            ramp_ends: vec![RampEnd {
+                end: [50.0, 50.0],
+                dir: 1.0,
+                guide: None,
+                unreached_switchbacks: Vec::new(),
+                reached_ground: false,
+                exit_heading: Some(0.0),
+                exit_length: None,
+            }],
+            top_strip: Vec::new(),
+            top_crest_raw: vec![square_ring.clone()],
+            steps: Vec::new(),
+        };
+
+        // Case 1: zero run, non-zero rise -> must flag both inside and centreline gradient errors.
+        let mut rep_rise = ValidationReport::default();
+        validate_ramp(&ctx, &mk_built(5.0), 0, &rule, &mut rep_rise);
+        assert!(
+            rep_rise
+                .findings
+                .iter()
+                .any(|f| f.severity == Severity::Error && f.message.contains("inside gradient")),
+            "expected inside gradient error, got {:?}",
+            rep_rise.findings
+        );
+        assert!(
+            rep_rise
+                .findings
+                .iter()
+                .any(|f| f.severity == Severity::Error && f.message.contains("centreline gradient")),
+            "expected centreline gradient error, got {:?}",
+            rep_rise.findings
+        );
+
+        // Case 2: zero run, zero rise -> gradient is 0.0 (not NaN), no gradient errors.
+        let mut rep_flat = ValidationReport::default();
+        validate_ramp(&ctx, &mk_built(0.0), 0, &rule, &mut rep_flat);
+        assert!(
+            !rep_flat
+                .findings
+                .iter()
+                .any(|f| f.message.contains("gradient")),
+            "unexpected gradient error for zero-run zero-rise: {:?}",
+            rep_flat.findings
+        );
     }
 }

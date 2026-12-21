@@ -1,7 +1,7 @@
 //! Exact stope selection on the pillar conflict graph with the in-house branch-and-bound
 //! solver, one MIP per connected component.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use mineplanning_core::MineplanningError;
@@ -272,27 +272,39 @@ fn validate_clique_cover(
     edges: &[(u32, u32)],
     contains: impl Fn(u32) -> bool,
 ) -> Result<Vec<Vec<u32>>, MineplanningError> {
+    let mut needed: HashSet<(u32, u32)> = HashSet::with_capacity(edges.len());
+    for &(a, b) in edges {
+        if !(contains(a) && contains(b)) {
+            continue;
+        }
+        if a == b {
+            return Err(MineplanningError::InvalidInput(format!(
+                "conflict edge ({a}, {b}) is a loop or lies in no clique of the cover"
+            )));
+        }
+        needed.insert((a.min(b), a.max(b)));
+    }
     let mut filtered = Vec::new();
-    let mut covered: BTreeSet<(u32, u32)> = BTreeSet::new();
     for k in cliques {
         let r: Vec<u32> = k.iter().copied().filter(|&id| contains(id)).collect();
         if r.len() >= 2 {
             for i in 0..r.len() {
                 for j in i + 1..r.len() {
-                    covered.insert((r[i].min(r[j]), r[i].max(r[j])));
+                    if r[i] != r[j] {
+                        needed.remove(&(r[i].min(r[j]), r[i].max(r[j])));
+                    }
                 }
             }
             filtered.push(r);
         }
     }
-    for &(a, b) in edges {
-        if !(contains(a) && contains(b)) {
-            continue;
-        }
-        if a == b || !covered.contains(&(a.min(b), a.max(b))) {
-            return Err(MineplanningError::InvalidInput(format!(
-                "conflict edge ({a}, {b}) is a loop or lies in no clique of the cover"
-            )));
+    if !needed.is_empty() {
+        for &(a, b) in edges {
+            if contains(a) && contains(b) && needed.contains(&(a.min(b), a.max(b))) {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "conflict edge ({a}, {b}) is a loop or lies in no clique of the cover"
+                )));
+            }
         }
     }
     Ok(filtered)
@@ -308,12 +320,19 @@ fn mip_report_from_gap(
     solve_time_s: f64,
 ) -> MipReport {
     let gap_abs = incumbent.map_or(f64::INFINITY, |i| (bound - i).max(0.0));
+    let gap_rel = if status == MipStatus::Infeasible {
+        0.0
+    } else if gap_abs.is_finite() && bound.is_finite() {
+        gap_abs / bound.abs().max(1e-12)
+    } else {
+        f64::INFINITY
+    };
     MipReport {
         status,
         incumbent,
         bound,
         gap_abs,
-        gap_rel: gap_abs / bound.abs().max(1e-12),
+        gap_rel,
         nodes_explored,
         nodes_failed,
         lp_iterations,
@@ -1158,9 +1177,7 @@ pub fn solve_cvar_selection(
             let mut x0 = start(mip.num_cols());
             let (_, cv0, obj0) = eval(&x0)?;
             x0[theta] = cv0.clamp(floor, eta_hi);
-            let mut best = need
-                .is_none_or(|e| cv0 >= e - TOL)
-                .then(|| (obj0, x0.clone()));
+            let mut best = need.is_none_or(|e| cv0 >= e).then(|| (obj0, x0.clone()));
             let mut bound = f64::INFINITY;
             let (mut nodes, mut failed, mut iters) = (0u64, 0u64, 0u64);
             let mut status = MipStatus::Optimal;
@@ -1182,7 +1199,16 @@ pub fn solve_cvar_selection(
                         status = MipStatus::Infeasible;
                         break;
                     }
-                    MipStatus::Infeasible => break,
+                    MipStatus::Infeasible => {
+                        if !bound.is_finite() {
+                            if let Some((inc, _)) = &best {
+                                bound = *inc;
+                            } else {
+                                status = MipStatus::Infeasible;
+                            }
+                        }
+                        break;
+                    }
                     MipStatus::Unbounded => {
                         return Err(MineplanningError::InvalidInput(
                             "the CVaR master MIP is unbounded; scenario values must be finite"
@@ -1226,7 +1252,11 @@ pub fn solve_cvar_selection(
                 cuts.push(q);
             }
             let inc = best.as_ref().map(|b| b.0);
-            let bound = inc.map_or(bound, |i| bound.max(i));
+            let bound = if status == MipStatus::Infeasible {
+                0.0
+            } else {
+                inc.map_or(bound, |i| bound.max(i))
+            };
             let report = mip_report_from_gap(status, inc, bound, nodes, failed, iters, 0.0);
             (report, best.map(|b| b.1))
         }
@@ -1309,6 +1339,25 @@ pub fn solve_cvar_selection(
     selected_designs.sort_unstable();
     let expected_value = scenario_values.iter().sum::<f64>() / sf;
     let cvar = lower_tail_cvar(&scenario_values, alpha)?;
+    if report.incumbent.is_none() {
+        let obj = lambda_ev * expected_value + (1.0 - lambda_ev) * cvar;
+        report.incumbent = Some(obj);
+        if report.bound.is_finite() {
+            report.bound = report.bound.max(obj);
+            report.gap_abs = (report.bound - obj).max(0.0);
+            report.gap_rel = report.gap_abs / report.bound.abs().max(1e-12);
+        } else {
+            report.gap_abs = f64::INFINITY;
+            report.gap_rel = f64::INFINITY;
+        }
+    }
+    if report.gap_rel.is_nan() {
+        report.gap_rel = if report.status == MipStatus::Infeasible {
+            0.0
+        } else {
+            f64::INFINITY
+        };
+    }
 
     let mut selected_ids: Vec<u32> = (0..n).filter(|&m| chosen[m]).map(|m| p.ids[m]).collect();
     selected_ids.sort_unstable();
