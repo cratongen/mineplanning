@@ -15,7 +15,11 @@ pub use pushbacks::{
     evaluate_phase_reserves, select_pushbacks,
 };
 pub use reserves::{PitReserves, evaluate_pit_reserves};
-pub use risk::{RealisationPits, SetRiskProfile, evaluate_set_risk, solve_realisation_pits};
+pub use risk::{
+    DEFAULT_TAIL, DownsideRisk, FrontierOptions, FrontierPit, PitRiskFrontier, RealisationPits,
+    SetRiskProfile, default_risk_aversions, downside_risk, evaluate_set_risk,
+    evaluate_set_risk_with, pit_risk_frontier, solve_realisation_pits,
+};
 pub use shells::{
     DEFAULT_REVENUE_FACTORS, NestedShellsResult, default_revenue_factors, solve_nested_shells,
     solve_nested_shells_expected,

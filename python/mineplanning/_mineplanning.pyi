@@ -378,6 +378,29 @@ class RealisationPits:
     @staticmethod
     def from_json(json_str: str) -> RealisationPits: ...
 
+class PitRiskFrontier:
+    @property
+    def probabilities(self) -> NDArray[np.float64]: ...
+    @property
+    def target(self) -> float | None: ...
+    @property
+    def alpha(self) -> float: ...
+    @property
+    def solves(self) -> int: ...
+    @property
+    def pits(self) -> tuple[PitResult, ...]: ...
+    @property
+    def masks(self) -> NDArray[np.bool_]: ...
+    @property
+    def realisation_values(self) -> NDArray[np.float64]: ...
+    @property
+    def scenario_weights(self) -> NDArray[np.float64]: ...
+    def __len__(self) -> int: ...
+    def to_table(self) -> Table: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json_str: str) -> PitRiskFrontier: ...
+
 def pseudoflow_max_closure(
     graph: PrecedenceGraph,
     weights: NDArray[np.float64],
@@ -428,7 +451,25 @@ def shell_risk_profile(
     revenue_factor: float = 1.0,
     probabilities: NDArray[np.float64] | Sequence[float] | None = None,
     quantiles: Sequence[float] | NDArray[np.float64] = (0.1, 0.5, 0.9),
+    target: float | None = None,
+    alpha: float = 0.1,
 ) -> tuple[Table, Table]: ...
+def pit_risk_frontier(
+    model: Any,
+    graph: PrecedenceGraph,
+    econ: EconomicModel,
+    density: NDArray[np.float64] | str = "density",
+    grades: Mapping[str, NDArray[np.float64]] | None = None,
+    *,
+    target: float | None = None,
+    alpha: float = 0.1,
+    risk_aversions: Sequence[float] | NDArray[np.float64] | None = None,
+    max_iterations: int = 20,
+    warm_start: bool = True,
+    revenue_factor: float = 1.0,
+    rule: Literal["race", "highest_label", "lowest_label"] = "race",
+    probabilities: NDArray[np.float64] | Sequence[float] | None = None,
+) -> PitRiskFrontier: ...
 def _evaluate_economics(
     grid_args: tuple[Any, ...],
     econ: EconomicModel,
@@ -526,7 +567,25 @@ def _shell_risk_profile(
     quantiles: NDArray[np.float64],
     revenue_factor: float = 1.0,
     probabilities: NDArray[np.float64] | None = None,
+    target: float | None = None,
+    alpha: float = 0.1,
 ) -> tuple[Table, Table]: ...
+def _pit_risk_frontier(
+    grid_args: tuple[Any, ...],
+    graph: PrecedenceGraph,
+    econ: EconomicModel,
+    density: NDArray[np.float64],
+    grades: Mapping[str, NDArray[np.float64]],
+    n_scenarios: int,
+    target: float | None = None,
+    alpha: float = 0.1,
+    risk_aversions: Sequence[float] | None = None,
+    max_iterations: int = 20,
+    warm_start: bool = True,
+    revenue_factor: float = 1.0,
+    rule: Literal["race", "highest_label", "lowest_label"] = "race",
+    probabilities: NDArray[np.float64] | None = None,
+) -> PitRiskFrontier: ...
 
 class PushbackRules:
     def __init__(

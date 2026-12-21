@@ -587,13 +587,17 @@ def shell_risk_profile(
     revenue_factor: float = 1.0,
     probabilities: Any = None,
     quantiles: Any = (0.1, 0.5, 0.9),
+    target: float | None = None,
+    alpha: float = 0.1,
 ) -> tuple[Table, Table]:
-    """Total each block set in every realisation and summarise the spread.
+    """Total each block set in every realisation and summarise the spread and the downside.
 
     Each realisation routes every block to its best destination with its own attributes.
     The mean of a set's totals over the realisations equals its total on the
     expected-value block weights of :func:`evaluate_economics`, so the mean value of a
-    shell is the value an expected-value plan gives it.
+    shell is the value an expected-value plan gives it. The summary also measures the
+    downside of each set's value: its semi-deviation below a target, its lower-tail CVaR
+    and its coefficient of variation.
 
     Parameters
     ----------
@@ -614,6 +618,11 @@ def shell_risk_profile(
         Strictly increasing levels in ``[0, 1]``. The quantile at level ``q`` is the
         smallest total whose cumulative realisation probability reaches ``q`` (NumPy's
         ``inverted_cdf`` method when the realisations are equally likely).
+    target
+        Value ``T`` below which a realisation counts as a shortfall, in currency. ``None``
+        (default) measures each set against its own mean value.
+    alpha
+        Tail share of the CVaR, in ``(0, 1]``.
 
     Returns
     -------
@@ -623,15 +632,21 @@ def shell_risk_profile(
         ``contained_metal``, ``recovered_metal`` and ``value`` the columns
         ``<total>_mean`` (probability-weighted), ``<total>_min``, ``<total>_max`` and
         one ``<total>_p<percent>`` per quantile, for example ``value_p10``. Minimum,
-        maximum and quantiles skip realisations of zero probability.
+        maximum and quantiles skip realisations of zero probability. Four more columns
+        measure the downside of the value ``V_s``: ``value_target`` (``T``),
+        ``value_semi_deviation`` (``sqrt(sum_s p_s max(0, T - V_s)^2)``), ``value_cvar``
+        (the mean value over the worst ``alpha`` share of the probability, the realisation
+        that crosses ``alpha`` counted for the part below it) and ``value_cv`` (standard
+        deviation over mean, NaN at a mean of 0).
         ``by_realisation`` has one row per set and realisation: ``set``,
         ``realisation``, ``probability`` and the five totals.
 
     Raises
     ------
     InvalidInput
-        On a set that is not boolean or has the wrong length, bad quantiles, or the
-        errors of :func:`solve_realisation_pits`.
+        On a set that is not boolean or has the wrong length, bad quantiles, a target that
+        is not finite, ``alpha`` outside ``(0, 1]``, or the errors of
+        :func:`solve_realisation_pits`.
 
     Examples
     --------
@@ -663,6 +678,138 @@ def shell_risk_profile(
         n_s or 1,
         qs,
         revenue_factor=float(revenue_factor),
+        probabilities=probs,
+        target=None if target is None else float(target),
+        alpha=float(alpha),
+    )
+
+
+def pit_risk_frontier(
+    model: Any,
+    graph: _ext.PrecedenceGraph,
+    econ: _ext.EconomicModel,
+    density: Any = "density",
+    grades: Mapping[str, Any] | None = None,
+    *,
+    target: float | None = None,
+    alpha: float = 0.1,
+    risk_aversions: Any = None,
+    max_iterations: int = 20,
+    warm_start: bool = True,
+    revenue_factor: float = 1.0,
+    rule: str = "race",
+    probabilities: Any = None,
+) -> _ext.PitRiskFrontier:
+    """Pits that trade expected value against downside risk over grade realisations.
+
+    The risk of a pit is the semi-deviation of its value below a target ``T``,
+    ``SD = sqrt(sum_s p_s max(0, T - V_s)^2)``, with ``V_s`` the value of the pit in
+    realisation ``s``. The method follows Deutsch, Deutsch and Deutsch (AusIMM Strategic
+    Mine Planning 2026 proceedings, p343 to p345): relax the shortfall of each realisation
+    into a multiplier, and solve the weighted ultimate pit again and again.
+
+    A risk aversion ``kappa`` sets the relaxed objective ``F = EV - kappa * SD``, which is
+    concave in the ``V_s``. Its gradient at a point is one weight per realisation,
+    ``w_s = p_s + mu_s``, where the multiplier ``mu_s >= 0`` grows with the shortfall of
+    realisation ``s``. When ``T`` is the pit's own mean the target moves with the pit, and
+    every weight loses the same share of ``p_s``, so a weight can turn negative.
+    Warm-started pseudoflow returns the smallest maximum closure of the block weights
+    ``sum_s w_s v_{b,s}``, and that solve also bounds ``F`` from above over every closure.
+
+    The sweep starts at the expected-value pit and walks ``risk_aversions`` upward. At each
+    ``kappa`` it starts from the best pit solved so far and takes Frank-Wolfe steps: solve
+    at the gradient of the current point, then move the point toward the values of the new
+    pit. A first solve that returns the starting pit proves that it maximizes ``F``, and
+    the sweep moves on. The sweep ends at a ``kappa`` whose best pit has no semi-deviation.
+    Every solved pit is valued in every realisation, and so is the empty pit.
+
+    The result holds the pits with the largest ``F`` among the solved ones for some
+    ``kappa >= 0``. A pit between two of them that maximizes ``F`` for no ``kappa`` is not
+    returned, even when no pit beats it on both criteria (the gap problem of p345).
+
+    Parameters
+    ----------
+    model, graph, econ, density, grades
+        As in :func:`solve_realisation_pits`. Build ``graph`` for every block: a graph of
+        ``seeds`` can miss a block whose weighted value turns positive, and the solver
+        then raises ``InvalidInput``.
+    target
+        Value ``T`` below which a realisation counts as a shortfall, in currency. ``None``
+        (default) measures each pit against its own expected value; the frontier then
+        ends at the empty pit, which has no value and no risk.
+    alpha
+        Tail share of the reported CVaR, in ``(0, 1]``.
+    risk_aversions
+        Strictly increasing ``kappa > 0`` to sweep. ``None`` (default) uses 33 values from
+        0.01 to 100, eight per decade.
+    max_iterations
+        Most solves at one ``kappa``.
+    warm_start
+        Carry the pseudoflow forest from one solve to the next. The pits are the same
+        with ``False``.
+    revenue_factor, rule, probabilities
+        As in :func:`solve_realisation_pits`.
+
+    Returns
+    -------
+    PitRiskFrontier
+        ``pits`` by descending expected value, the first one the expected-value pit of
+        :func:`solve_ultimate_pit`; ``masks``, ``realisation_values`` and
+        ``scenario_weights`` with one row per pit; and ``to_table()`` with the columns
+        ``point``, ``risk_aversion``, ``blocks``, ``total_tonnes``, ``ore_tonnes``,
+        ``waste_tonnes``, ``strip_ratio``, ``expected_value``, ``target``,
+        ``semi_deviation``, ``cvar``, ``cv`` and ``lagrangian_gap``. Tonnes are on the
+        expected-value block weights. ``risk_aversion`` is the break-even ``kappa`` against
+        the pit before: the expected value given up per unit of semi-deviation removed.
+        No pit with at most a row's semi-deviation has an expected value higher by more
+        than its ``lagrangian_gap``; at 0 no pit has both more expected value and less
+        semi-deviation.
+
+    Raises
+    ------
+    InvalidInput
+        On a target that is not finite, ``alpha`` outside ``(0, 1]``, risk aversions that
+        are not positive and increasing, ``max_iterations`` below 1, or the errors of
+        :func:`solve_realisation_pits`.
+    MemoryLimitExceeded
+        When one value per block and realisation does not fit in 70% of the available RAM.
+
+    Notes
+    -----
+    Run time and memory on large models: not measured.
+
+    Examples
+    --------
+    >>> front = mp.pit_risk_frontier(model, graph, econ, grades={"cu": cu_sims})  # doctest: +SKIP
+    >>> front.to_table()["semi_deviation"]  # doctest: +SKIP
+    """
+    grid, rho, cols, n_s, probs = _model_scenario_inputs(
+        model, econ, density, grades, probabilities, "pit_risk_frontier"
+    )
+    if isinstance(max_iterations, bool) or not isinstance(max_iterations, (int, np.integer)):
+        raise InvalidInput(f"max_iterations must be an integer; got {max_iterations!r}")
+    if max_iterations < 1:
+        raise InvalidInput(f"max_iterations must be at least 1; got {max_iterations}")
+    ladder = None
+    if risk_aversions is not None:
+        ladder = floats(np.atleast_1d(np.asarray(risk_aversions)), "risk_aversions")
+        if ladder.ndim != 1:
+            raise InvalidInput(f"risk_aversions must be 1D; got shape {ladder.shape}")
+        ladder = ladder.tolist()
+    return _ext._pit_risk_frontier(
+        grid,
+        graph,
+        econ,
+        rho,
+        cols,
+        n_s or 1,
+        target=None if target is None else float(target),
+        alpha=float(alpha),
+        risk_aversions=ladder,
+        max_iterations=int(max_iterations),
+        warm_start=bool(warm_start),
+        revenue_factor=float(revenue_factor),
+        rule=rule,
         probabilities=probs,
     )
 

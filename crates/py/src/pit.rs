@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use mineplanning_core::{ColumnValues, ScenarioAttributes, Table};
 use mineplanning_pit::{
-    NestedShellsResult, PitResult, RealisationPits, evaluate_set_risk, solve_nested_shells,
-    solve_nested_shells_expected, solve_realisation_pits, solve_ultimate_pit,
-    solve_ultimate_pit_expected,
+    FrontierOptions, NestedShellsResult, PitResult, PitRiskFrontier, RealisationPits,
+    evaluate_set_risk_with, pit_risk_frontier, solve_nested_shells, solve_nested_shells_expected,
+    solve_realisation_pits, solve_ultimate_pit, solve_ultimate_pit_expected,
 };
 use mineplanning_solver::{SelectionRule, SolveRecord, solve_max_closure};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
@@ -333,6 +333,128 @@ impl PyRealisationPits {
     }
 }
 
+/// Pits that trade expected value against semi-deviation below a target, from
+/// `pit_risk_frontier`.
+///
+/// `pits[k]` is a `PitResult` with its totals on the expected-value block weights, by
+/// descending expected value; `pits[0]` is the expected-value pit. `to_table()` holds the
+/// expected value, target, semi-deviation, CVaR and coefficient of variation of each pit, its
+/// break-even `risk_aversion` against the pit before, and its `lagrangian_gap`.
+#[pyclass(
+    module = "mineplanning",
+    name = "PitRiskFrontier",
+    frozen,
+    eq,
+    skip_from_py_object
+)]
+#[derive(Clone, PartialEq)]
+pub struct PyPitRiskFrontier {
+    pub(crate) inner: PitRiskFrontier,
+}
+
+impl PyPitRiskFrontier {
+    fn rows<'py, T: numpy::Element + Clone>(
+        &self,
+        py: Python<'py>,
+        row: impl Fn(&mineplanning_pit::FrontierPit) -> &[T],
+    ) -> PyResult<Bound<'py, PyArray2<T>>> {
+        let points = &self.inner.points;
+        let flat: Vec<T> = points.iter().flat_map(|p| row(p).to_vec()).collect();
+        let width = flat.len() / points.len();
+        let array = PyArray1::from_vec(py, flat).reshape([points.len(), width])?;
+        array.getattr("flags")?.setattr("writeable", false)?;
+        Ok(array)
+    }
+}
+
+#[pymethods]
+impl PyPitRiskFrontier {
+    #[getter]
+    fn probabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        frozen(py, self.inner.probabilities.clone())
+    }
+
+    /// The target of the semi-deviation, or None when each pit is measured against its own
+    /// expected value.
+    #[getter]
+    fn target(&self) -> Option<f64> {
+        self.inner.target
+    }
+
+    /// Tail share of the CVaR.
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.alpha
+    }
+
+    /// Maximum closures solved, the expected-value pit included.
+    #[getter]
+    fn solves(&self) -> usize {
+        self.inner.solves
+    }
+
+    #[getter]
+    fn pits<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let items: Vec<PyPitResult> = self
+            .inner
+            .points
+            .iter()
+            .map(|p| PyPitResult {
+                inner: p.pit.clone(),
+            })
+            .collect();
+        PyTuple::new(py, items)
+    }
+
+    /// One boolean row per pit, shape `(K, N)`.
+    #[getter]
+    fn masks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<bool>>> {
+        self.rows(py, |p| &p.pit.mask)
+    }
+
+    /// The value of each pit in each realisation, shape `(K, S)`.
+    #[getter]
+    fn realisation_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        self.rows(py, |p| &p.realisation_values)
+    }
+
+    /// The realisation weights `w` of the solve that returned each pit, shape `(K, S)`: pit
+    /// `k` is the smallest maximum closure of the block weights `values @ w[k]`, with
+    /// `values` the `(N, S)` block values. All 0 for the empty pit.
+    #[getter]
+    fn scenario_weights<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        self.rows(py, |p| &p.scenario_weights)
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.points.len()
+    }
+
+    fn to_table<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        table_to_py(py, self.inner.to_table())
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        self.inner.to_json().map_err(to_py)
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Self> {
+        PitRiskFrontier::from_json(json_str)
+            .map(|inner| Self { inner })
+            .map_err(to_py)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PitRiskFrontier({} pits over {} realisations, {} solves)",
+            self.inner.points.len(),
+            self.inner.probabilities.len(),
+            self.inner.solves
+        )
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (graph, weights, *, rule = "race"))]
 fn _pseudoflow_max_closure<'py>(
@@ -471,7 +593,52 @@ fn _solve_realisation_pits(
 }
 
 #[pyfunction]
-#[pyo3(signature = (grid_args, econ, density, grades, sets, n_scenarios, quantiles, revenue_factor = 1.0, probabilities = None))]
+#[pyo3(signature = (grid_args, graph, econ, density, grades, n_scenarios, target = None, alpha = 0.1, risk_aversions = None, max_iterations = 20, warm_start = true, revenue_factor = 1.0, rule = "race", probabilities = None))]
+fn _pit_risk_frontier(
+    py: Python,
+    grid_args: GridArgs,
+    graph: PyRef<PyPrecedenceGraph>,
+    econ: PyRef<PyEconomicModel>,
+    density: PyReadonlyArray1<f64>,
+    grades: BTreeMap<String, PyReadonlyArray1<f64>>,
+    n_scenarios: usize,
+    target: Option<f64>,
+    alpha: f64,
+    risk_aversions: Option<Vec<f64>>,
+    max_iterations: usize,
+    warm_start: bool,
+    revenue_factor: f64,
+    rule: &str,
+    probabilities: Option<PyReadonlyArray1<f64>>,
+) -> PyResult<PyPitRiskFrontier> {
+    let grid = grid(grid_args)?;
+    let sel = SelectionRule::parse(rule).map_err(to_py)?;
+    let owned = owned_grades(&grades)?;
+    let attrs = ScenarioAttributes {
+        density: density.as_slice()?,
+        grades: &owned,
+        n_scenarios,
+        probabilities: match &probabilities {
+            Some(p) => Some(p.as_slice()?),
+            None => None,
+        },
+    };
+    let options = FrontierOptions {
+        target,
+        alpha,
+        risk_aversions,
+        max_iterations,
+        warm_start,
+    };
+    let (g, model) = (&graph.inner, &econ.inner);
+    let inner = py
+        .detach(|| pit_risk_frontier(&grid, g, model, &attrs, revenue_factor, sel, &options))
+        .map_err(to_py)?;
+    Ok(PyPitRiskFrontier { inner })
+}
+
+#[pyfunction]
+#[pyo3(signature = (grid_args, econ, density, grades, sets, n_scenarios, quantiles, revenue_factor = 1.0, probabilities = None, target = None, alpha = 0.1))]
 fn _shell_risk_profile<'py>(
     py: Python<'py>,
     grid_args: GridArgs,
@@ -483,6 +650,8 @@ fn _shell_risk_profile<'py>(
     quantiles: PyReadonlyArray1<f64>,
     revenue_factor: f64,
     probabilities: Option<PyReadonlyArray1<f64>>,
+    target: Option<f64>,
+    alpha: f64,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let grid = grid(grid_args)?;
     let owned = owned_grades(&grades)?;
@@ -511,7 +680,18 @@ fn _shell_risk_profile<'py>(
     let qs = quantiles.as_slice()?;
     let model = &econ.inner;
     let res = py
-        .detach(|| evaluate_set_risk(&grid, model, &attrs, &rows, revenue_factor, qs))
+        .detach(|| {
+            evaluate_set_risk_with(
+                &grid,
+                model,
+                &attrs,
+                &rows,
+                revenue_factor,
+                qs,
+                target,
+                alpha,
+            )
+        })
         .map_err(to_py)?;
     PyTuple::new(
         py,
@@ -527,6 +707,8 @@ pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyRealisationPits>()?;
     m.add_function(wrap_pyfunction!(_solve_realisation_pits, m)?)?;
     m.add_function(wrap_pyfunction!(_shell_risk_profile, m)?)?;
+    m.add_class::<PyPitRiskFrontier>()?;
+    m.add_function(wrap_pyfunction!(_pit_risk_frontier, m)?)?;
     m.add_class::<PyPitResult>()?;
     m.add_class::<PyNestedShellsResult>()?;
     m.add_function(wrap_pyfunction!(_pseudoflow_max_closure, m)?)?;
