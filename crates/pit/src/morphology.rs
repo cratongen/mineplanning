@@ -75,12 +75,32 @@ pub fn open(mask: &[bool], nx: usize, ny: usize, disc: &[(i32, i32)]) -> Vec<boo
     dilate(&erode(mask, nx, ny, disc), nx, ny, disc)
 }
 
-fn find(parent: &mut [usize], mut a: usize) -> usize {
-    while parent[a] != a {
-        parent[a] = parent[parent[a]];
-        a = parent[a];
+/// Disjoint-set union with path halving, keeping the smallest index as representative.
+pub(crate) struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    pub(crate) fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
     }
-    a
+
+    pub(crate) fn find(&mut self, mut a: usize) -> usize {
+        while self.parent[a] != a {
+            self.parent[a] = self.parent[self.parent[a]];
+            a = self.parent[a];
+        }
+        a
+    }
+
+    pub(crate) fn union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb {
+            self.parent[ra.max(rb)] = ra.min(rb);
+        }
+    }
 }
 
 /// Exact per-bench minimum-width selection by branch and bound.
@@ -112,21 +132,12 @@ pub fn min_width_mip(
         disc.iter().filter_map(move |&d| shifted(ix, iy, d, nx, ny))
     };
     // Group cells that share an active-able disc; groups do not interact.
-    let mut parent: Vec<usize> = (0..cells).collect();
-    for c in 0..cells {
-        if centres[c] {
-            for s in disc_cells(c) {
-                let (a, b) = (find(&mut parent, c), find(&mut parent, s));
-                if a != b {
-                    parent[a.max(b)] = a.min(b);
-                }
-            }
-        }
-    }
+    let mut uf = UnionFind::new(cells);
     let mut covered = vec![false; cells];
     for c in 0..cells {
         if centres[c] {
             for s in disc_cells(c) {
+                uf.union(c, s);
                 covered[s] = true;
             }
         }
@@ -134,8 +145,7 @@ pub fn min_width_mip(
     let mut groups: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
     for c in 0..cells {
         if covered[c] {
-            let root = find(&mut parent, c);
-            groups.entry(root).or_default().push(c);
+            groups.entry(uf.find(c)).or_default().push(c);
         }
     }
     let solver = BranchAndBoundSolver::new(*settings);

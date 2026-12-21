@@ -13,11 +13,15 @@ pub mod slope_table;
 pub mod table;
 
 pub use economics::{
-    BlockValuation, Destination, DestinationKind, EconomicModel, ScenarioAttributes,
-    evaluate_economics, evaluate_expected_economics, evaluate_subblock_economics,
+    BlockValuation, Destination, DestinationKind, EconomicModel, ScenarioAttributes, check_density,
+    check_probabilities, evaluate_economics, evaluate_expected_economics,
+    evaluate_realisation_economics, evaluate_subblock_economics, is_air_density,
 };
-pub use error::{MineplanningError, Severity, ValidationFinding, ValidationReport};
+pub use error::{
+    MineplanningError, Severity, ValidationFinding, ValidationReport, from_json_str, to_json_string,
+};
 pub use grid::{BlockGrid, Layout, SubBlocks};
 pub use memory::{MemoryBudget, NeumaierSum};
+pub use rng::{splitmix64_mix, splitmix64_unit};
 pub use slope_table::{AzimuthInterp, SlopeSectorRow, SlopeSectorTable};
 pub use table::{Column, ColumnValues, Table};

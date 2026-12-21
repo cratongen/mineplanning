@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use mineplanning_core::{
-    Column, ColumnValues, DestinationKind, EconomicModel, MineplanningError, Table,
+    Column, DestinationKind, EconomicModel, MineplanningError, Table, from_json_str, to_json_string,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -54,74 +54,28 @@ impl StopeCandidatePool {
         } else {
             self.viable_candidates()
         };
-        let n = rows.len();
-        let mut id = Vec::with_capacity(n);
-        let mut level = Vec::with_capacity(n);
-        let mut u_start_idx = Vec::with_capacity(n);
-        let mut u_end_idx = Vec::with_capacity(n);
-        let mut designed_tonnes = Vec::with_capacity(n);
-        let mut skin_tonnes = Vec::with_capacity(n);
-        let mut diluted_tonnes = Vec::with_capacity(n);
-        let mut designed_metal = Vec::with_capacity(n);
-        let mut skin_metal = Vec::with_capacity(n);
-        let mut diluted_metal = Vec::with_capacity(n);
-        let mut diluted_grade = Vec::with_capacity(n);
-        let mut value = Vec::with_capacity(n);
-        let mut lattice_bound_loss = Vec::with_capacity(n);
-        let mut is_viable = Vec::with_capacity(n);
-
-        for c in rows {
-            id.push(c.id as i32);
-            level.push(c.level);
-            u_start_idx.push(c.u_start_idx as i32);
-            u_end_idx.push(c.u_end_idx as i32);
-            designed_tonnes.push(c.designed_tonnes);
-            skin_tonnes.push(c.skin_tonnes);
-            diluted_tonnes.push(c.diluted_tonnes);
-            designed_metal.push(c.designed_metal);
-            skin_metal.push(c.skin_metal);
-            diluted_metal.push(c.diluted_metal);
-            diluted_grade.push(c.diluted_grade);
-            value.push(c.value);
-            lattice_bound_loss.push(c.lattice_bound_loss);
-            is_viable.push(c.is_viable());
-        }
-
-        let f64_col = |name: &str, values: Vec<f64>, unit: Option<&str>| Column {
-            name: name.to_string(),
-            unit: unit.map(str::to_string),
-            values: ColumnValues::F64(values),
-        };
-        let i32_col = |name: &str, values: Vec<i32>| Column {
-            name: name.to_string(),
-            unit: None,
-            values: ColumnValues::I32(values),
-        };
-
-        Table {
-            columns: vec![
-                i32_col("id", id),
-                i32_col("level", level),
-                i32_col("u_start_idx", u_start_idx),
-                i32_col("u_end_idx", u_end_idx),
-                f64_col("designed_tonnes", designed_tonnes, Some("t")),
-                f64_col("skin_tonnes", skin_tonnes, Some("t")),
-                f64_col("diluted_tonnes", diluted_tonnes, Some("t")),
-                f64_col("designed_metal", designed_metal, Some("t")),
-                f64_col("skin_metal", skin_metal, Some("t")),
-                f64_col("diluted_metal", diluted_metal, Some("t")),
-                f64_col("diluted_grade", diluted_grade, None),
-                f64_col("value", value, Some("currency")),
-                f64_col("lattice_bound_loss", lattice_bound_loss, Some("currency")),
-                Column {
-                    name: "is_viable".into(),
-                    unit: None,
-                    values: ColumnValues::Bool(is_viable),
-                },
-            ],
-            crs: None,
-            length_unit: None,
-        }
+        let i = |g: fn(&StopeCandidate) -> i32| rows.iter().map(|c| g(c)).collect::<Vec<i32>>();
+        let f = |g: fn(&StopeCandidate) -> f64| rows.iter().map(|c| g(c)).collect::<Vec<f64>>();
+        Table::new(vec![
+            Column::i32("id", i(|c| c.id as i32)),
+            Column::i32("level", i(|c| c.level)),
+            Column::i32("u_start_idx", i(|c| c.u_start_idx as i32)),
+            Column::i32("u_end_idx", i(|c| c.u_end_idx as i32)),
+            Column::f64("designed_tonnes", Some("t"), f(|c| c.designed_tonnes)),
+            Column::f64("skin_tonnes", Some("t"), f(|c| c.skin_tonnes)),
+            Column::f64("diluted_tonnes", Some("t"), f(|c| c.diluted_tonnes)),
+            Column::f64("designed_metal", Some("t"), f(|c| c.designed_metal)),
+            Column::f64("skin_metal", Some("t"), f(|c| c.skin_metal)),
+            Column::f64("diluted_metal", Some("t"), f(|c| c.diluted_metal)),
+            Column::f64("diluted_grade", None, f(|c| c.diluted_grade)),
+            Column::f64("value", Some("currency"), f(|c| c.value)),
+            Column::f64(
+                "lattice_bound_loss",
+                Some("currency"),
+                f(|c| c.lattice_bound_loss),
+            ),
+            Column::bool("is_viable", rows.iter().map(|c| c.is_viable()).collect()),
+        ])
     }
 
     /// Count of rejected candidates per rejection reason code, ordered deterministically.
@@ -161,13 +115,11 @@ impl StopeCandidatePool {
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not a StopeCandidatePool JSON: {e}"))
-        })
+        from_json_str(text, "StopeCandidatePool")
     }
 }
 
@@ -211,6 +163,44 @@ pub(crate) struct EconParams {
     /// Mining cost per tonne of a blasted stope sent to waste: that of the waste destination,
     /// or of the mill when the model has no waste destination.
     pub(crate) c_waste: f64,
+}
+
+impl EconParams {
+    /// Gross value before deducting fixed stope development cost.
+    pub(crate) fn gross_value(&self, rules: &StopeRules, tonnes: f64, metal: f64) -> f64 {
+        match rules.objective {
+            ObjectiveMode::TotalSubjectToCutoff => metal * self.p_net - tonnes * self.c_stope,
+            ObjectiveMode::NetAboveCutoff => (metal - rules.cutoff_grade * tonnes) * self.p_net,
+        }
+    }
+
+    /// Net stope value after deducting `rules.stope_development_cost`.
+    pub(crate) fn stope_value(&self, rules: &StopeRules, tonnes: f64, metal: f64) -> f64 {
+        self.gross_value(rules, tonnes, metal) - rules.stope_development_cost
+    }
+}
+
+/// Validates one block's `(density, grade)` pair. Returns `Ok(true)` for a rock block
+/// (`rho > 0`), `Ok(false)` for air (`rho == 0` or `NaN`), and `Err` otherwise.
+pub(crate) fn check_rock_block(
+    rho: f64,
+    g: f64,
+    ctx: impl std::fmt::Display,
+) -> Result<bool, MineplanningError> {
+    if rho < 0.0 || rho.is_infinite() {
+        return Err(MineplanningError::InvalidInput(format!(
+            "density at {ctx} must be finite and >= 0 (NaN marks air)"
+        )));
+    }
+    if !(rho > 0.0) {
+        return Ok(false);
+    }
+    if !(g.is_finite() && g >= 0.0) {
+        return Err(MineplanningError::InvalidInput(format!(
+            "grade at rock {ctx} must be finite and >= 0"
+        )));
+    }
+    Ok(true)
 }
 
 pub(crate) fn extract_econ_params(
@@ -329,27 +319,7 @@ pub fn generate_stope_candidates(
     }
 
     for i in 0..n {
-        let rho = density[i];
-        if !rho.is_finite() && !rho.is_nan() {
-            return Err(MineplanningError::InvalidInput(format!(
-                "density[{i}] is not finite"
-            )));
-        }
-        if rho < 0.0 {
-            return Err(MineplanningError::InvalidInput(format!(
-                "density[{i}] is negative"
-            )));
-        }
-        if rho == 0.0 || rho.is_nan() {
-            continue;
-        }
-        let g = grade[i];
-        if !g.is_finite() || g < 0.0 {
-            return Err(MineplanningError::InvalidInput(format!(
-                "grade {} at block {i} must be finite and >= 0 on a rock block",
-                rules.grade_attr
-            )));
-        }
+        check_rock_block(density[i], grade[i], format_args!("block {i}"))?;
     }
 
     let econ_params = extract_econ_params(econ, &rules.grade_attr)?;
@@ -488,10 +458,7 @@ fn build_section_pair_table(
     // Lattice resolution bound on section k: 2 * max_c |v_{k, c}|.
     let mut max_cell_abs = 0.0_f64;
     for c in eval.core_cells() {
-        let v_c = match rules.objective {
-            ObjectiveMode::TotalSubjectToCutoff => c.metal * econ.p_net - c.tonnes * econ.c_stope,
-            ObjectiveMode::NetAboveCutoff => (c.metal - rules.cutoff_grade * c.tonnes) * econ.p_net,
-        };
+        let v_c = econ.gross_value(rules, c.tonnes, c.metal);
         max_cell_abs = max_cell_abs.max(v_c.abs());
     }
     let section_bound_loss = 2.0 * max_cell_abs;
@@ -655,14 +622,7 @@ fn solve_window(
 
     // The development cost is the same on every wall path of a window, so it shifts the
     // value without changing the path the DP chose.
-    let value = match rules.objective {
-        ObjectiveMode::TotalSubjectToCutoff => {
-            diluted_metal * econ.p_net - diluted_tonnes * econ.c_stope
-        }
-        ObjectiveMode::NetAboveCutoff => {
-            (diluted_metal - rules.cutoff_grade * diluted_tonnes) * econ.p_net
-        }
-    } - rules.stope_development_cost;
+    let value = econ.stope_value(rules, diluted_tonnes, diluted_metal);
 
     // Multi-reason rejection checks (no short-circuiting).
     let mut reject_reasons = Vec::new();

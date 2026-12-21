@@ -11,13 +11,12 @@ use mineplanning_core::MineplanningError;
 use serde::{Deserialize, Serialize};
 
 use crate::geom2d::{
-    BoolOp, FillRule, P2, Region, Ring, add, boolean, cross, dist, dot, region_area, scale, sub,
-    union_all,
+    BoolOp, FillRule, P2, Region, Ring, add, bbox_contains, bbox_of_pts, bbox_overlaps, boolean,
+    clip_linear, clip_to_convex, cross, dist, dot, line_hit, region_area, scale, sub, union_all,
 };
-
-fn invalid(msg: impl Into<String>) -> MineplanningError {
-    MineplanningError::InvalidInput(msg.into())
-}
+use crate::util::{
+    UnionFind, check_finite, cross3, dot3, invalid, solver_err, sub3, trace_boundary_loops,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Topography {
@@ -55,14 +54,7 @@ impl Facet {
         let (dz1, dz2) = (z[1] - z[0], z[2] - z[0]);
         let gx = (dz1 * v[1] - dz2 * u[1]) / d;
         let gy = (u[0] * dz2 - v[0] * dz1) / d;
-        let xs = [p[0][0], p[1][0], p[2][0]];
-        let ys = [p[0][1], p[1][1], p[2][1]];
-        let bb = [
-            xs.iter().copied().fold(f64::INFINITY, f64::min),
-            ys.iter().copied().fold(f64::INFINITY, f64::min),
-            xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-        ];
+        let bb = bbox_of_pts(p).expect("three points have a box");
         Some(Self { p, z, gx, gy, bb })
     }
 
@@ -79,43 +71,6 @@ impl Facet {
     }
 }
 
-/// Keeps the part of convex polygon `poly` where the linear function with values
-/// `f` at its vertices is `>= 0` (Sutherland-Hodgman against one half-plane).
-fn clip_linear(poly: &[P2], f: &[f64]) -> Vec<P2> {
-    let n = poly.len();
-    let mut out = Vec::with_capacity(n + 1);
-    for i in 0..n {
-        let j = (i + 1) % n;
-        let (a, b, fa, fb) = (poly[i], poly[j], f[i], f[j]);
-        if fa >= 0.0 {
-            out.push(a);
-        }
-        if (fa >= 0.0) != (fb >= 0.0) {
-            let t = fa / (fa - fb);
-            out.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
-        }
-    }
-    out
-}
-
-/// Clips a convex polygon to the left of each edge of a counter-clockwise triangle.
-fn clip_to_triangle(poly: &[P2], t: &[P2; 3]) -> Vec<P2> {
-    let mut cur = poly.to_vec();
-    for i in 0..3 {
-        if cur.len() < 3 {
-            return Vec::new();
-        }
-        let (a, b) = (t[i], t[(i + 1) % 3]);
-        let f: Vec<f64> = cur.iter().map(|&q| cross(sub(b, a), sub(q, a))).collect();
-        cur = clip_linear(&cur, &f);
-    }
-    if cur.len() < 3 { Vec::new() } else { cur }
-}
-
-fn overlaps(a: &[f64; 4], b: &[f64; 4]) -> bool {
-    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
-}
-
 impl Topography {
     /// Checks the surface: finite coordinates, valid indices, no vertical facet, and
     /// no two triangles overlapping in plan.
@@ -126,9 +81,10 @@ impl Topography {
         if triangles.is_empty() {
             return Err(invalid("topography needs at least one triangle"));
         }
-        if vertices.iter().flatten().any(|v| !v.is_finite()) {
-            return Err(invalid("topography coordinates must be finite"));
-        }
+        check_finite(
+            vertices.iter().flatten().copied(),
+            "topography coordinates must be finite",
+        )?;
         let nv = vertices.len() as u32;
         if triangles.iter().flatten().any(|&i| i >= nv) {
             return Err(invalid("topography triangles index a missing vertex"));
@@ -179,27 +135,21 @@ impl Topography {
     pub fn ground_at_or_above(&self, z: f64, bbox: Option<[f64; 4]>) -> Region {
         let mut parts: Vec<Ring> = Vec::new();
         for f in self.facets() {
-            if f.zmax() < z || bbox.is_some_and(|b| !overlaps(&b, &f.bb)) {
+            if f.zmax() < z || bbox.is_some_and(|b| !bbox_overlaps(&b, &f.bb)) {
                 continue;
             }
-            let mut poly: Vec<P2> = f.p.to_vec();
-            if let Some(b) = bbox {
-                let rect = [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]];
-                for i in 0..4 {
-                    let (a, c) = (rect[i], rect[(i + 1) % 4]);
-                    let v: Vec<f64> = poly.iter().map(|&q| cross(sub(c, a), sub(q, a))).collect();
-                    poly = clip_linear(&poly, &v);
-                    if poly.len() < 3 {
-                        break;
-                    }
-                }
-                if poly.len() < 3 {
-                    continue;
-                }
+            let mut poly: Vec<P2> = match bbox {
+                Some(b) => clip_to_convex(
+                    &f.p,
+                    &[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]],
+                ),
+                None => f.p.to_vec(),
+            };
+            if poly.len() < 3 {
+                continue;
             }
             if f.zmin() < z {
-                let v: Vec<f64> = poly.iter().map(|&q| f.at(q) - z).collect();
-                poly = clip_linear(&poly, &v);
+                poly = clip_linear(&poly, |q| f.at(q) - z);
             }
             if poly.len() >= 3 {
                 parts.push(poly);
@@ -211,7 +161,7 @@ impl Topography {
     /// Ground elevation at `p`, or `None` outside the surface.
     pub fn height(&self, p: P2) -> Option<f64> {
         for f in self.facets() {
-            if p[0] < f.bb[0] || p[0] > f.bb[2] || p[1] < f.bb[1] || p[1] > f.bb[3] {
+            if !bbox_contains(&f.bb, p) {
                 continue;
             }
             let inside =
@@ -225,19 +175,15 @@ impl Topography {
 
     /// Plan parameters `t` in (0, 1) where segment `a b` crosses a topography edge.
     pub fn crossings(&self, a: P2, b: P2) -> Vec<f64> {
-        let d = sub(b, a);
         let mut ts = Vec::new();
         for f in self.facets() {
             for i in 0..3 {
                 let (p, q) = (f.p[i], f.p[(i + 1) % 3]);
-                let e = sub(q, p);
-                let den = cross(d, e);
-                if den.abs() < 1e-300 {
-                    continue;
-                }
-                let t = cross(sub(p, a), e) / den;
-                let u = cross(sub(p, a), d) / den;
-                if t > 1e-12 && t < 1.0 - 1e-12 && (-1e-12..=1.0 + 1e-12).contains(&u) {
+                if let Some((t, u)) = line_hit(a, b, p, q)
+                    && t > 1e-12
+                    && t < 1.0 - 1e-12
+                    && (-1e-12..=1.0 + 1e-12).contains(&u)
+                {
                     ts.push(t);
                 }
             }
@@ -284,6 +230,24 @@ impl Welder {
         self.coords.push(p);
         self.cells.entry(key).or_default().push(i);
         i
+    }
+}
+
+/// Deduplicates consecutive and wrapping vertex ids into a ring and appends
+/// its fan triangulation to `out` (reversing winding when `flip` is true).
+fn push_fan(ids: impl IntoIterator<Item = u32>, flip: bool, out: &mut Vec<[u32; 3]>) {
+    let mut ring: Vec<u32> = Vec::new();
+    for i in ids {
+        if ring.last() != Some(&i) && ring.first() != Some(&i) {
+            ring.push(i);
+        }
+    }
+    for i in 1..ring.len().saturating_sub(1) {
+        if flip {
+            out.push([ring[0], ring[i + 1], ring[i]]);
+        } else {
+            out.push([ring[0], ring[i], ring[i + 1]]);
+        }
     }
 }
 
@@ -356,15 +320,14 @@ pub fn void_below(
         };
         let up = a2 > 0.0;
         for f in &facets {
-            if !overlaps(&pit.bb, &f.bb) {
+            if !bbox_overlaps(&pit.bb, &f.bb) {
                 continue;
             }
-            let piece = clip_to_triangle(&pit.p, &f.p);
+            let piece = clip_to_convex(&pit.p, &f.p);
             if piece.is_empty() {
                 continue;
             }
-            let below: Vec<f64> = piece.iter().map(|&q| f.at(q) - pit.at(q)).collect();
-            let q = clip_linear(&piece, &below);
+            let q = clip_linear(&piece, |q| f.at(q) - pit.at(q));
             if q.len() < 3 {
                 continue;
             }
@@ -381,35 +344,25 @@ pub fn void_below(
                     .map(|i| cross(sub(q[i], q[0]), sub(q[i + 1], q[0])))
                     .sum::<f64>();
                 if area > 1e-9 * extent.max(1.0) {
-                    return Err(MineplanningError::SolverError {
-                        solver: "pit_surface",
-                        message: "the ground stands above the pit rim inside the pit opening; the walls do not daylight".into(),
-                    });
+                    return Err(solver_err(
+                        "pit_surface",
+                        "the ground stands above the pit rim inside the pit opening; the walls do not daylight",
+                    ));
                 }
                 continue;
             }
-            let lo: Vec<u32> = q
-                .iter()
-                .map(|&p| weld.id([p[0], p[1], pit.at(p)]))
-                .collect();
-            let hi: Vec<u32> = q.iter().map(|&p| weld.id([p[0], p[1], f.at(p)])).collect();
-            for (ids, out, flip) in [(&lo, &mut lower, false), (&hi, &mut upper, true)] {
-                let mut ring: Vec<u32> = Vec::with_capacity(ids.len());
-                for &i in ids.iter() {
-                    if ring.last() != Some(&i) && ring.first() != Some(&i) {
-                        ring.push(i);
-                    }
-                }
-                for i in 1..ring.len().saturating_sub(1) {
-                    // `q` runs counter-clockwise in plan; pit pieces keep the downward
-                    // orientation of their triangle, ground pieces face up.
-                    if flip {
-                        out.push([ring[0], ring[i], ring[i + 1]]);
-                    } else {
-                        out.push([ring[0], ring[i + 1], ring[i]]);
-                    }
-                }
-            }
+            // `q` runs counter-clockwise in plan; pit pieces keep the downward
+            // orientation of their triangle, ground pieces face up.
+            push_fan(
+                q.iter().map(|&p| weld.id([p[0], p[1], pit.at(p)])),
+                true,
+                &mut lower,
+            );
+            push_fan(
+                q.iter().map(|&p| weld.id([p[0], p[1], f.at(p)])),
+                false,
+                &mut upper,
+            );
         }
     }
     for k in &order {
@@ -434,25 +387,12 @@ pub fn void_below(
             }
         }
     }
-    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut daylight = Vec::new();
-    for s in starts {
-        if seen.contains(&s) {
-            continue;
-        }
-        let mut loop_pts = Vec::new();
-        let mut c = s;
-        while seen.insert(c) {
-            loop_pts.push(weld.coords[c as usize]);
-            match next.get(&c) {
-                Some(&n) => c = n,
-                None => break,
-            }
-        }
-        if loop_pts.len() >= 3 {
-            daylight.push(loop_pts);
-        }
-    }
+    let daylight: Vec<Vec<[f64; 3]>> = trace_boundary_loops(&starts, &next, false)
+        .expect("non-strict tracing never fails")
+        .into_iter()
+        .filter(|ids| ids.len() >= 3)
+        .map(|ids| ids.into_iter().map(|c| weld.coords[c as usize]).collect())
+        .collect();
     let n_pit = lower.len();
     lower.extend(upper);
     let mut coords = weld.coords;
@@ -530,7 +470,7 @@ fn wall_below(
         s[1].max(e[1]),
     ];
     for f in facets {
-        if !overlaps(&bb, &f.bb) {
+        if !bbox_overlaps(&bb, &f.bb) {
             continue;
         }
         let (mut lo, mut hi) = (0.0f64, 1.0f64);
@@ -551,29 +491,17 @@ fn wall_below(
             continue;
         }
         let (g0, g1) = (f.at(s), f.at(e));
-        let mut poly = hull.clone();
-        for side in 0..3 {
-            let vals: Vec<f64> = poly
-                .iter()
-                .map(|q| match side {
-                    0 => q[0] - lo,
-                    1 => hi - q[0],
-                    _ => g0 + q[0] * (g1 - g0) - q[1],
-                })
-                .collect();
-            poly = clip_linear(&poly, &vals);
-        }
-        let mut ring: Vec<u32> = Vec::with_capacity(poly.len());
-        for q in &poly {
-            let xy = add(s, scale(d, q[0]));
-            let id = weld.id([xy[0], xy[1], q[1]]);
-            if ring.last() != Some(&id) && ring.first() != Some(&id) {
-                ring.push(id);
-            }
-        }
-        for k in 1..ring.len().saturating_sub(1) {
-            out.push([ring[0], ring[k], ring[k + 1]]);
-        }
+        let poly = clip_linear(&hull, |q| q[0] - lo);
+        let poly = clip_linear(&poly, |q| hi - q[0]);
+        let poly = clip_linear(&poly, |q| g0 + q[0] * (g1 - g0) - q[1]);
+        push_fan(
+            poly.iter().map(|q| {
+                let xy = add(s, scale(d, q[0]));
+                weld.id([xy[0], xy[1], q[1]])
+            }),
+            false,
+            out,
+        );
     }
 }
 
@@ -599,15 +527,6 @@ pub(crate) fn split_pinches(coords: &mut Vec<[f64; 3]>, tris: &mut [[u32; 3]]) {
     keys.sort_unstable();
     // Partner half-edge of every half-edge (usize::MAX: none).
     let mut partner = vec![usize::MAX; 3 * tris.len()];
-    let sub3 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    let cross3 = |a: [f64; 3], b: [f64; 3]| {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    };
-    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     for key in keys {
         let hs = &by_edge[&key];
         let forward = |h: usize| tris[h / 3][h % 3] == key.0;
@@ -651,14 +570,7 @@ pub(crate) fn split_pinches(coords: &mut Vec<[f64; 3]>, tris: &mut [[u32; 3]]) {
         }
     }
     // Corners (3 f + c at vertex tris[f][c]) joined through the paired edges.
-    let mut parent: Vec<usize> = (0..3 * tris.len()).collect();
-    fn root(p: &mut [usize], mut x: usize) -> usize {
-        while p[x] != x {
-            p[x] = p[p[x]];
-            x = p[x];
-        }
-        x
-    }
+    let mut uf = UnionFind::new(3 * tris.len());
     for h in 0..3 * tris.len() {
         let g = partner[h];
         if g == usize::MAX {
@@ -667,16 +579,13 @@ pub(crate) fn split_pinches(coords: &mut Vec<[f64; 3]>, tris: &mut [[u32; 3]]) {
         let (f, k, fg, kg) = (h / 3, h % 3, g / 3, g % 3);
         // Half-edge h runs a -> b; its partner runs b -> a.
         for (c, cg) in [(k, (kg + 1) % 3), ((k + 1) % 3, kg)] {
-            let (x, y) = (root(&mut parent, 3 * f + c), root(&mut parent, 3 * fg + cg));
-            if x != y {
-                parent[x.max(y)] = x.min(y);
-            }
+            uf.union(3 * f + c, 3 * fg + cg);
         }
     }
     let mut owner: HashMap<u32, usize> = HashMap::new();
     let mut copy: HashMap<usize, u32> = HashMap::new();
     for corner in 0..3 * tris.len() {
-        let r = root(&mut parent, corner);
+        let r = uf.root(corner);
         let v = tris[corner / 3][corner % 3];
         let first = *owner.entry(v).or_insert(r);
         if first != r {

@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 
 use mineplanning_core::{
-    BlockGrid, BlockValuation, Column, ColumnValues, EconomicModel, MineplanningError,
-    ScenarioAttributes, Table, evaluate_economics, evaluate_expected_economics,
+    BlockGrid, BlockValuation, Column, EconomicModel, MineplanningError, ScenarioAttributes, Table,
+    evaluate_economics, evaluate_expected_economics, from_json_str, to_json_string,
 };
-use mineplanning_solver::{
-    PrecedenceGraph, PseudoflowWorkspace, SelectionRule, pseudoflow::run_workspace,
-};
+use mineplanning_solver::{PrecedenceGraph, PseudoflowWorkspace, SelectionRule};
 use serde::{Deserialize, Serialize};
 
-use crate::upit::{PitResult, check_nodes, pit_result_from_valuation};
+use crate::upit::{
+    PitResult, check_nodes, pit_result_from_valuation, pit_summary_columns, solve_closure_step,
+};
 
 /// Default revenue factor count: 49 factors from 0.30 to 1.50 in steps of 0.025.
 pub const DEFAULT_REVENUE_FACTORS: usize = 49;
@@ -30,81 +30,24 @@ pub struct NestedShellsResult {
 
 impl NestedShellsResult {
     pub fn to_table(&self) -> Table {
-        let m = self.shells.len();
-        let mut shell_idx = Vec::with_capacity(m);
-        let mut rfs = Vec::with_capacity(m);
-        let mut blocks = Vec::with_capacity(m);
-        let mut total_tonnes = Vec::with_capacity(m);
-        let mut ore_tonnes = Vec::with_capacity(m);
-        let mut waste_tonnes = Vec::with_capacity(m);
-        let mut strip_ratio = Vec::with_capacity(m);
-        let mut total_value = Vec::with_capacity(m);
-        for (k, s) in self.shells.iter().enumerate() {
-            shell_idx.push(k as i32);
-            rfs.push(s.revenue_factor);
-            blocks.push(s.mask.iter().filter(|&&b| b).count() as i64);
-            total_tonnes.push(s.total_tonnes);
-            ore_tonnes.push(s.ore_tonnes);
-            waste_tonnes.push(s.waste_tonnes);
-            strip_ratio.push(s.strip_ratio);
-            total_value.push(s.total_value);
-        }
-        Table {
-            columns: vec![
-                Column {
-                    name: "shell".into(),
-                    unit: None,
-                    values: ColumnValues::I32(shell_idx),
-                },
-                Column {
-                    name: "revenue_factor".into(),
-                    unit: None,
-                    values: ColumnValues::F64(rfs),
-                },
-                Column {
-                    name: "blocks".into(),
-                    unit: None,
-                    values: ColumnValues::I64(blocks),
-                },
-                Column {
-                    name: "total_tonnes".into(),
-                    unit: Some("t".into()),
-                    values: ColumnValues::F64(total_tonnes),
-                },
-                Column {
-                    name: "ore_tonnes".into(),
-                    unit: Some("t".into()),
-                    values: ColumnValues::F64(ore_tonnes),
-                },
-                Column {
-                    name: "waste_tonnes".into(),
-                    unit: Some("t".into()),
-                    values: ColumnValues::F64(waste_tonnes),
-                },
-                Column {
-                    name: "strip_ratio".into(),
-                    unit: None,
-                    values: ColumnValues::F64(strip_ratio),
-                },
-                Column {
-                    name: "total_value".into(),
-                    unit: Some("currency".into()),
-                    values: ColumnValues::F64(total_value),
-                },
-            ],
-            crs: None,
-            length_unit: None,
-        }
+        let mut columns = vec![
+            Column::i32("shell", (0..self.shells.len() as i32).collect()),
+            Column::f64(
+                "revenue_factor",
+                None,
+                self.shells.iter().map(|s| s.revenue_factor).collect(),
+            ),
+        ];
+        columns.extend(pit_summary_columns(self.shells.iter(), true));
+        Table::new(columns)
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let res: Self = serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not a NestedShellsResult JSON: {e}"))
-        })?;
+        let res: Self = from_json_str(text, "NestedShellsResult")?;
         if res.revenue_factors.is_empty() || res.revenue_factors.len() != res.shells.len() {
             return Err(MineplanningError::InvalidInput(
                 "NestedShellsResult revenue_factors and shells lengths must match and be non-empty"
@@ -191,42 +134,19 @@ fn nested_shells(
 
     for &rf in rfs {
         let val = value_at(rf)?;
-        let (mask, record) = if warm_start {
-            if let Some(ws) = &mut workspace {
-                ws.warm_update(graph, &val.value)?;
-                let rec = run_workspace(graph, ws, rule, true)?;
-                (ws.closure_mask(graph), rec)
-            } else {
-                let mut ws = PseudoflowWorkspace::new(graph, &val.value)?;
-                let rec = run_workspace(graph, &mut ws, rule, false)?;
-                let mask = ws.closure_mask(graph);
-                workspace = Some(ws);
-                (mask, rec)
-            }
-        } else {
-            let mut ws = PseudoflowWorkspace::new(graph, &val.value)?;
-            let rec = run_workspace(graph, &mut ws, rule, false)?;
-            (ws.closure_mask(graph), rec)
-        };
+        let (mask, record) =
+            solve_closure_step(&mut workspace, graph, &val.value, rule, warm_start)?;
         shells.push(pit_result_from_valuation(rf, mask, &val, record));
     }
 
     // `shell_of_block`: 0..m-1 index of first shell containing block (in ascending shell size), -1 if unmined.
     let mut shell_of_block = vec![-1i32; n];
-    if is_increasing {
-        for (k, shell) in shells.iter().enumerate() {
-            for (i, &in_shell) in shell.mask.iter().enumerate() {
-                if in_shell && shell_of_block[i] < 0 {
-                    shell_of_block[i] = k as i32;
-                }
-            }
-        }
-    } else {
-        for (k, shell) in shells.iter().enumerate().rev() {
-            for (i, &in_shell) in shell.mask.iter().enumerate() {
-                if in_shell && shell_of_block[i] < 0 {
-                    shell_of_block[i] = k as i32;
-                }
+    let m = shells.len();
+    for step in 0..m {
+        let k = if is_increasing { step } else { m - 1 - step };
+        for (i, &in_shell) in shells[k].mask.iter().enumerate() {
+            if in_shell && shell_of_block[i] < 0 {
+                shell_of_block[i] = k as i32;
             }
         }
     }

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use mineplanning_core::MineplanningError;
+use mineplanning_core::{MineplanningError, NeumaierSum};
 use serde::{Deserialize, Serialize};
 
 use crate::graph::PrecedenceGraph;
@@ -335,9 +335,10 @@ impl PseudoflowWorkspace {
         self.bucket_insert(r);
     }
 
-    /// Push excess `delta > 0` from `start` to its root, splitting the tree at every
-    /// parent-to-child arc whose flow runs out; each split-off subtree keeps what it could not pass.
-    fn push_to_root(&mut self, start: u32, delta: f64) {
+    /// Carry excess (`PULL = false`) or deficit (`PULL = true`) `delta > 0` from `start` to
+    /// its root, splitting the tree at every arc whose flow runs out; each split-off subtree
+    /// keeps what it could not pass.
+    fn adjust_to_root<const PULL: bool>(&mut self, start: u32, delta: f64) {
         let eps = self.tie_threshold;
         let mut curr = start;
         let mut rem = delta;
@@ -345,58 +346,33 @@ impl PseudoflowWorkspace {
             let p = self.parent[curr as usize];
             let code = self.parent_arc[curr as usize];
             let e = (code & ARC_MASK) as usize;
-            if code & BACK_BIT == 0 {
+            if (code & BACK_BIT != 0) == PULL {
                 self.arc_flow[e] += rem;
             } else {
                 let cap = self.arc_flow[e];
                 if rem < cap - eps {
                     self.arc_flow[e] = cap - rem;
                 } else {
-                    let pushed = rem.min(cap.max(0.0));
-                    self.arc_flow[e] = (cap - pushed).max(0.0);
+                    let moved = rem.min(cap.max(0.0));
+                    self.arc_flow[e] = (cap - moved).max(0.0);
                     self.detach_from_parent(curr);
-                    self.excess[curr as usize] += rem - pushed;
+                    if PULL {
+                        self.excess[curr as usize] -= rem - moved;
+                    } else {
+                        self.excess[curr as usize] += rem - moved;
+                    }
                     self.refresh_root(curr);
-                    rem = pushed;
+                    rem = moved;
                 }
             }
             curr = p;
         }
         if rem > 0.0 && self.parent[curr as usize] == NONE {
-            self.excess[curr as usize] += rem;
-            self.refresh_root(curr);
-        }
-    }
-
-    /// Carry a deficit `delta > 0` from `start` to its root, the mirror of
-    /// [`Self::push_to_root`]: child-to-parent arcs lose flow and split when it runs out.
-    fn pull_to_root(&mut self, start: u32, delta: f64) {
-        let eps = self.tie_threshold;
-        let mut curr = start;
-        let mut rem = delta;
-        while rem > 0.0 && self.parent[curr as usize] != NONE {
-            let p = self.parent[curr as usize];
-            let code = self.parent_arc[curr as usize];
-            let e = (code & ARC_MASK) as usize;
-            if code & BACK_BIT != 0 {
-                self.arc_flow[e] += rem;
+            if PULL {
+                self.excess[curr as usize] -= rem;
             } else {
-                let cap = self.arc_flow[e];
-                if rem < cap - eps {
-                    self.arc_flow[e] = cap - rem;
-                } else {
-                    let pulled = rem.min(cap.max(0.0));
-                    self.arc_flow[e] = (cap - pulled).max(0.0);
-                    self.detach_from_parent(curr);
-                    self.excess[curr as usize] -= rem - pulled;
-                    self.refresh_root(curr);
-                    rem = pulled;
-                }
+                self.excess[curr as usize] += rem;
             }
-            curr = p;
-        }
-        if rem > 0.0 && self.parent[curr as usize] == NONE {
-            self.excess[curr as usize] -= rem;
             self.refresh_root(curr);
         }
     }
@@ -429,7 +405,7 @@ impl PseudoflowWorkspace {
             self.attach_to_parent(new_child, new_parent, flipped);
         }
         self.attach_to_parent(u, v, arc_code);
-        self.push_to_root(r, delta);
+        self.adjust_to_root::<false>(r, delta);
     }
 
     /// A residual arc from `u` to a node labelled `target`.
@@ -612,8 +588,8 @@ impl PseudoflowWorkspace {
 
     /// Move the forest to `new_weights`, keeping every flow and invariant.
     ///
-    /// Each weight change enters at its node and travels to the node's root: a gain through
-    /// [`Self::push_to_root`], a loss through [`Self::pull_to_root`]. When no weight falls (a
+    /// Each weight change enters at its node and travels to the node's root via
+    /// [`Self::adjust_to_root`]: pushing a gain or pulling a loss. When no weight falls (a
     /// rising revenue factor) the labels stay valid and are kept; otherwise they restart at 1.
     pub fn warm_update(
         &mut self,
@@ -640,9 +616,9 @@ impl PseudoflowWorkspace {
             let delta = w_new - self.weights[i];
             self.weights[i] = w_new;
             if delta > 0.0 {
-                self.push_to_root(i as u32, delta);
+                self.adjust_to_root::<false>(i as u32, delta);
             } else if delta < 0.0 {
-                self.pull_to_root(i as u32, -delta);
+                self.adjust_to_root::<true>(i as u32, -delta);
             }
         }
         if !monotone_increasing {
@@ -717,30 +693,29 @@ impl PseudoflowWorkspace {
     /// drifted over many warm starts, and it is tight at a maximum closure.
     pub fn flow_bound(&self, graph: &PrecedenceGraph) -> f64 {
         let (out_off, in_off) = (graph.out_offsets(), graph.in_offsets());
-        let mut sum = mineplanning_core::NeumaierSum::new();
-        for u in 0..self.n_nodes {
-            let mut e = mineplanning_core::NeumaierSum::new();
-            e.add(self.weights[u]);
-            for &f in &self.arc_flow[out_off[u] as usize..out_off[u + 1] as usize] {
-                e.add(-f);
-            }
-            for &a in &self.in_arc_idx[in_off[u] as usize..in_off[u + 1] as usize] {
-                e.add(self.arc_flow[a as usize]);
-            }
-            sum.add(e.total().max(0.0));
-        }
-        sum.total()
+        NeumaierSum::sum((0..self.n_nodes).map(|u| {
+            let out_flows = self.arc_flow[out_off[u] as usize..out_off[u + 1] as usize]
+                .iter()
+                .map(|&f| -f);
+            let in_flows = self.in_arc_idx[in_off[u] as usize..in_off[u + 1] as usize]
+                .iter()
+                .map(|&a| self.arc_flow[a as usize]);
+            NeumaierSum::sum(
+                std::iter::once(self.weights[u])
+                    .chain(out_flows)
+                    .chain(in_flows),
+            )
+            .max(0.0)
+        }))
     }
 
     /// Total weight of the nodes in `mask`.
     pub fn closure_weight(&self, mask: &[bool]) -> f64 {
-        let mut sum = mineplanning_core::NeumaierSum::new();
-        for (i, &in_closure) in mask.iter().enumerate() {
-            if in_closure {
-                sum.add(self.weights[i]);
-            }
-        }
-        sum.total()
+        NeumaierSum::sum(
+            mask.iter()
+                .zip(&self.weights)
+                .filter_map(|(&in_closure, &w)| in_closure.then_some(w)),
+        )
     }
 }
 

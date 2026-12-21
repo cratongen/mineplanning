@@ -2,6 +2,7 @@
 
 import copyreg
 
+from mineplanning import _mineplanning
 from mineplanning._access import (
     AccessJunction,
     ShaftLocation,
@@ -118,48 +119,15 @@ from mineplanning.errors import (
     SolverError,
 )
 
-for _cls in (
-    ConflictGraph,
-    DesignedDump,
-    DesignRecipe,
-    Destination,
-    DevelopmentLayout,
-    DevelopmentRules,
-    DomainStrength,
-    DubinsPath3D,
-    EconomicModel,
-    LpResult,
-    MipReport,
-    MipSettings,
-    NestedShellsResult,
-    PillarRules,
-    PitResult,
-    PitRiskFrontier,
-    PrecedenceGraph,
-    PushbackResult,
-    PushbackRules,
-    RampRule,
-    RealisationPits,
-    RealisationStopes,
-    SectionSlopeResult,
-    SlopeAcceptance,
-    SlopeCheckParams,
-    SlopeCheckResult,
-    SlopeSection,
-    SlopeSectorRow,
-    SlopeSectorTable,
-    SolveRecord,
-    StopeCandidate,
-    StopeCandidatePool,
-    StopeDesignPool,
-    StopeDesignSelection,
-    StopeFramework,
-    StopeRules,
-    StopeSelectionResult,
-    StrengthUncertainty,
-):
-    copyreg.pickle(_cls, lambda obj, cls=_cls: (cls.from_json, (obj.to_json(),)))
-del _cls
+for _obj in vars(_mineplanning).values():
+    if (
+        isinstance(_obj, type)
+        and _obj.__module__ == "mineplanning"
+        and hasattr(_obj, "to_json")
+        and hasattr(_obj, "from_json")
+    ):
+        copyreg.pickle(_obj, lambda obj, cls=_obj: (cls.from_json, (obj.to_json(),)))
+del _obj
 
 __all__ = [
     "AccessJunction",

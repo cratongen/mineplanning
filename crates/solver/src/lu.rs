@@ -260,6 +260,32 @@ impl Buckets {
     }
 }
 
+/// Transposes `n` sparse columns over `m` rows into CSR `(row_start, by_row)`.
+pub(crate) fn transpose_csc<'a>(
+    m: usize,
+    n: usize,
+    col: impl Fn(usize) -> &'a [(usize, f64)],
+) -> (Vec<usize>, Vec<(usize, f64)>) {
+    let mut start = vec![0usize; m + 1];
+    for j in 0..n {
+        for &(i, _) in col(j) {
+            start[i + 1] += 1;
+        }
+    }
+    for i in 0..m {
+        start[i + 1] += start[i];
+    }
+    let mut at = start.clone();
+    let mut by_row = vec![(0usize, 0.0_f64); start[m]];
+    for j in 0..n {
+        for &(i, v) in col(j) {
+            by_row[at[i]] = (j, v);
+            at[i] += 1;
+        }
+    }
+    (start, by_row)
+}
+
 fn largest(col: &[(usize, f64)]) -> f64 {
     col.iter().fold(0.0_f64, |a, &(_, v)| a.max(v.abs()))
 }
@@ -295,25 +321,8 @@ impl Elimination {
     /// this works on the basis columns in place and its cost is linear in their non-zeros.
     fn peel<C: AsRef<[(usize, f64)]>>(&mut self, columns: &[C]) {
         let m = self.m;
-        let mut start = vec![0usize; m + 1];
-        let mut ccount = vec![0usize; m];
-        for (k, col) in columns.iter().enumerate() {
-            ccount[k] = col.as_ref().len();
-            for &(i, _) in col.as_ref() {
-                start[i + 1] += 1;
-            }
-        }
-        for i in 0..m {
-            start[i + 1] += start[i];
-        }
-        let mut at = start.clone();
-        let mut by_row = vec![(0usize, 0.0_f64); start[m]];
-        for (k, col) in columns.iter().enumerate() {
-            for &(i, v) in col.as_ref() {
-                by_row[at[i]] = (k, v);
-                at[i] += 1;
-            }
-        }
+        let (start, by_row) = transpose_csc(m, m, |k| columns[k].as_ref());
+        let mut ccount: Vec<usize> = columns.iter().map(|c| c.as_ref().len()).collect();
 
         let mut queue: Vec<usize> = (0..m).filter(|&k| ccount[k] == 1).collect();
         let mut next = 0;

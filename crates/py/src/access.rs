@@ -1,6 +1,5 @@
 use mineplanning_design::{
-    AccessPoint, JunctionInputs, ShaftCandidate, ShaftCostRates, locate_shaft_and_orepass,
-    npv_access_junction,
+    AccessPoint, JunctionInputs, ShaftCostRates, locate_shaft_and_orepass, npv_access_junction,
 };
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
@@ -29,11 +28,12 @@ fn _locate_shaft_and_orepass<'py>(
         )));
     }
     let access: Vec<AccessPoint> = xy
-        .as_slice()?
-        .chunks_exact(2)
+        .as_array()
+        .rows()
+        .into_iter()
         .enumerate()
-        .map(|(i, c)| AccessPoint {
-            xy: [c[0], c[1]],
+        .map(|(i, r)| AccessPoint {
+            xy: [r[0], r[1]],
             rl: rl[i],
             decline: decline[i],
             tonnes: tonnes[i],
@@ -64,63 +64,30 @@ fn _locate_shaft_and_orepass<'py>(
     let line = [standoff_line.0, standoff_line.1];
     let res = locate_shaft_and_orepass(&access, decline_gradient.as_slice()?, line, &rates)
         .map_err(to_py)?;
-    let cands = &res.candidates;
-    let col = |f: &dyn Fn(&ShaftCandidate) -> f64| -> Vec<f64> { cands.iter().map(f).collect() };
-    let out = PyDict::new(py);
-    out.set_item("haul_level_rl", frozen(py, col(&|c| c.haul_rl))?)?;
-    out.set_item(
-        "intermediate_rl",
-        frozen(py, col(&|c| c.intermediate_rl.unwrap_or(f64::NAN)))?,
-    )?;
-    out.set_item(
-        "top_rl",
-        frozen(py, col(&|c| c.top_rl.unwrap_or(f64::NAN)))?,
-    )?;
-    out.set_item(
-        "orepass_tips",
-        frozen(py, cands.iter().map(|c| c.orepass_tips()).collect())?,
-    )?;
-    out.set_item("shaft_cost", frozen(py, col(&|c| c.shaft_cost))?)?;
-    out.set_item("orepass_cost", frozen(py, col(&|c| c.orepass_cost))?)?;
-    out.set_item("decline_haul_cost", frozen(py, col(&|c| c.decline_cost))?)?;
-    out.set_item("drive_cost", frozen(py, col(&|c| c.drive_cost))?)?;
-    out.set_item("total_cost", frozen(py, col(&|c| c.total_cost()))?)?;
-    out.set_item("orepass_x", frozen(py, col(&|c| c.orepass[0]))?)?;
-    out.set_item("orepass_y", frozen(py, col(&|c| c.orepass[1]))?)?;
-    out.set_item("shaft_x", frozen(py, col(&|c| c.shaft[0]))?)?;
-    out.set_item("shaft_y", frozen(py, col(&|c| c.shaft[1]))?)?;
-    out.set_item(
-        "iterations",
-        frozen(py, cands.iter().map(|c| c.iterations).collect())?,
-    )?;
-    let t = &res.best().tunnels;
-    let tunnels = PyDict::new(py);
-    tunnels.set_item(
-        "access",
-        frozen(
-            py,
-            t.iter()
-                .map(|t| t.access.map_or(-1, |a| a as i64))
-                .collect(),
-        )?,
-    )?;
-    tunnels.set_item(
-        "level_rl",
-        frozen(py, t.iter().map(|t| t.level_rl).collect())?,
-    )?;
-    tunnels.set_item(
-        "length_m",
-        frozen(py, t.iter().map(|t| t.length).collect())?,
-    )?;
-    tunnels.set_item(
-        "cost_per_m",
-        frozen(py, t.iter().map(|t| t.weight).collect())?,
-    )?;
-    tunnels.set_item("tonnes", frozen(py, t.iter().map(|t| t.tonnes).collect())?)?;
-    tunnels.set_item(
-        "cost",
-        frozen(py, t.iter().map(|t| t.weight * t.length).collect())?,
-    )?;
+    let out = frozen_cols!(py, &res.candidates, c => {
+        "haul_level_rl" => c.haul_rl,
+        "intermediate_rl" => c.intermediate_rl.unwrap_or(f64::NAN),
+        "top_rl" => c.top_rl.unwrap_or(f64::NAN),
+        "orepass_tips" => c.orepass_tips(),
+        "shaft_cost" => c.shaft_cost,
+        "orepass_cost" => c.orepass_cost,
+        "decline_haul_cost" => c.decline_cost,
+        "drive_cost" => c.drive_cost,
+        "total_cost" => c.total_cost(),
+        "orepass_x" => c.orepass[0],
+        "orepass_y" => c.orepass[1],
+        "shaft_x" => c.shaft[0],
+        "shaft_y" => c.shaft[1],
+        "iterations" => c.iterations,
+    });
+    let tunnels = frozen_cols!(py, &res.best().tunnels, t => {
+        "access" => t.access.map_or(-1, |a| a as i64),
+        "level_rl" => t.level_rl,
+        "length_m" => t.length,
+        "cost_per_m" => t.weight,
+        "tonnes" => t.tonnes,
+        "cost" => t.weight * t.length,
+    });
     Ok((out, res.best, tunnels))
 }
 

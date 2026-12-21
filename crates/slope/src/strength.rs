@@ -37,8 +37,18 @@ pub struct DomainStrength {
     pub piezometric: Option<Vec<[f64; 2]>>,
 }
 
-fn invalid(message: String) -> MineplanningError {
-    MineplanningError::InvalidInput(message)
+pub(crate) fn invalid(message: impl Into<String>) -> MineplanningError {
+    MineplanningError::InvalidInput(message.into())
+}
+
+pub(crate) fn check_into_result<T>(
+    value: T,
+    check: impl FnOnce(&T, &mut ValidationReport),
+) -> Result<T, MineplanningError> {
+    let mut report = ValidationReport::default();
+    check(&value, &mut report);
+    report.into_result()?;
+    Ok(value)
 }
 
 impl DomainStrength {
@@ -49,17 +59,16 @@ impl DomainStrength {
         ru: f64,
         piezometric: Option<Vec<[f64; 2]>>,
     ) -> Result<Self, MineplanningError> {
-        let s = Self {
-            domain,
-            unit_weight_kn_m3,
-            model,
-            ru,
-            piezometric,
-        };
-        let mut report = ValidationReport::default();
-        s.check(&mut report);
-        report.into_result()?;
-        Ok(s)
+        check_into_result(
+            Self {
+                domain,
+                unit_weight_kn_m3,
+                model,
+                ru,
+                piezometric,
+            },
+            Self::check,
+        )
     }
 
     /// Appends every input error of this row to `report` instead of stopping

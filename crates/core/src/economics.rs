@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::error::MineplanningError;
+use crate::error::{MineplanningError, from_json_str, to_json_string};
 use crate::grid::{BlockGrid, SubBlocks};
-use crate::table::{Column, ColumnValues, Table};
+use crate::table::{Column, Table};
 
 /// Fixed chunk length. Parallel fills split on this size, not on the thread count.
 const CHUNK: usize = 4096;
@@ -245,13 +245,11 @@ impl EconomicModel {
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let model: Self = serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not an EconomicModel JSON: {e}"))
-        })?;
+        let model: Self = from_json_str(text, "EconomicModel")?;
         // Re-run construction checks. Deserialization bypasses `new`.
         let mut checked = Self::new(model.destinations)?;
         checked.revenue_factor = model.revenue_factor;
@@ -345,27 +343,14 @@ pub struct BlockValuation {
 impl BlockValuation {
     pub fn to_table(&self) -> Table {
         let n = self.value.len();
-        let unit = |name: &str, values: &[f64], unit: &str| Column {
-            name: name.to_string(),
-            unit: Some(unit.to_string()),
-            values: ColumnValues::F64(values.to_vec()),
-        };
-        Table {
-            columns: vec![
-                unit("value", &self.value, "currency"),
-                Column {
-                    name: "destination_idx".into(),
-                    unit: None,
-                    values: ColumnValues::I32(self.destination_idx.clone()),
-                },
-                unit("tonnes", &self.tonnes, "t"),
-                unit("ore_tonnes", &self.ore_tonnes, "t"),
-                unit("contained_metal", &self.contained_metal, "t"),
-                unit("recovered_metal", &self.recovered_metal, "t"),
-            ],
-            crs: None,
-            length_unit: None,
-        }
+        Table::new(vec![
+            Column::f64("value", Some("currency"), self.value.clone()),
+            Column::i32("destination_idx", self.destination_idx.clone()),
+            Column::f64("tonnes", Some("t"), self.tonnes.clone()),
+            Column::f64("ore_tonnes", Some("t"), self.ore_tonnes.clone()),
+            Column::f64("contained_metal", Some("t"), self.contained_metal.clone()),
+            Column::f64("recovered_metal", Some("t"), self.recovered_metal.clone()),
+        ])
         .with_row_check(n)
     }
 }
@@ -504,7 +489,7 @@ fn value_blocks(
         .collect();
 
     for i in 0..n {
-        if is_air(check_density(density[i], i)?) {
+        if is_air_density(check_density(density[i], i)?) {
             continue;
         }
         for (slot, col) in grade_cols.iter().enumerate() {
@@ -546,6 +531,186 @@ pub struct ScenarioAttributes<'a> {
     pub probabilities: Option<&'a [f64]>,
 }
 
+/// Checks that `p` is non-empty, finite, non-negative, and sums to 1 within 1e-9.
+pub fn check_probabilities(p: &[f64]) -> Result<(), MineplanningError> {
+    if p.is_empty() {
+        return Err(MineplanningError::InvalidInput(
+            "probabilities must not be empty".into(),
+        ));
+    }
+    if let Some(k) = p.iter().position(|v| !(v.is_finite() && *v >= 0.0)) {
+        return Err(MineplanningError::InvalidInput(format!(
+            "probabilities[{k}] must be finite and >= 0"
+        )));
+    }
+    let total: f64 = p.iter().sum();
+    if (total - 1.0).abs() > 1e-9 {
+        return Err(MineplanningError::InvalidInput(format!(
+            "probabilities must sum to 1; they sum to {total}"
+        )));
+    }
+    Ok(())
+}
+
+impl ScenarioAttributes<'_> {
+    /// Checks `n_scenarios`, `probabilities`, and every density/grade array length, returning
+    /// the resolved probability vector of length `n_scenarios`.
+    pub fn validate_probabilities(&self, n_blocks: usize) -> Result<Vec<f64>, MineplanningError> {
+        let s = self.n_scenarios;
+        if s == 0 {
+            return Err(MineplanningError::InvalidInput(
+                "n_scenarios must be at least 1".into(),
+            ));
+        }
+        scenario_stride(self.density.len(), n_blocks, s, "density")?;
+        for (name, values) in self.grades {
+            scenario_stride(values.len(), n_blocks, s, &format!("grade {name}"))?;
+        }
+        match self.probabilities {
+            Some(p) => {
+                if p.len() != s {
+                    return Err(MineplanningError::InvalidInput(format!(
+                        "probabilities has {} values for {s} realisations",
+                        p.len()
+                    )));
+                }
+                check_probabilities(p)?;
+                Ok(p.to_vec())
+            }
+            None => Ok(vec![1.0 / s as f64; s]),
+        }
+    }
+}
+
+fn scenario_stride(len: usize, n: usize, s: usize, what: &str) -> Result<usize, MineplanningError> {
+    if len == n * s {
+        Ok(s)
+    } else if len == n {
+        Ok(0)
+    } else {
+        Err(MineplanningError::InvalidInput(format!(
+            "{what} has {len} values; pass N = {n} or N * S = {} block-major values",
+            n * s
+        )))
+    }
+}
+
+#[inline]
+fn scenario_at(stride: usize, i: usize, k: usize) -> usize {
+    if stride == 0 { i } else { i * stride + k }
+}
+
+struct ScenarioPlan<'a> {
+    rho_stride: usize,
+    lambda: f64,
+    eval_dests: Vec<EvalDest>,
+    attributes: Vec<Attribute>,
+    grade_cols: Vec<(&'a [f64], usize)>,
+}
+
+impl<'a> ScenarioPlan<'a> {
+    fn build(
+        grid: &BlockGrid,
+        econ: &EconomicModel,
+        attrs: &ScenarioAttributes<'a>,
+        revenue_factor: Option<f64>,
+    ) -> Result<Self, MineplanningError> {
+        let (n, s) = (grid.n_blocks(), attrs.n_scenarios);
+        let rho_stride = scenario_stride(attrs.density.len(), n, s, "density")?;
+        let lambda = econ.lambda(revenue_factor)?;
+        let (eval_dests, attributes) = routing(grid, econ, |name| attrs.grades.contains_key(name))?;
+        let mut grade_cols = Vec::with_capacity(attributes.len());
+        for Attribute { name, .. } in &attributes {
+            let col = attrs.grades[name].as_slice();
+            grade_cols.push((
+                col,
+                scenario_stride(col.len(), n, s, &format!("grade {name}"))?,
+            ));
+        }
+        Ok(Self {
+            rho_stride,
+            lambda,
+            eval_dests,
+            attributes,
+            grade_cols,
+        })
+    }
+
+    fn check_block_scenario(
+        &self,
+        density: &[f64],
+        i: usize,
+        k: usize,
+    ) -> Result<(), MineplanningError> {
+        if is_air_density(check_density(
+            density[scenario_at(self.rho_stride, i, k)],
+            i,
+        )?) {
+            return Ok(());
+        }
+        for (slot, &(col, st)) in self.grade_cols.iter().enumerate() {
+            self.attributes[slot].check(col[scenario_at(st, i, k)], i)?;
+        }
+        Ok(())
+    }
+
+    fn route_at(
+        &self,
+        density: &[f64],
+        i: usize,
+        k: usize,
+        volume: f64,
+        z: f64,
+        default_z: f64,
+    ) -> Row {
+        route(
+            density[scenario_at(self.rho_stride, i, k)],
+            |slot| {
+                let (col, st) = self.grade_cols[slot];
+                col[scenario_at(st, i, k)]
+            },
+            &self.eval_dests,
+            self.lambda,
+            volume,
+            z,
+            default_z,
+        )
+    }
+}
+
+/// Evaluate one realisation `k` directly from `ScenarioAttributes` without copying block arrays.
+pub fn evaluate_realisation_economics(
+    grid: &BlockGrid,
+    econ: &EconomicModel,
+    attrs: &ScenarioAttributes<'_>,
+    k: usize,
+    revenue_factor: Option<f64>,
+) -> Result<BlockValuation, MineplanningError> {
+    let (n, s) = (grid.n_blocks(), attrs.n_scenarios);
+    if k >= s {
+        return Err(MineplanningError::InvalidInput(format!(
+            "realisation {k} is out of range for {s} realisations"
+        )));
+    }
+    let plan = ScenarioPlan::build(grid, econ, attrs, revenue_factor)?;
+    for i in 0..n {
+        plan.check_block_scenario(attrs.density, i, k)?;
+    }
+    let (volume, default_z) = (grid.cell_volume(), grid.top_centroid_z());
+    let mut rows = vec![Row::default(); n];
+    rows.par_chunks_mut(CHUNK)
+        .enumerate()
+        .for_each(|(chunk, part)| {
+            let base = chunk * CHUNK;
+            for (j, row) in part.iter_mut().enumerate() {
+                let i = base + j;
+                let z = grid.centroid_z(grid.ijk_of_node(i).2);
+                *row = plan.route_at(attrs.density, i, k, volume, z, default_z);
+            }
+        });
+    Ok(collect_rows(rows))
+}
+
 /// Expected-value valuation over realisations: `value[i] = sum_s p_s max_d f_d(a_{i,s})`,
 /// each realisation routed to its own best destination, in one block-major pass. Tonnes and
 /// metal are expectations. `destination_idx` is the destination with the largest
@@ -557,71 +722,19 @@ pub fn evaluate_expected_economics(
     attrs: &ScenarioAttributes<'_>,
     revenue_factor: Option<f64>,
 ) -> Result<BlockValuation, MineplanningError> {
-    let n = grid.n_blocks();
-    let s = attrs.n_scenarios;
-    if s == 0 {
-        return Err(MineplanningError::InvalidInput(
-            "n_scenarios must be at least 1".into(),
-        ));
-    }
-    let stride = |len: usize, what: &str| -> Result<usize, MineplanningError> {
-        if len == n * s {
-            Ok(s)
-        } else if len == n {
-            Ok(0)
-        } else {
-            Err(MineplanningError::InvalidInput(format!(
-                "{what} has {len} values; pass N = {n} or N * S = {} block-major values",
-                n * s
-            )))
-        }
-    };
-    let rho_stride = stride(attrs.density.len(), "density")?;
-    let probs: Vec<f64> = match attrs.probabilities {
-        Some(p) => {
-            if p.len() != s {
-                return Err(MineplanningError::InvalidInput(format!(
-                    "probabilities has {} values for {s} realisations",
-                    p.len()
-                )));
-            }
-            if let Some(k) = p.iter().position(|v| !(v.is_finite() && *v >= 0.0)) {
-                return Err(MineplanningError::InvalidInput(format!(
-                    "probabilities[{k}] must be finite and >= 0"
-                )));
-            }
-            let total: f64 = p.iter().sum();
-            if (total - 1.0).abs() > 1e-9 {
-                return Err(MineplanningError::InvalidInput(format!(
-                    "probabilities must sum to 1; they sum to {total}"
-                )));
-            }
-            p.to_vec()
-        }
-        None => vec![1.0 / s as f64; s],
-    };
-    let lambda = econ.lambda(revenue_factor)?;
-    let (eval_dests, attributes) = routing(grid, econ, |name| attrs.grades.contains_key(name))?;
-    let mut grade_cols: Vec<(&[f64], usize)> = Vec::with_capacity(attributes.len());
-    for Attribute { name, .. } in &attributes {
-        let col = attrs.grades[name].as_slice();
-        grade_cols.push((col, stride(col.len(), &format!("grade {name}"))?));
-    }
-    // A stride of 0 marks one value per block, the same in every realisation.
-    let at = |stride: usize, i: usize, k: usize| if stride == 0 { i } else { i * stride + k };
+    let (n, s) = (grid.n_blocks(), attrs.n_scenarios);
+    let probs = attrs.validate_probabilities(n)?;
+    let plan = ScenarioPlan::build(grid, econ, attrs, revenue_factor)?;
     for i in 0..n {
         for k in 0..s {
-            if is_air(check_density(attrs.density[at(rho_stride, i, k)], i)?) {
-                continue;
-            }
-            for (slot, (col, st)) in grade_cols.iter().enumerate() {
-                attributes[slot].check(col[at(*st, i, k)], i)?;
-            }
+            plan.check_block_scenario(attrs.density, i, k)?;
         }
     }
-    let volume = grid.cell_volume();
-    let default_z = grid.top_centroid_z();
-    let n_dest = econ.destinations.len();
+    let (volume, default_z, n_dest) = (
+        grid.cell_volume(),
+        grid.top_centroid_z(),
+        econ.destinations.len(),
+    );
     let mut rows = vec![Row::default(); n];
     rows.par_chunks_mut(CHUNK)
         .enumerate()
@@ -631,22 +744,10 @@ pub fn evaluate_expected_economics(
             for (j, out) in part.iter_mut().enumerate() {
                 let i = base + j;
                 let z = grid.centroid_z(grid.ijk_of_node(i).2);
-                mass.iter_mut().for_each(|m| *m = 0.0);
+                mass.fill(0.0);
                 let mut acc = Row::default();
-                for k in 0..s {
-                    let row = route(
-                        attrs.density[at(rho_stride, i, k)],
-                        |slot| {
-                            let (col, st) = grade_cols[slot];
-                            col[at(st, i, k)]
-                        },
-                        &eval_dests,
-                        lambda,
-                        volume,
-                        z,
-                        default_z,
-                    );
-                    let p = probs[k];
+                for (k, &p) in probs.iter().enumerate() {
+                    let row = plan.route_at(attrs.density, i, k, volume, z, default_z);
                     acc.value += p * row.value;
                     acc.tonnes += p * row.tonnes;
                     acc.ore_tonnes += p * row.ore_tonnes;
@@ -658,7 +759,7 @@ pub fn evaluate_expected_economics(
                 }
                 acc.destination_idx = -1;
                 let mut best = 0.0;
-                for d in &eval_dests {
+                for d in &plan.eval_dests {
                     if mass[d.index] > best {
                         best = mass[d.index];
                         acc.destination_idx = d.index as i32;
@@ -670,7 +771,7 @@ pub fn evaluate_expected_economics(
     Ok(collect_rows(rows))
 }
 
-fn check_density(rho: f64, i: usize) -> Result<f64, MineplanningError> {
+pub fn check_density(rho: f64, i: usize) -> Result<f64, MineplanningError> {
     if !rho.is_finite() && !rho.is_nan() {
         return Err(MineplanningError::InvalidInput(format!(
             "density[{i}] is not finite"
@@ -684,7 +785,7 @@ fn check_density(rho: f64, i: usize) -> Result<f64, MineplanningError> {
     Ok(rho)
 }
 
-fn is_air(rho: f64) -> bool {
+pub fn is_air_density(rho: f64) -> bool {
     rho == 0.0 || rho.is_nan()
 }
 
@@ -721,12 +822,7 @@ fn routing(
     econ: &EconomicModel,
     has_grade: impl Fn(&str) -> bool,
 ) -> Result<(Vec<EvalDest>, Vec<Attribute>), MineplanningError> {
-    if grid.rotation[1] != 0.0 || grid.rotation[2] != 0.0 {
-        return Err(MineplanningError::InvalidInput(format!(
-            "depth costs need level benches; the grid rotation has dip {} and rake {}",
-            grid.rotation[1], grid.rotation[2]
-        )));
-    }
+    grid.check_level_benches("depth costs")?;
     let mut attributes: Vec<Attribute> = Vec::new();
     let mut slot_of = |name: &String, signed: bool| {
         if !has_grade(name) {
@@ -808,7 +904,7 @@ fn route(
     z: f64,
     default_z: f64,
 ) -> Row {
-    if is_air(rho) {
+    if is_air_density(rho) {
         return Row {
             destination_idx: -1,
             ..Row::default()

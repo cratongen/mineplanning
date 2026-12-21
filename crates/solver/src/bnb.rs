@@ -37,7 +37,7 @@ use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use mineplanning_core::MineplanningError;
+use mineplanning_core::{MineplanningError, splitmix64_mix};
 use serde::{Deserialize, Serialize};
 
 use crate::simplex::{
@@ -80,9 +80,7 @@ impl MipModel {
         upper: f64,
         integer: bool,
     ) -> Result<usize, MineplanningError> {
-        let j = self.lp.add_col(obj, lower, upper)?;
-        self.integer.push(integer);
-        Ok(j)
+        self.add_col_with(obj, lower, upper, integer, &[])
     }
 
     /// Adds a binary column (`[0, 1]`, integer).
@@ -366,10 +364,7 @@ impl Ord for Node {
 
 /// Deterministic 64-bit mix of a seed and an index (SplitMix64 finalizer).
 fn mix(seed: u64, j: usize) -> u64 {
-    let mut z = seed ^ (j as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
+    splitmix64_mix(seed ^ (j as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 /// Per-column average objective degradation per unit of branching distance, down and up.
@@ -436,15 +431,66 @@ struct Presolved {
     offset: f64,
 }
 
-/// Finite part and count of infinite terms of a row's minimum or maximum activity.
-fn activity_terms(terms: &[f64]) -> (f64, usize) {
-    terms.iter().fold((0.0, 0), |(s, k), &t| {
-        if t.is_finite() {
-            (s + t, k)
-        } else {
-            (s, k + 1)
+/// Row-wise non-zeros `(col, coeff)` of an LP.
+fn rows_of(lp: &LpModel) -> Vec<Vec<(usize, f64)>> {
+    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); lp.num_rows()];
+    for j in 0..lp.num_cols() {
+        for &(i, a) in lp.column(j) {
+            if a != 0.0 {
+                rows[i].push((j, a));
+            }
         }
-    })
+    }
+    rows
+}
+
+/// True when a row is a set-packing inequality `sum_{j in S} x_j <= 1` over binary columns.
+fn is_packing_row(
+    l: f64,
+    u: f64,
+    entries: &[(usize, f64)],
+    mip: &MipModel,
+    lo: &[f64],
+    up: &[f64],
+) -> bool {
+    entries.len() >= 2
+        && u == 1.0
+        && l <= 0.0
+        && entries
+            .iter()
+            .all(|&(j, a)| a == 1.0 && mip.is_integer(j) && lo[j] == 0.0 && up[j] == 1.0)
+}
+
+/// Per-entry min/max contributions and `(finite_sum, inf_count)` activity totals of a row.
+fn row_activity_bounds(
+    entries: &[(usize, f64)],
+    lo: &[f64],
+    up: &[f64],
+) -> (Vec<f64>, Vec<f64>, (f64, usize), (f64, usize)) {
+    let mut cmin = Vec::with_capacity(entries.len());
+    let mut cmax = Vec::with_capacity(entries.len());
+    let (mut min_sum, mut min_inf) = (0.0, 0usize);
+    let (mut max_sum, mut max_inf) = (0.0, 0usize);
+    for &(j, a) in entries {
+        let (mn, mx) = if a > 0.0 {
+            (a * lo[j], a * up[j])
+        } else {
+            (a * up[j], a * lo[j])
+        };
+        cmin.push(mn);
+        cmax.push(mx);
+        if mn.is_finite() {
+            min_sum += mn;
+        } else {
+            min_inf += 1;
+        }
+        if mx.is_finite() {
+            max_sum += mx;
+        } else {
+            max_inf += 1;
+        }
+    }
+    (cmin, cmax, (min_sum, min_inf), (max_sum, max_inf))
 }
 
 /// Activity bound of the other entries of a row, when finite.
@@ -473,14 +519,7 @@ fn presolve(model: &MipModel, int_tol: f64) -> Result<Option<Presolved>, Minepla
             return Ok(None);
         }
     }
-    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
-    for j in 0..n {
-        for &(i, a) in lp.column(j) {
-            if a != 0.0 {
-                rows[i].push((j, a));
-            }
-        }
-    }
+    let rows = rows_of(lp);
     let (rl, ru) = (lp.row_lower(), lp.row_upper());
     let feas = |b: f64| 1e-6 * (1.0 + b.abs());
     for _ in 0..PRESOLVE_PASSES {
@@ -488,15 +527,7 @@ fn presolve(model: &MipModel, int_tol: f64) -> Result<Option<Presolved>, Minepla
         for i in 0..m {
             // Contributions from the bounds at the start of the row stay valid (looser or
             // equal) while the row's own entries tighten.
-            let cmin: Vec<f64> = rows[i]
-                .iter()
-                .map(|&(j, a)| if a > 0.0 { a * lo[j] } else { a * up[j] })
-                .collect();
-            let cmax: Vec<f64> = rows[i]
-                .iter()
-                .map(|&(j, a)| if a > 0.0 { a * up[j] } else { a * lo[j] })
-                .collect();
-            let (amin, amax) = (activity_terms(&cmin), activity_terms(&cmax));
+            let (cmin, cmax, amin, amax) = row_activity_bounds(&rows[i], &lo, &up);
             if (amin.1 == 0 && amin.0 > ru[i] + feas(ru[i]))
                 || (amax.1 == 0 && amax.0 < rl[i] - feas(rl[i]))
             {
@@ -564,18 +595,7 @@ fn presolve(model: &MipModel, int_tol: f64) -> Result<Option<Presolved>, Minepla
             .filter(|e| !fixed_col[e.0])
             .collect();
         let (l, u) = (rl[i] - shift, ru[i] - shift);
-        let amin = activity_terms(
-            &entries
-                .iter()
-                .map(|&(j, a)| if a > 0.0 { a * lo[j] } else { a * up[j] })
-                .collect::<Vec<_>>(),
-        );
-        let amax = activity_terms(
-            &entries
-                .iter()
-                .map(|&(j, a)| if a > 0.0 { a * up[j] } else { a * lo[j] })
-                .collect::<Vec<_>>(),
-        );
+        let (_, _, amin, amax) = row_activity_bounds(&entries, &lo, &up);
         if entries.is_empty() {
             if 0.0 < l - feas(rl[i]) || 0.0 > u + feas(ru[i]) {
                 return Ok(None);
@@ -593,10 +613,7 @@ fn presolve(model: &MipModel, int_tol: f64) -> Result<Option<Presolved>, Minepla
     let packing: Vec<usize> = (0..kept.len())
         .filter(|&r| {
             let (l, u, e) = &kept[r];
-            *u == 1.0
-                && *l <= 0.0
-                && e.iter()
-                    .all(|&(j, a)| a == 1.0 && model.is_integer(j) && lo[j] == 0.0 && up[j] == 1.0)
+            is_packing_row(*l, *u, e, model, &lo, &up)
         })
         .collect();
     let mut drop = vec![false; kept.len()];
@@ -674,16 +691,14 @@ impl Packing {
         let n = lp.num_cols();
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (i, row) in rows.iter().enumerate() {
-            let is_packing = row.len() >= 2
-                && lp.row_upper()[i] == 1.0
-                && lp.row_lower()[i] <= 0.0
-                && row.iter().all(|&(j, a)| {
-                    a == 1.0
-                        && mip.is_integer(j)
-                        && lp.col_lower()[j] == 0.0
-                        && lp.col_upper()[j] == 1.0
-                });
-            if !is_packing {
+            if !is_packing_row(
+                lp.row_lower()[i],
+                lp.row_upper()[i],
+                row,
+                mip,
+                lp.col_lower(),
+                lp.col_upper(),
+            ) {
                 continue;
             }
             for &(a, _) in row {
@@ -1005,7 +1020,7 @@ fn round_and_swap(
 /// Shared, read-only state of the node workers.
 struct Ctx<'a> {
     lp: &'a LpModel,
-    scaled: ScaledLp<'a>,
+    scaled: ScaledLp,
     integer: Vec<bool>,
     root_lo: &'a [f64],
     root_up: &'a [f64],
@@ -1055,7 +1070,10 @@ impl Ctx<'_> {
         let mut iterations = 0;
         let cold = warm.is_some().then_some(None);
         for start in [Some(warm), cold].into_iter().flatten() {
-            match self.simplex.solve_node(&self.scaled, Some(bounds), start) {
+            match self
+                .simplex
+                .solve_node(self.lp, &self.scaled, Some(bounds), start)
+            {
                 Ok((sol, end)) => {
                     iterations += sol.iterations as u64;
                     if sol.status != LpStatus::IterationLimit {
@@ -1175,9 +1193,9 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
             }
             let dist = if d == 0 { v - v.floor() } else { v.ceil() - v };
             let guess = dist * pc.value(j, d == 1);
-            let child = ctx
-                .strong
-                .solve_node(&ctx.scaled, Some((&clo, &cup)), warm.as_ref());
+            let child =
+                ctx.strong
+                    .solve_node(ctx.lp, &ctx.scaled, Some((&clo, &cup)), warm.as_ref());
             // The child LP only ranks the candidate, so a failure costs no more than a guess.
             let Ok((child, _)) = child else {
                 *gain = guess;
@@ -1297,10 +1315,7 @@ impl BranchAndBoundSolver {
         st.validate()?;
         let clock = Instant::now();
         let orig = model.lp();
-        let to_score = match orig.sense() {
-            Sense::Maximize => 1.0,
-            Sense::Minimize => -1.0,
-        };
+        let to_score = -orig.sense().sign();
         let feas_tol = 1e-6;
         // True when `x` is feasible, whether it improves the incumbent or not.
         let offer = |inc: &mut Option<(f64, Vec<f64>)>, x: Vec<f64>| {
@@ -1404,30 +1419,25 @@ impl BranchAndBoundSolver {
         let simplex = SimplexSolver::new(st.lp);
 
         // Root clique, odd-cycle Chvatal-Gomory and MIR cuts on the set-packing structure.
-        let rows_of = |lp: &LpModel| {
-            let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); lp.num_rows()];
-            for j in 0..lp.num_cols() {
-                for &(i, a) in lp.column(j) {
-                    rows[i].push((j, a));
-                }
-            }
-            rows
-        };
         let packing = Packing::new(mip, &rows_of(&wlp));
         let mut root: Option<WarmStart> = None;
+        let mut last_scaled: Option<ScaledLp> = None;
         if !packing.is_empty() {
             let mut seen = HashSet::new();
             let mut seen_odd = HashSet::new();
             for _ in 0..CUT_ROUNDS {
                 // Without an LP solution there is nothing to cut; the root node tries again.
-                let solved = simplex.solve_node(&ScaledLp::new(&wlp), None, root.as_ref());
+                let s = ScaledLp::new(&wlp);
+                let solved = simplex.solve_node(&wlp, &s, None, root.as_ref());
                 let Ok((sol, end)) = solved else {
                     root = None;
+                    last_scaled = Some(s);
                     break;
                 };
                 lp_iters += sol.iterations as u64;
                 if sol.status != LpStatus::Optimal {
                     root = None;
+                    last_scaled = Some(s);
                     break;
                 }
                 let mut cuts: Vec<(Vec<(usize, f64)>, f64)> = packing
@@ -1440,6 +1450,7 @@ impl BranchAndBoundSolver {
                 }
                 root = end;
                 if cuts.is_empty() {
+                    last_scaled = Some(s);
                     break;
                 }
                 for (entries, rhs) in cuts {
@@ -1458,7 +1469,7 @@ impl BranchAndBoundSolver {
         let integer: Vec<bool> = (0..n).map(|j| mip.is_integer(j)).collect();
         let ctx = Ctx {
             lp: &wlp,
-            scaled: ScaledLp::new(&wlp),
+            scaled: last_scaled.unwrap_or_else(|| ScaledLp::new(&wlp)),
             pure_integer: integer.iter().all(|&b| b),
             integer,
             root_lo: &root_lo,
@@ -1507,15 +1518,17 @@ impl BranchAndBoundSolver {
                 .is_some_and(|(v, _)| bound <= v + prune_tol(*v, bound))
         };
 
-        let status = 'search: loop {
-            let open_best = heap
-                .peek()
+        let open_best = |heap: &BinaryHeap<Node>, dive: &Option<Node>, pruned: f64, fail: f64| {
+            heap.peek()
                 .map(|nd| nd.bound)
                 .into_iter()
                 .chain(dive.as_ref().map(|nd| nd.bound))
-                .fold(f64::NEG_INFINITY, f64::max);
+                .fold(pruned.max(fail), f64::max)
+        };
+
+        let status = 'search: loop {
             if let Some((inc, _)) = &incumbent {
-                let upper = open_best.max(pruned_max).max(failed_max).max(*inc);
+                let upper = open_best(&heap, &dive, pruned_max, failed_max).max(*inc);
                 let gap = upper - inc;
                 if gap <= st.abs_gap || gap / upper.abs().max(1e-12) <= st.rel_gap {
                     break MipStatus::Optimal;
@@ -1640,15 +1653,9 @@ impl BranchAndBoundSolver {
             }
         };
 
-        let open_best = heap
-            .iter()
-            .map(|nd| nd.bound)
-            .chain(dive.as_ref().map(|nd| nd.bound))
-            .fold(f64::NEG_INFINITY, f64::max)
-            .max(pruned_max)
-            .max(failed_max);
+        let bound_open = open_best(&heap, &dive, pruned_max, failed_max);
         Ok(finish(
-            status, incumbent, open_best, nodes, failed, lp_iters,
+            status, incumbent, bound_open, nodes, failed, lp_iters,
         ))
     }
 }

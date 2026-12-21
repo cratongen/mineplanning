@@ -1,3 +1,15 @@
+/// Single SplitMix64 finalizer step.
+pub const fn splitmix64_mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Deterministic float in `[0, 1)` from a 64-bit integer via SplitMix64.
+pub fn splitmix64_unit(z: u64) -> f64 {
+    (splitmix64_mix(z) >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+}
+
 /// SplitMix64 expands one seed into the four words [`Xoshiro256PlusPlus`] stores.
 #[derive(Clone, Debug)]
 pub struct SplitMix64 {
@@ -11,10 +23,7 @@ impl SplitMix64 {
 
     pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        splitmix64_mix(self.state)
     }
 }
 

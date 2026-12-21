@@ -2,20 +2,19 @@
 //! probabilities, probability shells, the spread and downside risk of block-set totals over
 //! realisations, and the frontier of pits that trade expected value against downside risk.
 
-use std::collections::BTreeMap;
-
 use mineplanning_core::{
-    BlockGrid, BlockValuation, Column, ColumnValues, EconomicModel, MemoryBudget,
-    MineplanningError, NeumaierSum, ScenarioAttributes, Table, evaluate_economics,
-    evaluate_expected_economics,
+    BlockGrid, BlockValuation, Column, EconomicModel, MemoryBudget, MineplanningError, NeumaierSum,
+    ScenarioAttributes, Table, check_probabilities, evaluate_expected_economics,
+    evaluate_realisation_economics, from_json_str, to_json_string,
 };
 use mineplanning_solver::{
-    PrecedenceGraph, PseudoflowWorkspace, SelectionRule, SolveRecord, pseudoflow::run_workspace,
-    solve_max_closure,
+    PrecedenceGraph, PseudoflowWorkspace, SelectionRule, SolveRecord, solve_max_closure,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::upit::{PitResult, check_nodes, pit_result_from_valuation};
+use crate::upit::{
+    PitResult, check_nodes, pit_result_from_valuation, pit_summary_columns, solve_closure_step,
+};
 
 /// Probabilities sum to 1 within this tolerance (as in `evaluate_expected_economics`), so
 /// thresholds on summed probabilities use it too.
@@ -59,49 +58,20 @@ impl RealisationPits {
 
     /// One row per realisation: its probability and its pit's totals.
     pub fn to_table(&self) -> Table {
-        let s = self.pits.len();
-        let mut cols: [Vec<f64>; 5] = Default::default();
-        for p in &self.pits {
-            cols[0].push(p.total_tonnes);
-            cols[1].push(p.ore_tonnes);
-            cols[2].push(p.waste_tonnes);
-            cols[3].push(p.strip_ratio);
-            cols[4].push(p.total_value);
-        }
-        let [total, ore, waste, sr, value] = cols;
-        Table {
-            columns: vec![
-                i32_col("realisation", (0..s as i32).collect()),
-                f64_col("probability", None, self.probabilities.clone()),
-                Column {
-                    name: "blocks".into(),
-                    unit: None,
-                    values: ColumnValues::I64(
-                        self.pits
-                            .iter()
-                            .map(|p| p.mask.iter().filter(|&&b| b).count() as i64)
-                            .collect(),
-                    ),
-                },
-                f64_col("total_tonnes", Some("t"), total),
-                f64_col("ore_tonnes", Some("t"), ore),
-                f64_col("waste_tonnes", Some("t"), waste),
-                f64_col("strip_ratio", None, sr),
-                f64_col("total_value", Some("currency"), value),
-            ],
-            crs: None,
-            length_unit: None,
-        }
+        let mut columns = vec![
+            Column::i32("realisation", (0..self.pits.len() as i32).collect()),
+            Column::f64("probability", None, self.probabilities.clone()),
+        ];
+        columns.extend(pit_summary_columns(self.pits.iter(), true));
+        Table::new(columns)
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let res: Self = serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not a RealisationPits JSON: {e}"))
-        })?;
+        let res: Self = from_json_str(text, "RealisationPits")?;
         let n = res.mining_probability.len();
         if res.pits.is_empty()
             || res.pits.len() != res.probabilities.len()
@@ -147,7 +117,7 @@ pub fn solve_realisation_pits(
     rule: SelectionRule,
 ) -> Result<RealisationPits, MineplanningError> {
     check_nodes(grid, graph)?;
-    let probabilities = scenario_probabilities(grid.n_blocks(), attrs)?;
+    let probabilities = attrs.validate_probabilities(grid.n_blocks())?;
     let mut mining_probability = vec![0.0; grid.n_blocks()];
     let mut pits = Vec::with_capacity(attrs.n_scenarios);
     for (k, &p) in probabilities.iter().enumerate() {
@@ -242,7 +212,7 @@ pub fn evaluate_set_risk_with(
             "quantiles {quantiles:?} give two columns the same percent label"
         )));
     }
-    let probabilities = scenario_probabilities(n, attrs)?;
+    let probabilities = attrs.validate_probabilities(n)?;
     let s = probabilities.len();
     // totals[set][total][realisation]
     let mut totals = vec![[(); 5].map(|_| vec![0.0; s]); sets.len()];
@@ -270,16 +240,13 @@ pub fn evaluate_set_risk_with(
 
     let n_sets = sets.len();
     let mut summary = vec![
-        i32_col("set", (0..n_sets as i32).collect()),
-        Column {
-            name: "blocks".into(),
-            unit: None,
-            values: ColumnValues::I64(
-                sets.iter()
-                    .map(|m| m.iter().filter(|&&b| b).count() as i64)
-                    .collect(),
-            ),
-        },
+        Column::i32("set", (0..n_sets as i32).collect()),
+        Column::i64(
+            "blocks",
+            sets.iter()
+                .map(|m| m.iter().filter(|&&b| b).count() as i64)
+                .collect(),
+        ),
     ];
     for (t, (name, unit)) in TOTALS.iter().enumerate() {
         let stats: Vec<Vec<f64>> = totals
@@ -291,8 +258,8 @@ pub fn evaluate_set_risk_with(
             .map(String::from)
             .chain(labels.iter().cloned());
         for (j, stat) in stat_names.enumerate() {
-            summary.push(f64_col(
-                &format!("{name}_{stat}"),
+            summary.push(Column::f64(
+                format!("{name}_{stat}"),
                 Some(unit),
                 stats.iter().map(|v| v[j]).collect(),
             ));
@@ -304,12 +271,12 @@ pub fn evaluate_set_risk_with(
         .map(|set| downside(&set[4], &probabilities, target, alpha).0)
         .collect();
     let risk_col = |name: &str, f: fn(&DownsideRisk) -> f64| {
-        f64_col(name, Some("currency"), downside.iter().map(f).collect())
+        Column::f64(name, Some("currency"), downside.iter().map(f).collect())
     };
     summary.push(risk_col("value_target", |d| d.target));
     summary.push(risk_col("value_semi_deviation", |d| d.semi_deviation));
     summary.push(risk_col("value_cvar", |d| d.cvar));
-    summary.push(f64_col(
+    summary.push(Column::f64(
         "value_cv",
         None,
         downside
@@ -319,21 +286,21 @@ pub fn evaluate_set_risk_with(
     ));
 
     let mut by_realisation = vec![
-        i32_col(
+        Column::i32(
             "set",
             (0..n_sets as i32)
                 .flat_map(|k| std::iter::repeat_n(k, s))
                 .collect(),
         ),
-        i32_col(
+        Column::i32(
             "realisation",
             (0..n_sets).flat_map(|_| 0..s as i32).collect(),
         ),
-        f64_col("probability", None, probabilities.repeat(n_sets)),
+        Column::f64("probability", None, probabilities.repeat(n_sets)),
     ];
     for (t, (name, unit)) in TOTALS.iter().enumerate() {
-        by_realisation.push(f64_col(
-            name,
+        by_realisation.push(Column::f64(
+            *name,
             Some(unit),
             totals
                 .iter()
@@ -341,14 +308,9 @@ pub fn evaluate_set_risk_with(
                 .collect(),
         ));
     }
-    let table = |columns| Table {
-        columns,
-        crs: None,
-        length_unit: None,
-    };
     Ok(SetRiskProfile {
-        summary: table(summary),
-        by_realisation: table(by_realisation),
+        summary: Table::new(summary),
+        by_realisation: Table::new(by_realisation),
     })
 }
 
@@ -419,20 +381,20 @@ fn check_downside(target: Option<f64>, alpha: f64) -> Result<(), MineplanningErr
     Ok(())
 }
 
+fn sorted_positive_indices(x: &[f64], p: &[f64]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..x.len()).filter(|&k| p[k] > 0.0).collect();
+    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]).then(a.cmp(&b)));
+    order
+}
+
 /// [`DownsideRisk`] of `x` under `p`, and the shortfall `max(0, T - x_l)` of each realisation.
 /// Without a `target` the shortfalls and the standard deviation come from the deviations
 /// above the smallest value, so values that are all equal give exactly zero.
 fn downside(x: &[f64], p: &[f64], target: Option<f64>, alpha: f64) -> (DownsideRisk, Vec<f64>) {
-    let weighted = |f: &dyn Fn(usize) -> f64| {
-        let mut sum = NeumaierSum::new();
-        for (k, pk) in p.iter().enumerate() {
-            sum.add(pk * f(k));
-        }
-        sum.total()
-    };
+    let weighted =
+        |f: &dyn Fn(usize) -> f64| NeumaierSum::sum(p.iter().enumerate().map(|(k, &pk)| pk * f(k)));
     let expected_value = weighted(&|k| x[k]);
-    let mut order: Vec<usize> = (0..x.len()).filter(|&k| p[k] > 0.0).collect();
-    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]).then(a.cmp(&b)));
+    let order = sorted_positive_indices(x, p);
     let base = x[order[0]];
     let above = weighted(&|k| x[k] - base);
     let shortfall: Vec<f64> = x
@@ -537,57 +499,38 @@ pub struct PitRiskFrontier {
 impl PitRiskFrontier {
     /// One row per pit.
     pub fn to_table(&self) -> Table {
-        let currency = |name: &str, f: &dyn Fn(&FrontierPit) -> f64| {
-            f64_col(name, Some("currency"), self.points.iter().map(f).collect())
+        let col = |name: &str, unit: Option<&str>, f: fn(&FrontierPit) -> f64| {
+            Column::f64(name, unit, self.points.iter().map(f).collect())
         };
-        let tonnes = |name: &str, f: &dyn Fn(&PitResult) -> f64| {
-            f64_col(
-                name,
-                Some("t"),
-                self.points.iter().map(|p| f(&p.pit)).collect(),
-            )
-        };
-        let plain = |name: &str, f: &dyn Fn(&FrontierPit) -> f64| {
-            f64_col(name, None, self.points.iter().map(f).collect())
-        };
-        Table {
-            columns: vec![
-                i32_col("point", (0..self.points.len() as i32).collect()),
-                plain("risk_aversion", &|p| p.risk_aversion),
-                Column {
-                    name: "blocks".into(),
-                    unit: None,
-                    values: ColumnValues::I64(
-                        self.points
-                            .iter()
-                            .map(|p| p.pit.mask.iter().filter(|&&b| b).count() as i64)
-                            .collect(),
-                    ),
-                },
-                tonnes("total_tonnes", &|p| p.total_tonnes),
-                tonnes("ore_tonnes", &|p| p.ore_tonnes),
-                tonnes("waste_tonnes", &|p| p.waste_tonnes),
-                plain("strip_ratio", &|p| p.pit.strip_ratio),
-                currency("expected_value", &|p| p.risk.expected_value),
-                currency("target", &|p| p.risk.target),
-                currency("semi_deviation", &|p| p.risk.semi_deviation),
-                currency("cvar", &|p| p.risk.cvar),
-                plain("cv", &|p| p.risk.coefficient_of_variation()),
-                currency("lagrangian_gap", &|p| p.lagrangian_gap),
-            ],
-            crs: None,
-            length_unit: None,
-        }
+        let mut columns = vec![
+            Column::i32("point", (0..self.points.len() as i32).collect()),
+            col("risk_aversion", None, |p| p.risk_aversion),
+        ];
+        columns.extend(pit_summary_columns(
+            self.points.iter().map(|p| &p.pit),
+            false,
+        ));
+        columns.extend([
+            col("expected_value", Some("currency"), |p| {
+                p.risk.expected_value
+            }),
+            col("target", Some("currency"), |p| p.risk.target),
+            col("semi_deviation", Some("currency"), |p| {
+                p.risk.semi_deviation
+            }),
+            col("cvar", Some("currency"), |p| p.risk.cvar),
+            col("cv", None, |p| p.risk.coefficient_of_variation()),
+            col("lagrangian_gap", Some("currency"), |p| p.lagrangian_gap),
+        ]);
+        Table::new(columns)
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let res: Self = serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not a PitRiskFrontier JSON: {e}"))
-        })?;
+        let res: Self = from_json_str(text, "PitRiskFrontier")?;
         let s = res.probabilities.len();
         let n = res.points.first().map_or(0, |p| p.pit.mask.len());
         if res.points.is_empty()
@@ -696,7 +639,7 @@ pub fn pit_risk_frontier(
         ));
     }
     let n = grid.n_blocks();
-    let p = scenario_probabilities(n, attrs)?;
+    let p = attrs.validate_probabilities(n)?;
     let s = p.len();
     let ev = evaluate_expected_economics(grid, econ, attrs, Some(revenue_factor))?;
     MemoryBudget::resolve(None).ensure(
@@ -712,30 +655,13 @@ pub fn pit_risk_frontier(
     let mut workspace: Option<PseudoflowWorkspace> = None;
     let mut solve = |weights: &[f64]| -> Result<(Vec<bool>, SolveRecord), MineplanningError> {
         solves += 1;
-        if let Some(ws) = &mut workspace {
-            ws.warm_update(graph, weights)?;
-            let record = run_workspace(graph, ws, rule, true)?;
-            return Ok((ws.closure_mask(graph), record));
-        }
-        let mut ws = PseudoflowWorkspace::new(graph, weights)?;
-        let record = run_workspace(graph, &mut ws, rule, false)?;
-        let mask = ws.closure_mask(graph);
-        if options.warm_start {
-            workspace = Some(ws);
-        }
-        Ok((mask, record))
+        solve_closure_step(&mut workspace, graph, weights, rule, options.warm_start)
     };
     let candidate = |mask: Vec<bool>, record, weights: Vec<f64>| {
         let mined: Vec<u32> = (0..n as u32).filter(|&i| mask[i as usize]).collect();
         let v: Vec<f64> = values
             .iter()
-            .map(|col| {
-                let mut sum = NeumaierSum::new();
-                for &i in &mined {
-                    sum.add(col[i as usize]);
-                }
-                sum.total()
-            })
+            .map(|col| NeumaierSum::sum(mined.iter().map(|&i| col[i as usize])))
             .collect();
         let (risk, _) = downside(&v, &p, options.target, options.alpha);
         Candidate {
@@ -747,11 +673,7 @@ pub fn pit_risk_frontier(
         }
     };
     let dot = |a: &[f64], b: &dyn Fn(usize) -> f64| {
-        let mut sum = NeumaierSum::new();
-        for (k, ak) in a.iter().enumerate() {
-            sum.add(ak * b(k));
-        }
-        sum.total()
+        NeumaierSum::sum(a.iter().enumerate().map(|(k, &ak)| ak * b(k)))
     };
 
     let (mask, record) = solve(&ev.value)?;
@@ -885,13 +807,9 @@ pub fn pit_risk_frontier(
 /// `[mean, min, max, quantiles...]` of `x` under `p`; min, max and the quantiles skip
 /// realisations of zero probability.
 fn spread(x: &[f64], p: &[f64], quantiles: &[f64]) -> Vec<f64> {
-    let mut mean = NeumaierSum::new();
-    for (xs, ps) in x.iter().zip(p) {
-        mean.add(xs * ps);
-    }
-    let mut order: Vec<usize> = (0..x.len()).filter(|&k| p[k] > 0.0).collect();
-    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]).then(a.cmp(&b)));
-    let mut out = vec![mean.total(), x[order[0]], x[order[order.len() - 1]]];
+    let mean = NeumaierSum::sum(x.iter().zip(p).map(|(&xs, &ps)| xs * ps));
+    let order = sorted_positive_indices(x, p);
+    let mut out = vec![mean, x[order[0]], x[order[order.len() - 1]]];
     for &q in quantiles {
         let mut cum = 0.0;
         let mut pick = order[order.len() - 1];
@@ -907,62 +825,7 @@ fn spread(x: &[f64], p: &[f64], quantiles: &[f64]) -> Vec<f64> {
     out
 }
 
-/// Validated realisation probabilities of `attrs` (or `1 / S` each), after checking that
-/// density and every grade array hold `n` or `n * S` values.
-fn scenario_probabilities(
-    n: usize,
-    attrs: &ScenarioAttributes<'_>,
-) -> Result<Vec<f64>, MineplanningError> {
-    let s = attrs.n_scenarios;
-    if s == 0 {
-        return Err(MineplanningError::InvalidInput(
-            "n_scenarios must be at least 1".into(),
-        ));
-    }
-    let arrays = std::iter::once(("density".to_string(), attrs.density.len())).chain(
-        attrs
-            .grades
-            .iter()
-            .map(|(k, v)| (format!("grade {k}"), v.len())),
-    );
-    for (what, len) in arrays {
-        if len != n && len != n * s {
-            return Err(MineplanningError::InvalidInput(format!(
-                "{what} has {len} values; pass N = {n} or N * S = {} block-major values",
-                n * s
-            )));
-        }
-    }
-    let Some(p) = attrs.probabilities else {
-        return Ok(vec![1.0 / s as f64; s]);
-    };
-    if p.len() != s {
-        return Err(MineplanningError::InvalidInput(format!(
-            "probabilities has {} values for {s} realisations",
-            p.len()
-        )));
-    }
-    check_probabilities(p)?;
-    Ok(p.to_vec())
-}
-
-fn check_probabilities(p: &[f64]) -> Result<(), MineplanningError> {
-    if let Some(k) = p.iter().position(|v| !(v.is_finite() && *v >= 0.0)) {
-        return Err(MineplanningError::InvalidInput(format!(
-            "probabilities[{k}] must be finite and >= 0"
-        )));
-    }
-    let total: f64 = p.iter().sum();
-    if (total - 1.0).abs() > PROBABILITY_TOL {
-        return Err(MineplanningError::InvalidInput(format!(
-            "probabilities must sum to 1; they sum to {total}"
-        )));
-    }
-    Ok(())
-}
-
-/// Block valuation of realisation `k` alone; lengths were checked by
-/// [`scenario_probabilities`].
+/// Block valuation of realisation `k` alone, tagging validation errors with the realisation index.
 fn realisation_valuation(
     grid: &BlockGrid,
     econ: &EconomicModel,
@@ -970,50 +833,25 @@ fn realisation_valuation(
     k: usize,
     revenue_factor: f64,
 ) -> Result<BlockValuation, MineplanningError> {
-    let n = grid.n_blocks();
-    let s = attrs.n_scenarios;
-    let pick = |v: &[f64]| -> Vec<f64> {
-        if v.len() == n {
-            v.to_vec()
-        } else {
-            (0..n).map(|i| v[i * s + k]).collect()
-        }
-    };
-    let density = pick(attrs.density);
-    let grades: BTreeMap<String, Vec<f64>> = attrs
-        .grades
-        .iter()
-        .map(|(name, v)| (name.clone(), pick(v)))
-        .collect();
-    evaluate_economics(grid, econ, &density, &grades, Some(revenue_factor)).map_err(|e| match e {
-        MineplanningError::InvalidInput(msg) => {
-            MineplanningError::InvalidInput(format!("realisation {k}: {msg}"))
-        }
-        other => other,
-    })
-}
-
-fn f64_col(name: &str, unit: Option<&str>, values: Vec<f64>) -> Column {
-    Column {
-        name: name.into(),
-        unit: unit.map(Into::into),
-        values: ColumnValues::F64(values),
-    }
-}
-
-fn i32_col(name: &str, values: Vec<i32>) -> Column {
-    Column {
-        name: name.into(),
-        unit: None,
-        values: ColumnValues::I32(values),
-    }
+    evaluate_realisation_economics(grid, econ, attrs, k, Some(revenue_factor)).map_err(
+        |e| match e {
+            MineplanningError::InvalidInput(msg) => {
+                MineplanningError::InvalidInput(format!("realisation {k}: {msg}"))
+            }
+            other => other,
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::upit::{solve_ultimate_pit, solve_ultimate_pit_expected};
-    use mineplanning_core::{Destination, DestinationKind, evaluate_expected_economics};
+    use mineplanning_core::{
+        ColumnValues, Destination, DestinationKind, evaluate_economics, evaluate_expected_economics,
+    };
 
     const NX: usize = 8;
     const NZ: usize = 4;

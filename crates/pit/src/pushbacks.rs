@@ -2,16 +2,19 @@
 //! with minimum mining and pushback width enforced by shrinking deferral.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use mineplanning_core::{
     BlockGrid, BlockValuation, EconomicModel, MineplanningError, NeumaierSum, evaluate_economics,
+    from_json_str, to_json_string,
 };
 use mineplanning_solver::{MipSettings, PrecedenceGraph};
 use serde::{Deserialize, Serialize};
 
-use crate::morphology::{disc_offsets, min_width_mip, open};
+use crate::morphology::{UnionFind, disc_offsets, min_width_mip, open};
 use crate::reserves::{PitReserves, evaluate_pit_reserves};
 use crate::shells::NestedShellsResult;
+use crate::upit::check_nodes;
 
 /// How each bench increment is reduced to a union of minimum-width discs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,13 +133,11 @@ impl PushbackRules {
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let rules: Self = serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not a PushbackRules JSON: {e}"))
-        })?;
+        let rules: Self = from_json_str(text, "PushbackRules")?;
         rules.validate()?;
         Ok(rules)
     }
@@ -200,13 +201,11 @@ impl PushbackResult {
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let res: Self = serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not a PushbackResult JSON: {e}"))
-        })?;
+        let res: Self = from_json_str(text, "PushbackResult")?;
         let k = res.num_phases as i32;
         if res.phase_of_block.iter().any(|&p| p < -1 || p >= k)
             || res.phase_parent.len() != res.num_phases
@@ -353,6 +352,15 @@ impl SegmentCost {
     }
 }
 
+fn backtrack_ends(arg: &[Vec<usize>], k: usize, mut j: usize) -> Vec<usize> {
+    let mut ends = vec![0; k];
+    for kk in (1..=k).rev() {
+        ends[kk - 1] = j;
+        j = arg[kk][j];
+    }
+    ends
+}
+
 /// Exact tonnage-bounded 1D weighted k-means over sorted distinct `values`
 /// with group masses `masses`: split `0..n` into `k` contiguous groups, each of
 /// mass in `[L, U]` (`L = low * M / k`, `U = high * M / k`), minimising the total
@@ -402,13 +410,7 @@ pub fn cluster_phases_dp(
     if d[k][n] == inf {
         return None;
     }
-    let mut ends = vec![0; k];
-    let mut j = n;
-    for kk in (1..=k).rev() {
-        ends[kk - 1] = j;
-        j = arg[kk][j];
-    }
-    Some((ends, d[k][n]))
+    Some((backtrack_ends(&arg, k, n), d[k][n]))
 }
 
 /// Shell matching: the `k` cut ends whose cumulative masses are closest (least
@@ -445,13 +447,7 @@ fn match_shells(masses: &[f64], k: usize) -> Vec<usize> {
             }
         }
     }
-    let mut ends = vec![0; k];
-    let mut j = n;
-    for i in (1..=k).rev() {
-        ends[i - 1] = j;
-        j = arg[i][j];
-    }
-    ends
+    backtrack_ends(&arg, k, n)
 }
 
 /// Largest subset of `set` closed under `graph`: drop every member with a
@@ -484,22 +480,21 @@ struct Benches {
     ny: usize,
     cell: Vec<usize>,
     bench: Vec<usize>,
-    nodes_of_bench: Vec<Vec<usize>>,
+    nodes_of_bench: Vec<Range<usize>>,
 }
 
 impl Benches {
     fn new(grid: &BlockGrid) -> Self {
-        let (nx, ny, nz) = (grid.nx() as usize, grid.ny() as usize, grid.nz() as usize);
+        let (nx, ny) = (grid.nx() as usize, grid.ny() as usize);
         let n = grid.n_blocks();
         let mut cell = Vec::with_capacity(n);
         let mut bench = Vec::with_capacity(n);
-        let mut nodes_of_bench = vec![Vec::new(); nz];
         for b in 0..n {
             let (ix, iy, iz) = grid.ijk_of_node(b);
             cell.push(ix as usize + nx * iy as usize);
             bench.push(iz as usize);
-            nodes_of_bench[iz as usize].push(b);
         }
+        let nodes_of_bench = (0..grid.nz()).map(|iz| grid.bench_node_range(iz)).collect();
         Self {
             nx,
             ny,
@@ -528,11 +523,7 @@ fn shrinking_deferral(
     loop {
         let mut changed = false;
         for nodes in &benches.nodes_of_bench {
-            let inc: Vec<usize> = nodes
-                .iter()
-                .copied()
-                .filter(|&b| cand[b] && !prev[b])
-                .collect();
+            let inc: Vec<usize> = nodes.clone().filter(|&b| cand[b] && !prev[b]).collect();
             if inc.is_empty() {
                 continue;
             }
@@ -561,14 +552,6 @@ fn shrinking_deferral(
     }
 }
 
-fn find(parent: &mut [usize], mut a: usize) -> usize {
-    while parent[a] != a {
-        parent[a] = parent[parent[a]];
-        a = parent[a];
-    }
-    a
-}
-
 /// Connected components of the increment `members` (sorted block ids), joined
 /// along precedence arcs and same-bench edge-adjacent cells, ordered by ascending
 /// tonnage-weighted mean ordering value, then by smallest block id.
@@ -581,13 +564,7 @@ fn increment_components(
 ) -> Vec<Vec<usize>> {
     let pos: std::collections::HashMap<usize, usize> =
         members.iter().enumerate().map(|(i, &b)| (b, i)).collect();
-    let mut parent: Vec<usize> = (0..members.len()).collect();
-    let union = |a: usize, b: usize, parent: &mut Vec<usize>| {
-        let (ra, rb) = (find(parent, a), find(parent, b));
-        if ra != rb {
-            parent[ra.max(rb)] = ra.min(rb);
-        }
-    };
+    let mut uf = UnionFind::new(members.len());
     let mut by_cell: std::collections::HashMap<(usize, usize), usize> = Default::default();
     for (i, &b) in members.iter().enumerate() {
         by_cell.insert((benches.bench[b], benches.cell[b]), i);
@@ -596,7 +573,7 @@ fn increment_components(
     for (i, &b) in members.iter().enumerate() {
         for &p in graph.predecessors(b as u32) {
             if let Some(&j) = pos.get(&(p as usize)) {
-                union(i, j, &mut parent);
+                uf.union(i, j);
             }
         }
         let (z, c) = (benches.bench[b], benches.cell[b]);
@@ -604,18 +581,17 @@ fn increment_components(
         if ix + 1 < nx
             && let Some(&j) = by_cell.get(&(z, c + 1))
         {
-            union(i, j, &mut parent);
+            uf.union(i, j);
         }
         if iy + 1 < benches.ny
             && let Some(&j) = by_cell.get(&(z, c + nx))
         {
-            union(i, j, &mut parent);
+            uf.union(i, j);
         }
     }
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for i in 0..members.len() {
-        let r = find(&mut parent, i);
-        groups.entry(r).or_default().push(members[i]);
+    for (i, &b) in members.iter().enumerate() {
+        groups.entry(uf.find(i)).or_default().push(b);
     }
     let mut comps: Vec<(f64, usize, Vec<usize>)> = groups
         .into_values()
@@ -666,13 +642,8 @@ pub fn select_pushbacks(
     revenue_factor: f64,
 ) -> Result<PushbackResult, MineplanningError> {
     rules.validate()?;
+    check_nodes(grid, graph)?;
     let n = grid.n_blocks();
-    if graph.n_nodes() as usize != n {
-        return Err(MineplanningError::InvalidInput(format!(
-            "graph has {} nodes; the block model has {n} blocks",
-            graph.n_nodes()
-        )));
-    }
     let val = evaluate_economics(grid, econ, density, grades, Some(revenue_factor))?;
     let ord = ordering(graph, n, source)?;
     let nv = ord.values.len();
@@ -689,15 +660,25 @@ pub fn select_pushbacks(
     }
     let masses: Vec<f64> = masses.into_iter().map(|s| s.total()).collect();
     let k = rules.num_phases;
-    let (ends, clustering) = match cluster_phases_dp(
+    let (ends, clustering, cluster_objective) = match cluster_phases_dp(
         &ord.values,
         &masses,
         k,
         rules.tonnage_bounds_ratio,
     ) {
-        Some((ends, _)) => (ends, ClusteringMethod::Dp),
+        Some((ends, obj)) => (ends, ClusteringMethod::Dp, obj),
         None => match source {
-            PhaseOrdering::Shells(_) => (match_shells(&masses, k), ClusteringMethod::ShellMatching),
+            PhaseOrdering::Shells(_) => {
+                let ends = match_shells(&masses, k);
+                let cost = SegmentCost::new(&ord.values, &masses);
+                let mut obj = 0.0;
+                let mut start = 0;
+                for &e in &ends {
+                    obj += cost.sse(start, e);
+                    start = e;
+                }
+                (ends, ClusteringMethod::ShellMatching, obj)
+            }
             PhaseOrdering::ExtractionTime { .. } => {
                 let total: f64 = masses.iter().sum();
                 let (lo, hi) = rules.tonnage_bounds_ratio;
@@ -710,13 +691,6 @@ pub fn select_pushbacks(
             }
         },
     };
-    let cost = SegmentCost::new(&ord.values, &masses);
-    let mut cluster_objective = 0.0;
-    let mut start = 0;
-    for &e in &ends {
-        cluster_objective += cost.sse(start, e);
-        start = e;
-    }
     let thresholds: Vec<f64> = ends.iter().map(|&e| ord.values[e - 1]).collect();
     let raw_k = ends.len();
     let dropped_raw = k - raw_k;
@@ -766,26 +740,17 @@ pub fn select_pushbacks(
         component_tonnes_per_phase.push(
             comps
                 .iter()
-                .map(|c| {
-                    let mut s = NeumaierSum::new();
-                    for &b in c {
-                        s.add(val.tonnes[b]);
-                    }
-                    s.total()
-                })
+                .map(|c| NeumaierSum::sum(c.iter().map(|&b| val.tonnes[b])))
                 .collect(),
         );
-        if rules.split_components {
-            for c in comps {
-                let id = phase_parent.len() as i32;
-                for b in c {
-                    phase_of_block[b] = id;
-                }
-                phase_parent.push(p as i32);
-            }
+        let groups: Vec<&[usize]> = if rules.split_components {
+            comps.iter().map(Vec::as_slice).collect()
         } else {
+            vec![inc.as_slice()]
+        };
+        for group in groups {
             let id = phase_parent.len() as i32;
-            for &b in inc {
+            for &b in group {
                 phase_of_block[b] = id;
             }
             phase_parent.push(p as i32);

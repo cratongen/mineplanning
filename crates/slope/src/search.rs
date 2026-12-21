@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use mineplanning_core::{
-    BlockGrid, Column, ColumnValues, MineplanningError, Severity, SlopeSectorTable, Table,
-    ValidationFinding, ValidationReport,
+    BlockGrid, Column, MineplanningError, Severity, SlopeSectorTable, Table, ValidationFinding,
+    ValidationReport,
 };
 use mineplanning_design::pit_design::BenchString;
 use rayon::prelude::*;
@@ -14,7 +14,7 @@ use crate::gle::{
 };
 use crate::montecarlo::{StrengthUncertainty, run_monte_carlo};
 use crate::section::{Ground, block_section_grid, cut_slope_sections, project_surface};
-use crate::strength::{DomainStrength, StrengthModel};
+use crate::strength::{DomainStrength, StrengthModel, check_into_result, invalid};
 use mineplanning_design::topo::Topography;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,7 +28,7 @@ impl SearchMode {
         match text {
             "entry_exit" => Ok(Self::EntryExit),
             "grid_radius" => Ok(Self::GridRadius),
-            other => Err(MineplanningError::InvalidInput(format!(
+            other => Err(invalid(format!(
                 "search_mode {other:?} is not entry_exit or grid_radius"
             ))),
         }
@@ -84,10 +84,6 @@ impl Default for SlopeCheckParams {
             research: false,
         }
     }
-}
-
-fn invalid(message: impl Into<String>) -> MineplanningError {
-    MineplanningError::InvalidInput(message.into())
 }
 
 impl SlopeCheckParams {
@@ -278,6 +274,20 @@ fn circle(c: &[f64]) -> Option<Slip> {
     })
 }
 
+fn eval_in_window(
+    sec: &Section,
+    win: &Window,
+    slip: &Slip,
+    method: Method,
+    ep: &EvalParams,
+    lam0: f64,
+) -> Result<(f64, f64), crate::gle::Reject> {
+    in_window(sec, win, slip)?;
+    let sl = Slices::build(sec, slip, ep.n_slices, ep.crack)?;
+    let o = crate::gle::moment_point(sec, slip, &sl);
+    solve_method(sec, &sec.materials, &sl, method, o, lam0, ep).map(|s| (s.fos, s.lambda))
+}
+
 fn bishop(
     sec: &Section,
     win: &Window,
@@ -285,40 +295,7 @@ fn bishop(
     ep: &EvalParams,
 ) -> Result<f64, crate::gle::Reject> {
     let slip = circle(c).ok_or(crate::gle::Reject::Geometry)?;
-    in_window(sec, win, &slip)?;
-    let sl = Slices::build(sec, &slip, ep.n_slices, ep.crack)?;
-    solve_method(
-        sec,
-        &sec.materials,
-        &sl,
-        Method::Bishop,
-        [c[0], c[1]],
-        0.0,
-        ep,
-    )
-    .map(|s| s.fos)
-}
-
-fn mp(
-    sec: &Section,
-    win: &Window,
-    slip: &Slip,
-    ep: &EvalParams,
-    lam0: f64,
-) -> Result<(f64, f64), crate::gle::Reject> {
-    in_window(sec, win, slip)?;
-    let sl = Slices::build(sec, slip, ep.n_slices, ep.crack)?;
-    let o = crate::gle::moment_point(sec, slip, &sl);
-    solve_method(
-        sec,
-        &sec.materials,
-        &sl,
-        Method::MorgensternPrice,
-        o,
-        lam0,
-        ep,
-    )
-    .map(|s| (s.fos, s.lambda))
+    eval_in_window(sec, win, &slip, Method::Bishop, ep, 0.0).map(|(f, _)| f)
 }
 
 /// Compass search. Halves the step when no axis move improves; stops below
@@ -449,7 +426,9 @@ pub fn search_section(
     let bishop_min = refined.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
     let mp_vals: Vec<Option<(f64, f64)>> = refined
         .par_iter()
-        .map(|(c, _)| mp(sec, win, &circle(c)?, &ep, 0.0).ok())
+        .map(|(c, _)| {
+            eval_in_window(sec, win, &circle(c)?, Method::MorgensternPrice, &ep, 0.0).ok()
+        })
         .collect();
     let best = (0..mp_vals.len())
         .filter(|&i| mp_vals[i].is_some())
@@ -465,13 +444,16 @@ pub fn search_section(
             message: "no refined circle has an admissible Morgenstern-Price solution".into(),
         })?;
     let lam = Cell::new(mp_vals[best].unwrap().1);
-    let f_mp = |v: &[f64]| match circle(v).map(|s| mp(sec, win, &s, &ep, lam.get())) {
+    let mp_obj = |slip: Option<Slip>| match slip
+        .map(|s| eval_in_window(sec, win, &s, Method::MorgensternPrice, &ep, lam.get()))
+    {
         Some(Ok((x, l))) => {
             lam.set(l);
             x
         }
         _ => f64::INFINITY,
     };
+    let f_mp = |v: &[f64]| mp_obj(circle(v));
     let (c_best, f_best) = compass(&f_mp, &refined[best].0, 0.01 * h, 5e-4 * h, p.fos_tol, 200);
     let mut crit = circle(&c_best).expect("finite refined circle");
     if p.non_circular {
@@ -482,15 +464,7 @@ pub fn search_section(
         let base0: Vec<f64> = (0..N_VERTS)
             .map(|j| crit.base(ends.0 + (ends.1 - ends.0) * j as f64 / (N_VERTS - 1) as f64))
             .collect();
-        let f_poly = |v: &[f64]| match polyline(sec, ends, &base0, v)
-            .map(|s| mp(sec, win, &s, &ep, lam.get()))
-        {
-            Some(Ok((x, l))) => {
-                lam.set(l);
-                x
-            }
-            _ => f64::INFINITY,
-        };
+        let f_poly = |v: &[f64]| mp_obj(polyline(sec, ends, &base0, v));
         let (v, f_nc) = compass(&f_poly, &[0.0; N_VERTS], 0.02 * h, 1e-3 * h, p.fos_tol, 600);
         if f_nc < f_best - 1e-12 {
             crit = polyline(sec, ends, &base0, &v).expect("feasible refined polyline");
@@ -529,39 +503,32 @@ pub struct SliceTable {
 
 impl SliceTable {
     pub fn to_table(&self) -> Table {
-        let f = |name: &str, unit: Option<&str>, v: &Vec<f64>| Column {
-            name: name.into(),
-            unit: unit.map(str::to_string),
-            values: ColumnValues::F64(v.clone()),
-        };
-        Table {
-            columns: vec![
-                f("x_left", Some("m"), &self.x_left),
-                f("x_right", Some("m"), &self.x_right),
-                f("y_base_left", Some("m"), &self.y_base_left),
-                f("y_base_right", Some("m"), &self.y_base_right),
-                f("weight_kn", Some("kN/m"), &self.weight_kn),
-                f("x_weight", Some("m"), &self.x_weight),
-                f("alpha_deg", Some("deg"), &self.alpha_deg),
-                f("base_length_m", Some("m"), &self.base_length_m),
-                f("pore_pressure_kpa", Some("kPa"), &self.pore_pressure_kpa),
-                f("cohesion_kpa", Some("kPa"), &self.cohesion_kpa),
-                f("friction_deg", Some("deg"), &self.friction_deg),
-                f("normal_kn", Some("kN/m"), &self.normal_kn),
-                f("shear_kn", Some("kN/m"), &self.shear_kn),
-                f("e_left_kn", Some("kN/m"), &self.e_left_kn),
-                f("e_right_kn", Some("kN/m"), &self.e_right_kn),
-                f("x_left_kn", Some("kN/m"), &self.x_left_kn),
-                f("x_right_kn", Some("kN/m"), &self.x_right_kn),
-                Column {
-                    name: "domain".into(),
-                    unit: None,
-                    values: ColumnValues::I32(self.domain.clone()),
-                },
-            ],
-            crs: None,
-            length_unit: Some("m".into()),
-        }
+        let mut table = Table::new(vec![
+            Column::f64("x_left", Some("m"), self.x_left.clone()),
+            Column::f64("x_right", Some("m"), self.x_right.clone()),
+            Column::f64("y_base_left", Some("m"), self.y_base_left.clone()),
+            Column::f64("y_base_right", Some("m"), self.y_base_right.clone()),
+            Column::f64("weight_kn", Some("kN/m"), self.weight_kn.clone()),
+            Column::f64("x_weight", Some("m"), self.x_weight.clone()),
+            Column::f64("alpha_deg", Some("deg"), self.alpha_deg.clone()),
+            Column::f64("base_length_m", Some("m"), self.base_length_m.clone()),
+            Column::f64(
+                "pore_pressure_kpa",
+                Some("kPa"),
+                self.pore_pressure_kpa.clone(),
+            ),
+            Column::f64("cohesion_kpa", Some("kPa"), self.cohesion_kpa.clone()),
+            Column::f64("friction_deg", Some("deg"), self.friction_deg.clone()),
+            Column::f64("normal_kn", Some("kN/m"), self.normal_kn.clone()),
+            Column::f64("shear_kn", Some("kN/m"), self.shear_kn.clone()),
+            Column::f64("e_left_kn", Some("kN/m"), self.e_left_kn.clone()),
+            Column::f64("e_right_kn", Some("kN/m"), self.e_right_kn.clone()),
+            Column::f64("x_left_kn", Some("kN/m"), self.x_left_kn.clone()),
+            Column::f64("x_right_kn", Some("kN/m"), self.x_right_kn.clone()),
+            Column::i32("domain", self.domain.clone()),
+        ]);
+        table.length_unit = Some("m".into());
+        table
     }
 }
 
@@ -753,16 +720,15 @@ impl SlopeAcceptance {
         pof_max: f64,
         source: String,
     ) -> Result<Self, MineplanningError> {
-        let a = Self {
-            overall,
-            fos_min,
-            pof_max,
-            source,
-        };
-        let mut report = ValidationReport::default();
-        a.check(&mut report);
-        report.into_result()?;
-        Ok(a)
+        check_into_result(
+            Self {
+                overall,
+                fos_min,
+                pof_max,
+                source,
+            },
+            Self::check,
+        )
     }
 
     /// Appends every input error of this criterion to `report` instead of
@@ -980,40 +946,21 @@ impl SlopeCheckResult {
                 a.is_some_and(|a| fmp >= a.fos_min && worst.is_none_or(|w| w.0 <= a.pof_max)),
             );
         }
-        let f = |name: &str, v: Vec<f64>| Column {
-            name: name.into(),
-            unit: None,
-            values: ColumnValues::F64(v),
-        };
-        let i = |name: &str, v: Vec<i32>| Column {
-            name: name.into(),
-            unit: None,
-            values: ColumnValues::I32(v),
-        };
-        let b = |name: &str, v: Vec<bool>| Column {
-            name: name.into(),
-            unit: None,
-            values: ColumnValues::Bool(v),
-        };
-        Table {
-            columns: vec![
-                i("sector", sector),
-                i("domain", domain),
-                b("overall", overall),
-                i("n_sections", count),
-                f("fos_morgenstern_price", mp),
-                f("fos_spencer", sp),
-                f("fos_bishop", bi),
-                f("fos_janbu_corrected", ja),
-                f("pof", pof),
-                b("pof_is_upper_bound", ub),
-                f("fos_min", req),
-                f("pof_max", allow),
-                b("passes", pass),
-            ],
-            crs: None,
-            length_unit: None,
-        }
+        Table::new(vec![
+            Column::i32("sector", sector),
+            Column::i32("domain", domain),
+            Column::bool("overall", overall),
+            Column::i32("n_sections", count),
+            Column::f64("fos_morgenstern_price", None, mp),
+            Column::f64("fos_spencer", None, sp),
+            Column::f64("fos_bishop", None, bi),
+            Column::f64("fos_janbu_corrected", None, ja),
+            Column::f64("pof", None, pof),
+            Column::bool("pof_is_upper_bound", ub),
+            Column::f64("fos_min", None, req),
+            Column::f64("pof_max", None, allow),
+            Column::bool("passes", pass),
+        ])
     }
 }
 

@@ -26,6 +26,20 @@ impl NeumaierSum {
     pub fn total(self) -> f64 {
         self.sum + self.c
     }
+
+    pub fn sum(iter: impl IntoIterator<Item = f64>) -> f64 {
+        iter.into_iter().collect::<Self>().total()
+    }
+}
+
+impl FromIterator<f64> for NeumaierSum {
+    fn from_iter<I: IntoIterator<Item = f64>>(iter: I) -> Self {
+        let mut s = Self::new();
+        for x in iter {
+            s.add(x);
+        }
+        s
+    }
 }
 
 /// Working-set budget. There is no fixed cap: the default is 70% of the RAM

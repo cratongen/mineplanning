@@ -8,35 +8,8 @@ use std::f64::consts::PI;
 
 use mineplanning_core::MineplanningError;
 
-type P2 = [f64; 2];
-
-fn invalid<T>(m: String) -> Result<T, MineplanningError> {
-    Err(MineplanningError::InvalidInput(m))
-}
-
-fn solver_error<T>(solver: &'static str, message: String) -> Result<T, MineplanningError> {
-    Err(MineplanningError::SolverError { solver, message })
-}
-
-fn sub(a: P2, b: P2) -> P2 {
-    [a[0] - b[0], a[1] - b[1]]
-}
-
-fn add(a: P2, b: P2) -> P2 {
-    [a[0] + b[0], a[1] + b[1]]
-}
-
-fn scale(a: P2, k: f64) -> P2 {
-    [a[0] * k, a[1] * k]
-}
-
-fn dot(a: P2, b: P2) -> f64 {
-    a[0] * b[0] + a[1] * b[1]
-}
-
-fn norm(a: P2) -> f64 {
-    a[0].hypot(a[1])
-}
+use crate::geom2d::{P2, add, dot, norm, scale, sub, unit};
+use crate::util::{check_finite, check_scalars, dot3, invalid, solver_err, sub3};
 
 // ---------------------------------------------------------------------------
 // Weighted star with a standoff line
@@ -182,26 +155,26 @@ pub fn weber_with_line(
     line: [P2; 2],
 ) -> Result<StarSolution, MineplanningError> {
     if points.is_empty() || points.len() != weights.len() {
-        return invalid(format!(
+        return Err(invalid(format!(
             "need one weight per point and at least one point; got {} points and {} weights",
             points.len(),
             weights.len()
-        ));
+        )));
     }
-    if !points
-        .iter()
-        .flatten()
-        .chain(line.iter().flatten())
-        .all(|v| v.is_finite())
-    {
-        return invalid("star points and the standoff line must be finite".to_string());
-    }
+    check_finite(
+        points
+            .iter()
+            .flatten()
+            .chain(line.iter().flatten())
+            .copied(),
+        "star points and the standoff line must be finite",
+    )?;
     if !weights
         .iter()
         .chain([&line_weight])
         .all(|w| w.is_finite() && *w >= 0.0)
     {
-        return invalid("star weights must be finite and >= 0".to_string());
+        return Err(invalid("star weights must be finite and >= 0"));
     }
     let dir = sub(line[1], line[0]);
     let len = norm(dir);
@@ -212,7 +185,7 @@ pub fn weber_with_line(
         .fold(0.0, f64::max);
     let size = 1.0 + span;
     if !(len > 1e-12 * size) {
-        return invalid("the two points of the standoff line coincide".to_string());
+        return Err(invalid("the two points of the standoff line coincide"));
     }
     let n = [-dir[1] / len, dir[0] / len];
     let star = Star {
@@ -318,10 +291,10 @@ pub fn weber_with_line(
         }
         x = next;
     }
-    solver_error(
+    Err(solver_err(
         "weiszfeld",
         format!("the shaft and orepass star did not converge in {STAR_MAX_ITER} iterations"),
-    )
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -429,68 +402,70 @@ pub fn locate_shaft_and_orepass(
     rates: &ShaftCostRates,
 ) -> Result<ShaftLocation, MineplanningError> {
     if access.is_empty() {
-        return invalid("need at least one access point".to_string());
+        return Err(invalid("need at least one access point"));
     }
     for (i, a) in access.iter().enumerate() {
         if !(a.xy.iter().all(|v| v.is_finite()) && a.rl.is_finite()) {
-            return invalid(format!("access point {i} has a non-finite coordinate"));
+            return Err(invalid(format!(
+                "access point {i} has a non-finite coordinate"
+            )));
         }
         if !(a.tonnes.is_finite() && a.tonnes >= 0.0) {
-            return invalid(format!(
+            return Err(invalid(format!(
                 "access point {i}: tonnes must be finite and >= 0; got {}",
                 a.tonnes
-            ));
+            )));
         }
         let k = a.decline as usize;
         let Some(&g) = decline_gradient.get(k) else {
-            return invalid(format!(
+            return Err(invalid(format!(
                 "access point {i} is on decline {k}, but only {} decline gradients are given",
                 decline_gradient.len()
-            ));
+            )));
         };
         if !(g.is_finite() && g > 0.0) {
-            return invalid(format!(
+            return Err(invalid(format!(
                 "decline {k}: gradient must be finite and > 0; got {g}"
-            ));
+            )));
         }
         if access[..i]
             .iter()
             .any(|b| b.decline == a.decline && b.rl == a.rl)
         {
-            return invalid(format!(
+            return Err(invalid(format!(
                 "decline {k} has two access points on level {}",
                 a.rl
-            ));
+            )));
         }
     }
     let total: f64 = access.iter().map(|a| a.tonnes).sum();
     if !(total > 0.0) {
-        return invalid("the access points carry no tonnes".to_string());
+        return Err(invalid("the access points carry no tonnes"));
     }
     let r = rates;
-    for (name, v) in [
-        ("shaft_sump_m", r.shaft_sump_m),
-        ("shaft_cost_per_m", r.shaft_cost_per_m),
-        ("orepass_cost_per_m", r.orepass_cost_per_m),
-        ("orepass_fixed_cost", r.orepass_fixed_cost),
-        ("drive_cost_per_m", r.drive_cost_per_m),
-        ("drive_haul_cost_per_tkm", r.drive_haul_cost_per_tkm),
-        ("decline_up_cost_per_tkm", r.decline_up_cost_per_tkm),
-        ("decline_down_cost_per_tkm", r.decline_down_cost_per_tkm),
-    ] {
-        if !(v.is_finite() && v >= 0.0) {
-            return invalid(format!("{name} must be finite and >= 0; got {v}"));
-        }
-    }
+    check_scalars(&[
+        ("shaft_sump_m", r.shaft_sump_m, false),
+        ("shaft_cost_per_m", r.shaft_cost_per_m, false),
+        ("orepass_cost_per_m", r.orepass_cost_per_m, false),
+        ("orepass_fixed_cost", r.orepass_fixed_cost, false),
+        ("drive_cost_per_m", r.drive_cost_per_m, false),
+        ("drive_haul_cost_per_tkm", r.drive_haul_cost_per_tkm, false),
+        ("decline_up_cost_per_tkm", r.decline_up_cost_per_tkm, false),
+        (
+            "decline_down_cost_per_tkm",
+            r.decline_down_cost_per_tkm,
+            false,
+        ),
+    ])?;
     let top = access
         .iter()
         .map(|a| a.rl)
         .fold(f64::NEG_INFINITY, f64::max);
     if !(r.surface_rl.is_finite() && r.surface_rl >= top) {
-        return invalid(format!(
+        return Err(invalid(format!(
             "surface_rl must be finite and at or above the highest level {top}; got {}",
             r.surface_rl
-        ));
+        )));
     }
     let mut levels: Vec<f64> = access.iter().map(|a| a.rl).collect();
     levels.sort_by(f64::total_cmp);
@@ -609,7 +584,9 @@ pub fn locate_shaft_and_orepass(
         });
     }
     if candidates.is_empty() {
-        return invalid("no level tuple gives every decline with ore a tipping access".to_string());
+        return Err(invalid(
+            "no level tuple gives every decline with ore a tipping access",
+        ));
     }
     let mut best = 0;
     for (i, c) in candidates.iter().enumerate() {
@@ -701,38 +678,31 @@ fn arc_centre(pa: P2, pb: P2, theta: f64, side: P2) -> P2 {
 /// error.
 pub fn npv_access_junction(inp: &JunctionInputs) -> Result<AccessJunction, MineplanningError> {
     let all = [inp.portal, inp.drawpoints[0], inp.drawpoints[1]];
-    if !all.iter().flatten().all(|v| v.is_finite()) {
-        return invalid("portal and drawpoints must be finite".to_string());
-    }
-    for (name, v, positive) in [
+    check_finite(
+        all.iter().flatten().copied(),
+        "portal and drawpoints must be finite",
+    )?;
+    check_scalars(&[
         ("value_1", inp.values[0], false),
         ("value_2", inp.values[1], false),
         ("cost_per_m", inp.cost_per_m, true),
         ("advance_m_per_year", inp.advance_m_per_year, true),
         ("discount_rate", inp.discount_rate, true),
-    ] {
-        let ok = v.is_finite() && if positive { v > 0.0 } else { v >= 0.0 };
-        if !ok {
-            let want = if positive { "> 0" } else { ">= 0" };
-            return invalid(format!("{name} must be finite and {want}; got {v}"));
-        }
-    }
-    let d3 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    ])?;
     let [p0, p1, p2] = all;
-    let v1 = d3(p1, p0);
-    let v2 = d3(p2, p0);
+    let v1 = sub3(p1, p0);
+    let v2 = sub3(p2, p0);
     let len1 = dot3(v1, v1).sqrt();
     let size = len1.max(dot3(v2, v2).sqrt());
     if !(len1 > 1e-9 * size) {
-        return invalid("the portal and drawpoint 1 coincide".to_string());
+        return Err(invalid("the portal and drawpoint 1 coincide"));
     }
     let e1 = v1.map(|c| c / len1);
     let a2 = dot3(v2, e1);
     let w = [v2[0] - a2 * e1[0], v2[1] - a2 * e1[1], v2[2] - a2 * e1[2]];
     let h2 = dot3(w, w).sqrt();
     if !(h2 > 1e-9 * size) {
-        return invalid("the portal and the two drawpoints are collinear".to_string());
+        return Err(invalid("the portal and the two drawpoints are collinear"));
     }
     let e2 = w.map(|c| c / h2);
     // The triangle in its own plane: p0 at the origin, p1 on the first axis.
@@ -748,10 +718,6 @@ pub fn npv_access_junction(inp: &JunctionInputs) -> Result<AccessJunction, Minep
     };
     let branch = |v: f64, l: f64| (v * k + c) * (-k * l).exp();
     let lengths = |s: P2| q.map(|qi| norm(sub(s, qi)));
-    let unit = |from: P2, to: P2| {
-        let v = sub(to, from);
-        scale(v, 1.0 / norm(v))
-    };
     let at_vertex = |j: usize| {
         let l = lengths(q[j]);
         let (a, b) = (branch(inp.values[0], l[1]), branch(inp.values[1], l[2]));
@@ -759,9 +725,9 @@ pub fn npv_access_junction(inp: &JunctionInputs) -> Result<AccessJunction, Minep
         if wts[j] < 0.0 {
             return false;
         }
-        let pull = (0..3)
-            .filter(|&i| i != j)
-            .fold([0.0; 2], |f, i| add(f, scale(unit(q[i], q[j]), wts[i])));
+        let pull = (0..3).filter(|&i| i != j).fold([0.0; 2], |f, i| {
+            add(f, scale(unit(sub(q[j], q[i])), wts[i]))
+        });
         norm(pull) <= wts[j]
     };
     for (j, case) in [
@@ -802,13 +768,13 @@ pub fn npv_access_junction(inp: &JunctionInputs) -> Result<AccessJunction, Minep
         let cos1 = 1.0 + c * (c - 2.0 * a - 2.0 * b) / (2.0 * a * b);
         let cos2 = -1.0 + c * (c - 2.0 * a) / (2.0 * b * (c - a - b));
         if !(cos1.abs() <= 1.0 + 1e-12 && cos2.abs() <= 1.0 + 1e-12) {
-            return solver_error(
+            return Err(solver_err(
                 "djpa",
                 format!(
                     "the discount equations left the range of the cosine at iteration \
                      {iterations} (cos theta1 = {cos1}, cos theta2 = {cos2})"
                 ),
-            );
+            ));
         }
         let n1 = cos1.clamp(-1.0, 1.0).acos();
         let n2 = cos2.clamp(-1.0, 1.0).acos();
@@ -818,15 +784,15 @@ pub fn npv_access_junction(inp: &JunctionInputs) -> Result<AccessJunction, Minep
             break;
         }
         if iterations >= DJPA_MAX_ITER {
-            return solver_error(
+            return Err(solver_err(
                 "djpa",
                 format!("the angles did not converge in {DJPA_MAX_ITER} iterations"),
-            );
+            ));
         }
     }
     let s = place(t1, t2);
     if !s.iter().all(|v| v.is_finite()) {
-        return solver_error("djpa", "the fixed point places no junction".to_string());
+        return Err(solver_err("djpa", "the fixed point places no junction"));
     }
     // Barycentric weights of p1 and p2 at s.
     let area = q[1][0] * q[2][1] - q[1][1] * q[2][0];
@@ -834,10 +800,10 @@ pub fn npv_access_junction(inp: &JunctionInputs) -> Result<AccessJunction, Minep
     let b2 = (q[1][0] * s[1] - q[1][1] * s[0]) / area;
     let tol = 1e-9;
     if b1 < -tol || b2 < -tol || b1 + b2 > 1.0 + tol {
-        return solver_error(
+        return Err(solver_err(
             "djpa",
-            "the fixed point lies outside the triangle of the portal and drawpoints".to_string(),
-        );
+            "the fixed point lies outside the triangle of the portal and drawpoints",
+        ));
     }
     let l = lengths(s);
     let value = npv(l);
@@ -845,10 +811,10 @@ pub fn npv_access_junction(inp: &JunctionInputs) -> Result<AccessJunction, Minep
         .map(|j| npv(lengths(q[j])))
         .fold(f64::NEG_INFINITY, f64::max);
     if value < best_vertex - 1e-12 * best_vertex.abs().max(1.0) {
-        return solver_error(
+        return Err(solver_err(
             "djpa",
-            "the fixed point is worth less than a vertex, so it is not the maximum".to_string(),
-        );
+            "the fixed point is worth less than a vertex, so it is not the maximum",
+        ));
     }
     Ok(AccessJunction {
         case: JunctionCase::Interior,
@@ -955,9 +921,8 @@ mod tests {
     }
 
     fn npv_at(inp: &JunctionInputs, s: [f64; 3]) -> f64 {
-        let l = [inp.portal, inp.drawpoints[0], inp.drawpoints[1]].map(|p| {
-            ((s[0] - p[0]).powi(2) + (s[1] - p[1]).powi(2) + (s[2] - p[2]).powi(2)).sqrt()
-        });
+        let l =
+            [inp.portal, inp.drawpoints[0], inp.drawpoints[1]].map(|p| crate::util::dist3(s, p));
         let r = 1.0 + inp.discount_rate;
         let dd = inp.advance_m_per_year;
         let vc = inp.cost_per_m * dd / r.ln();

@@ -37,17 +37,22 @@ def _triple(d: Mapping[str, Any], key: str, default: Any = None) -> np.ndarray:
     return value
 
 
+def _uint_1d(raw: Any, what: str, dtype: Any) -> np.ndarray:
+    arr = np.asarray(raw)
+    if arr.ndim != 1 or arr.dtype.kind not in "iu" or (arr.size and arr.min() < 0):
+        raise InvalidInput(f"{what} must be a 1D array of non-negative integers")
+    return np.ascontiguousarray(arr, dtype=dtype)
+
+
 def _subblocks(d: Mapping[str, Any], count: tuple[int, int, int]) -> tuple[np.ndarray, ...]:
     """Parent cells and low and high corners, in fractions of the cell, of sub-blocks."""
     for key in ("parent", "offset", "scale"):
         if d.get(key) is None:
             raise InvalidInput(f"a sub-blocked block model needs {key!r}")
-    parent = np.asarray(d["parent"])
-    if parent.ndim != 1 or parent.dtype.kind not in "iu" or (parent.size and parent.min() < 0):
-        raise InvalidInput("sub-block 'parent' must be a 1D array of non-negative integers")
+    parent = _uint_1d(d["parent"], "sub-block 'parent'", np.uint64)
     if parent.size and parent.max() >= count[0] * count[1] * count[2]:
         raise InvalidInput("sub-block 'parent' names a cell outside the parent grid")
-    if np.any(np.diff(parent.astype(np.int64)) < 0):
+    if np.any(parent[1:] < parent[:-1]):
         raise InvalidInput("sub-block 'parent' must be sorted non-decreasing")
     offset, scale = (np.asarray(d[key]) for key in ("offset", "scale"))
     for key, arr in (("offset", offset), ("scale", scale)):
@@ -61,7 +66,7 @@ def _subblocks(d: Mapping[str, Any], count: tuple[int, int, int]) -> tuple[np.nd
     if np.any(lo < -1e-6) or np.any(hi > 1 + 1e-6):
         raise InvalidInput("sub-block 'offset' and 'scale' put a sub-block outside its parent cell")
     return (
-        np.ascontiguousarray(parent, dtype=np.uint64),
+        parent,
         np.ascontiguousarray(np.clip(lo, 0.0, 1.0)),
         np.ascontiguousarray(np.clip(hi, 0.0, 1.0)),
     )
@@ -124,10 +129,7 @@ def read_model(model: Any, *, subblocked: bool = False) -> Model:
         raw = d.get("index")
         if raw is None:
             raise InvalidInput("a masked block model needs 'index'")
-        raw = np.asarray(raw)
-        if raw.ndim != 1 or raw.dtype.kind not in "iu" or (raw.size and raw.min() < 0):
-            raise InvalidInput("masked 'index' must be a 1D array of non-negative integers")
-        index = np.ascontiguousarray(raw, dtype=np.uint64)
+        index = _uint_1d(raw, "masked 'index'", np.uint64)
         n, shape = len(index), None
     else:
         n, shape = nx * ny * nz, (nz, ny, nx)
@@ -170,6 +172,65 @@ def codes(arr: np.ndarray, what: str) -> np.ndarray:
     if arr.size and (arr.min() < -1 or arr.max() > np.iinfo(np.int32).max):
         raise InvalidInput(f"{what} codes must be in [-1, 2**31)")
     return np.ascontiguousarray(arr, dtype=np.int32)
+
+
+def _is_model(obj: Any) -> bool:
+    return hasattr(type(obj), "__minetypes__") or isinstance(obj, Mapping)
+
+
+def _model_len(obj: Any) -> int:
+    return read_model(obj).n if _is_model(obj) else np.asarray(obj).size
+
+
+def _require_metres(m: Model, caller: str) -> None:
+    if m.length_unit not in (None, "m"):
+        raise InvalidInput(f"{caller} needs lengths in metres; the model's length_unit is {m.length_unit!r}")
+
+
+def _check_density_unit(m: Model, density: Any) -> None:
+    if isinstance(density, str) and m.units.get(density) not in _TONNES_PER_M3:
+        raise InvalidInput(f"density column {density!r} is in {m.units[density]!r}; pass t/m3")
+
+
+def _check_types(
+    *pairs: tuple[str, Any, type[Any]],
+    optional: tuple[tuple[str, Any, type[Any]], ...] = (),
+) -> None:
+    for name, value, cls in pairs:
+        if not isinstance(value, cls):
+            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
+    for name, value, cls in optional:
+        if value is not None and not isinstance(value, cls):
+            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
+
+
+def _check_int(value: Any, name: str, *, min_val: int, max_val: int | None = None) -> int:
+    if not isinstance(value, bool) and isinstance(value, (int, np.integer)):
+        iv = int(value)
+        if iv >= min_val and (max_val is None or iv <= max_val):
+            return iv
+    bound = f"in [{min_val}, {max_val}]" if max_val is not None else f">= {min_val}"
+    raise InvalidInput(f"{name} must be an integer {bound}; got {value!r}")
+
+
+def _float_1d(value: Any, what: str, *, atleast_1d: bool = False) -> np.ndarray:
+    arr = np.asarray(value)
+    if atleast_1d:
+        arr = np.atleast_1d(arr)
+    if arr.ndim != 1:
+        raise InvalidInput(f"{what} must be 1D; got shape {arr.shape}")
+    return floats(arr, what)
+
+
+def _costs(level_opening_costs: Mapping[int, float] | None) -> dict[int, float]:
+    return {int(k): float(v) for k, v in (level_opening_costs or {}).items()}
+
+
+def _array_col(value: Any, n: int, what: str) -> np.ndarray:
+    arr = np.asarray(value).reshape(-1)
+    if len(arr) != n:
+        raise InvalidInput(f"{what} has length {len(arr)}; density has length {n}")
+    return arr
 
 
 def evaluate_economics(
@@ -231,13 +292,10 @@ def evaluate_economics(
     >>> val = mp.evaluate_economics(model, econ, grades={"cu": cu_sims})  # doctest: +SKIP
     >>> val.value  # doctest: +SKIP
     """
-    m = read_model(model)
-    if m.length_unit not in (None, "m"):
-        raise InvalidInput(
-            f"evaluate_economics needs lengths in metres; the model's length_unit is {m.length_unit!r}"
-        )
-    rho, cols, n_s, probs = _economics_arrays(m, econ, density, grades, probabilities)
-    return _ext._evaluate_economics(m.grid, econ, rho, cols, revenue_factor, n_s, probs)
+    grid, rho, cols, n_s, probs = _model_scenario_inputs(
+        model, econ, density, grades, probabilities, "evaluate_economics"
+    )
+    return _ext._evaluate_economics(grid, econ, rho, cols, revenue_factor, n_s, probs)
 
 
 def _attributes(econ: _ext.EconomicModel) -> set[str]:
@@ -265,8 +323,7 @@ def _economics_arrays(
 ) -> tuple[np.ndarray, dict[str, np.ndarray], int | None, np.ndarray | None]:
     """Flat density and grade arrays, the realisation count (None without realisations) and
     the probabilities."""
-    if isinstance(density, str) and m.units.get(density) not in _TONNES_PER_M3:
-        raise InvalidInput(f"density column {density!r} is in {m.units[density]!r}; pass t/m3")
+    _check_density_unit(m, density)
     rho = _scenario_column(m, density, "density")
     given = dict(grades or {})
     needed = _attributes(econ)
@@ -288,16 +345,6 @@ def _economics_arrays(
     return np.ascontiguousarray(rho).reshape(-1), flat, n_s, probs
 
 
-def _model_economics_inputs(
-    model: Any,
-    econ: _ext.EconomicModel,
-    density: Any,
-    grades: Mapping[str, Any] | None,
-    caller: str,
-) -> tuple[tuple[Any, ...], np.ndarray, dict[str, np.ndarray]]:
-    return _economics_inputs(read_model(model), econ, density, grades, caller)
-
-
 def _economics_inputs(
     m: Model,
     econ: _ext.EconomicModel,
@@ -305,10 +352,8 @@ def _economics_inputs(
     grades: Mapping[str, Any] | None,
     caller: str,
 ) -> tuple[tuple[Any, ...], np.ndarray, dict[str, np.ndarray]]:
-    if m.length_unit not in (None, "m"):
-        raise InvalidInput(f"{caller} needs lengths in metres; the model's length_unit is {m.length_unit!r}")
-    if isinstance(density, str) and m.units.get(density) not in _TONNES_PER_M3:
-        raise InvalidInput(f"density column {density!r} is in {m.units[density]!r}; pass t/m3")
+    _require_metres(m, caller)
+    _check_density_unit(m, density)
     rho = floats(column(m, density, "density"), "density")
     given = dict(grades or {})
     needed = _attributes(econ)
@@ -328,8 +373,7 @@ def _model_scenario_inputs(
     caller: str,
 ) -> tuple[tuple[Any, ...], np.ndarray, dict[str, np.ndarray], int | None, np.ndarray | None]:
     m = read_model(model)
-    if m.length_unit not in (None, "m"):
-        raise InvalidInput(f"{caller} needs lengths in metres; the model's length_unit is {m.length_unit!r}")
+    _require_metres(m, caller)
     return (m.grid, *_economics_arrays(m, econ, density, grades, probabilities))
 
 
@@ -358,11 +402,7 @@ def pseudoflow_max_closure(
         Boolean minimal maximum-closure mask, total closure weight, and solver
         telemetry record.
     """
-    arr = np.asarray(weights)
-    if arr.ndim != 1:
-        raise InvalidInput(f"weights must be a 1D array; got shape {arr.shape}")
-    w = floats(arr, "weights")
-    return _ext._pseudoflow_max_closure(graph, w, rule=rule)
+    return _ext._pseudoflow_max_closure(graph, _float_1d(weights, "weights"), rule=rule)
 
 
 def solve_ultimate_pit(
@@ -483,12 +523,7 @@ def solve_nested_shells(
     grid, rho, cols, n_s, probs = _model_scenario_inputs(
         model, econ, density, grades, probabilities, "solve_nested_shells"
     )
-    rfs = None
-    if revenue_factors is not None:
-        arr = np.asarray(revenue_factors)
-        if arr.ndim != 1:
-            raise InvalidInput(f"revenue_factors must be 1D; got shape {arr.shape}")
-        rfs = floats(arr, "revenue_factors")
+    rfs = None if revenue_factors is None else _float_1d(revenue_factors, "revenue_factors")
     return _ext._solve_nested_shells(
         grid,
         graph,
@@ -666,9 +701,7 @@ def shell_risk_profile(
         raise InvalidInput(
             f"sets must be boolean masks of shape (N,) or (K, N); got {masks.dtype} {masks.shape}"
         )
-    qs = floats(np.atleast_1d(np.asarray(quantiles)), "quantiles")
-    if qs.ndim != 1:
-        raise InvalidInput(f"quantiles must be 1D; got shape {qs.shape}")
+    qs = _float_1d(quantiles, "quantiles", atleast_1d=True)
     return _ext._shell_risk_profile(
         grid,
         econ,
@@ -786,16 +819,12 @@ def pit_risk_frontier(
     grid, rho, cols, n_s, probs = _model_scenario_inputs(
         model, econ, density, grades, probabilities, "pit_risk_frontier"
     )
-    if isinstance(max_iterations, bool) or not isinstance(max_iterations, (int, np.integer)):
-        raise InvalidInput(f"max_iterations must be an integer; got {max_iterations!r}")
-    if max_iterations < 1:
-        raise InvalidInput(f"max_iterations must be at least 1; got {max_iterations}")
-    ladder = None
-    if risk_aversions is not None:
-        ladder = floats(np.atleast_1d(np.asarray(risk_aversions)), "risk_aversions")
-        if ladder.ndim != 1:
-            raise InvalidInput(f"risk_aversions must be 1D; got shape {ladder.shape}")
-        ladder = ladder.tolist()
+    max_iterations = _check_int(max_iterations, "max_iterations", min_val=1)
+    ladder = (
+        None
+        if risk_aversions is None
+        else _float_1d(risk_aversions, "risk_aversions", atleast_1d=True).tolist()
+    )
     return _ext._pit_risk_frontier(
         grid,
         graph,
@@ -885,12 +914,11 @@ def select_pushbacks(
     if (shells is None) == (extraction_time is None):
         raise InvalidInput("pass exactly one of shells and extraction_time")
     m = read_model(model)
-    grid, rho, cols = _model_economics_inputs(model, econ, density, grades, "select_pushbacks")
+    grid, rho, cols = _economics_inputs(m, econ, density, grades, "select_pushbacks")
     times = None
     if extraction_time is not None:
         times = floats(column(m, extraction_time, "extraction_time"), "extraction_time")
-    if periods is not None and (int(periods) != periods or periods < 0):
-        raise InvalidInput(f"periods must be a non-negative integer; got {periods!r}")
+    periods_i = None if periods is None else _check_int(periods, "periods", min_val=0)
     return _ext._select_pushbacks(
         grid,
         graph,
@@ -900,7 +928,7 @@ def select_pushbacks(
         cols,
         shells=shells,
         extraction_time=times,
-        periods=None if periods is None else int(periods),
+        periods=periods_i,
         revenue_factor=float(revenue_factor),
     )
 
@@ -942,7 +970,7 @@ def evaluate_pit_reserves(
         ``(phase, bench, destination_idx)`` that holds blocks.
     """
     m = read_model(model)
-    grid, rho, cols = _model_economics_inputs(model, econ, density, grades, "evaluate_pit_reserves")
+    grid, rho, cols = _economics_inputs(m, econ, density, grades, "evaluate_pit_reserves")
     phases = column(m, phase_of_block, "phase_of_block")
     if phases.dtype.kind not in "iu" or (phases.size and phases.min() < -1):
         raise InvalidInput("phase_of_block must hold integers >= -1")
@@ -1014,19 +1042,18 @@ def build_slope_precedence(
         if seeds.dtype.kind != "b":
             raise InvalidInput(f"seeds must be boolean; got dtype {seeds.dtype}")
         seeds = np.ascontiguousarray(seeds)
-    if isinstance(max_bench_span, bool) or int(max_bench_span) != max_bench_span:
-        raise InvalidInput(f"max_bench_span must be an integer; got {max_bench_span!r}")
-    if not 1 <= max_bench_span <= np.iinfo(np.int32).max:
-        raise InvalidInput(f"max_bench_span must be >= 1; got {max_bench_span}")
-    if memory_budget_bytes is not None and memory_budget_bytes < 0:
-        raise InvalidInput("memory_budget_bytes must be >= 0")
+    max_bench_span = _check_int(
+        max_bench_span, "max_bench_span", min_val=1, max_val=int(np.iinfo(np.int32).max)
+    )
+    if memory_budget_bytes is not None:
+        memory_budget_bytes = _check_int(memory_budget_bytes, "memory_budget_bytes", min_val=0)
     return _ext._build_slope_precedence(
         m.grid,
         slopes,
         dom,
         rho,
         seeds,
-        int(max_bench_span),
+        max_bench_span,
         bool(use_ramp_allowance),
         bool(reduce),
         memory_budget_bytes,
@@ -1049,17 +1076,13 @@ def _stope_inputs(
     attr = rules.grade_attr
     sub = None
 
-    if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
+    if _is_model(model_or_density):
         m = read_model(model_or_density, subblocked=subblocked)
         if m.sub is not None:
             sub = (m.grid, m.sub)
-        if m.length_unit not in (None, "m"):
-            raise InvalidInput(
-                f"{fname} needs lengths in metres; the model's length_unit is {m.length_unit!r}"
-            )
+        _require_metres(m, fname)
         dens = given.pop("density", "density")
-        if isinstance(dens, str) and m.units.get(dens) not in _TONNES_PER_M3:
-            raise InvalidInput(f"density column {dens!r} is in {m.units[dens]!r}; pass t/m3")
+        _check_density_unit(m, dens)
         rho = floats(column(m, dens, "density"), "density")
         grade_col = floats(column(m, given.get(attr, attr), f"grade {attr!r}"), f"grade {attr!r}")
         cols = {attr: grade_col}
@@ -1077,17 +1100,11 @@ def _stope_inputs(
             raise InvalidInput(
                 f"grade {attr!r} must be passed in grades when model_or_density is a density array"
             )
-        g_arr = np.asarray(given[attr]).reshape(-1)
-        if len(g_arr) != n:
-            raise InvalidInput(f"grade {attr!r} has length {len(g_arr)}; density has length {n}")
-        cols = {attr: floats(g_arr, f"grade {attr!r}")}
+        cols = {attr: floats(_array_col(given[attr], n, f"grade {attr!r}"), f"grade {attr!r}")}
         if domain is not None:
             if isinstance(domain, str):
                 raise InvalidInput("domain cannot be a column name when model_or_density is a density array")
-            d_arr = np.asarray(domain).reshape(-1)
-            if len(d_arr) != n:
-                raise InvalidInput(f"domain has length {len(d_arr)}; density has length {n}")
-            dom = codes(d_arr, "domain")
+            dom = codes(_array_col(domain, n, "domain"), "domain")
         else:
             dom = None
 
@@ -1098,14 +1115,12 @@ def _exclusion(model_or_density: Any, exclusion: Any, n: int) -> np.ndarray | No
     """The excluded fraction of each block from a column name, an array or a boolean mask."""
     if exclusion is None:
         return None
-    if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
+    if _is_model(model_or_density):
         arr = column(read_model(model_or_density), exclusion, "exclusion")
     elif isinstance(exclusion, str):
         raise InvalidInput("exclusion cannot be a column name when model_or_density is a density array")
     else:
-        arr = np.asarray(exclusion).reshape(-1)
-        if len(arr) != n:
-            raise InvalidInput(f"exclusion has length {len(arr)}; density has length {n}")
+        arr = _array_col(exclusion, n, "exclusion")
     return floats(arr.astype(np.float64) if arr.dtype.kind == "b" else arr, "exclusion")
 
 
@@ -1159,12 +1174,11 @@ def generate_stope_candidates(
         true widths, designed and dilution skin tonnages and metals, lattice
         resolution bounds, and multi-reason rejection codes.
     """
-    if not isinstance(framework, _ext.StopeFramework):
-        raise InvalidInput(f"framework must be a StopeFramework; got {type(framework).__name__}")
-    if not isinstance(rules, _ext.StopeRules):
-        raise InvalidInput(f"rules must be a StopeRules; got {type(rules).__name__}")
-    if not isinstance(econ, _ext.EconomicModel):
-        raise InvalidInput(f"econ must be an EconomicModel; got {type(econ).__name__}")
+    _check_types(
+        ("framework", framework, _ext.StopeFramework),
+        ("rules", rules, _ext.StopeRules),
+        ("econ", econ, _ext.EconomicModel),
+    )
 
     rho, cols, dom, _ = _stope_inputs("generate_stope_candidates", rules, model_or_density, grades, domain)
     excl = _exclusion(model_or_density, exclusion, len(rho))
@@ -1299,14 +1313,12 @@ def build_pillar_conflicts(
     >>> pillars = mp.PillarRules(mode="pillar", rib_pillar_m=4.0, sill_pillar_m=5.0)  # doctest: +SKIP
     >>> graph = mp.build_pillar_conflicts(fw, rules, pool, pillars)  # doctest: +SKIP
     """
-    for name, value, cls in (
+    _check_types(
         ("framework", framework, _ext.StopeFramework),
         ("rules", rules, _ext.StopeRules),
         ("pool", pool, _ext.StopeCandidatePool),
         ("pillars", pillars, _ext.PillarRules),
-    ):
-        if not isinstance(value, cls):
-            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
+    )
     return _ext._build_pillar_conflicts(framework, rules, pool, pillars)
 
 
@@ -1389,30 +1401,10 @@ def select_stopes(
     >>> sel = mp.select_stopes(fw, rules, pool, graph, econ, model)  # doctest: +SKIP
     >>> sel.report.status, sel.report.gap_rel  # doctest: +SKIP
     """
-    for name, value, cls in (
-        ("framework", framework, _ext.StopeFramework),
-        ("rules", rules, _ext.StopeRules),
-        ("pool", pool, _ext.StopeCandidatePool),
-        ("conflicts", conflicts, _ext.ConflictGraph),
-        ("econ", econ, _ext.EconomicModel),
-    ):
-        if not isinstance(value, cls):
-            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
-    if mip is not None and not isinstance(mip, _ext.MipSettings):
-        raise InvalidInput(f"mip must be a MipSettings; got {type(mip).__name__}")
+    _check_selection_args(framework, rules, pool, conflicts, econ, mip)
     rho, cols, dom, sub = _stope_inputs(
         "select_stopes", rules, model_or_density, grades, domain, model_domain=True, subblocked=True
     )
-    costs = {int(k): float(v) for k, v in (level_opening_costs or {}).items()}
-    fr = None
-    if fractions is not None:
-        fr = {}
-        for k, pair in fractions.items():
-            core, dil = pair
-            fr[int(k)] = (
-                np.ascontiguousarray(core, dtype=np.float64).reshape(-1),
-                np.ascontiguousarray(dil, dtype=np.float64).reshape(-1),
-            )
     return _ext._select_stopes(
         framework,
         rules,
@@ -1422,9 +1414,9 @@ def select_stopes(
         rho,
         cols[rules.grade_attr],
         dom,
-        costs,
+        _costs(level_opening_costs),
         mip,
-        fr,
+        _dense_fractions(fractions),
         float(cure_lag_days),
         sub,
     )
@@ -1460,10 +1452,7 @@ def _realisation_inputs(
         raise InvalidInput(f"{fname} needs grade_realisations[{attr!r}] with shape (N, S) or (S, N)")
     given = dict(grade_realisations)
     real = np.asarray(given.pop(attr))
-    if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
-        n = read_model(model_or_density).n
-    else:
-        n = np.asarray(model_or_density).size
+    n = _model_len(model_or_density)
     real = _block_major(real, n, f"grade_realisations[{attr!r}]")
     n_s = real.shape[1]
     rho_real = None
@@ -1485,18 +1474,15 @@ def _realisation_inputs(
     return rho, floats(real, f"grade realisations {attr!r}"), dom
 
 
-def _check_selection_args(framework, rules, pool, conflicts, econ, mip) -> None:
-    for name, value, cls in (
+def _check_selection_args(framework: Any, rules: Any, pool: Any, conflicts: Any, econ: Any, mip: Any) -> None:
+    _check_types(
         ("framework", framework, _ext.StopeFramework),
         ("rules", rules, _ext.StopeRules),
         ("pool", pool, _ext.StopeCandidatePool),
         ("conflicts", conflicts, _ext.ConflictGraph),
         ("econ", econ, _ext.EconomicModel),
-    ):
-        if not isinstance(value, cls):
-            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
-    if mip is not None and not isinstance(mip, _ext.MipSettings):
-        raise InvalidInput(f"mip must be a MipSettings; got {type(mip).__name__}")
+        optional=(("mip", mip, _ext.MipSettings),),
+    )
 
 
 def _dense_fractions(fractions: Mapping[int, tuple[Any, Any]] | None) -> dict | None:
@@ -1634,7 +1620,6 @@ def select_stopes_cvar(
     rho, real, dom = _realisation_inputs(
         "select_stopes_cvar", rules, model_or_density, grade_realisations, domain
     )
-    costs = {int(k): float(v) for k, v in (level_opening_costs or {}).items()}
     return _ext._select_stopes_cvar(
         framework,
         rules,
@@ -1644,7 +1629,7 @@ def select_stopes_cvar(
         rho,
         real,
         dom,
-        costs,
+        _costs(level_opening_costs),
         mip,
         _dense_fractions(fractions),
         float(cure_lag_days),
@@ -1658,9 +1643,7 @@ def select_stopes_cvar(
 
 
 def _design_id(value: Any, what: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or not 0 <= value < 2**32:
-        raise InvalidInput(f"{what} must be an integer in [0, 2**32); got {value!r}")
-    return int(value)
+    return _check_int(value, what, min_val=0, max_val=2**32 - 1)
 
 
 def merge_stope_pools(
@@ -1735,8 +1718,7 @@ def merge_stope_pools(
     ... )
     >>> merged.offsets, merged.conflicts.edges  # doctest: +SKIP
     """
-    if not isinstance(pillars, _ext.PillarRules):
-        raise InvalidInput(f"pillars must be a PillarRules; got {type(pillars).__name__}")
+    _check_types(("pillars", pillars, _ext.PillarRules))
     if isinstance(parts, (str, bytes, Mapping)) or not hasattr(parts, "__iter__"):
         raise InvalidInput("parts must be a sequence of (framework, rules, pool, level_designs)")
     checked = []
@@ -1744,13 +1726,11 @@ def merge_stope_pools(
         if not isinstance(part, (tuple, list)) or len(part) != 4:
             raise InvalidInput(f"parts[{k}] must be (framework, rules, pool, level_designs)")
         framework, rules, pool, level_designs = part
-        for name, value, cls in (
-            ("framework", framework, _ext.StopeFramework),
-            ("rules", rules, _ext.StopeRules),
-            ("pool", pool, _ext.StopeCandidatePool),
-        ):
-            if not isinstance(value, cls):
-                raise InvalidInput(f"parts[{k}] {name} must be a {cls.__name__}; got {type(value).__name__}")
+        _check_types(
+            (f"parts[{k}] framework", framework, _ext.StopeFramework),
+            (f"parts[{k}] rules", rules, _ext.StopeRules),
+            (f"parts[{k}] pool", pool, _ext.StopeCandidatePool),
+        )
         if not isinstance(level_designs, Mapping):
             raise InvalidInput(f"parts[{k}] level_designs must map level index to design id")
         levels = {}
@@ -1777,14 +1757,11 @@ def merge_stope_pools(
 
 def _design_inputs(design_pool: Any, econ: Any, mip: Any) -> _ext.StopeRules:
     """Checks the arguments of a design selection; returns the rules that read the block columns."""
-    for name, value, cls in (
+    _check_types(
         ("design_pool", design_pool, _ext.StopeDesignPool),
         ("econ", econ, _ext.EconomicModel),
-    ):
-        if not isinstance(value, cls):
-            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
-    if mip is not None and not isinstance(mip, _ext.MipSettings):
-        raise InvalidInput(f"mip must be a MipSettings; got {type(mip).__name__}")
+        optional=(("mip", mip, _ext.MipSettings),),
+    )
     rules = design_pool.rules
     if not rules:
         raise InvalidInput("design_pool has no parts")
@@ -2011,9 +1988,7 @@ def stope_cvar_frontier(
     rho, real, dom = _realisation_inputs(
         "stope_cvar_frontier", rules, model_or_density, grade_realisations, domain
     )
-    costs = {int(k): float(v) for k, v in (level_opening_costs or {}).items()}
-    if isinstance(max_points, bool) or not isinstance(max_points, (int, np.integer)) or max_points < 1:
-        raise InvalidInput(f"max_points must be a positive integer; got {max_points!r}")
+    max_points = _check_int(max_points, "max_points", min_val=1)
     return _ext._stope_cvar_frontier(
         framework,
         rules,
@@ -2023,24 +1998,17 @@ def stope_cvar_frontier(
         rho,
         real,
         dom,
-        costs,
+        _costs(level_opening_costs),
         mip,
         _dense_fractions(fractions),
         float(cure_lag_days),
         float(alpha),
         float(probability_target),
-        int(max_points),
+        max_points,
         domain is not None or rules.allowed_domains is not None,
         method,
         recourse,
     )
-
-
-def _quantiles(quantiles: Any) -> np.ndarray:
-    qs = floats(np.atleast_1d(np.asarray(quantiles)), "quantiles")
-    if qs.ndim != 1:
-        raise InvalidInput(f"quantiles must be 1D; got shape {qs.shape}")
-    return qs
 
 
 def solve_realisation_stopes(
@@ -2118,16 +2086,13 @@ def solve_realisation_stopes(
     >>> risk.level_summary["diluted_tonnes_p10"]  # doctest: +SKIP
     >>> often = risk.inclusion_probability >= 0.8  # doctest: +SKIP
     """
-    for name, value, cls in (
+    _check_types(
         ("framework", framework, _ext.StopeFramework),
         ("rules", rules, _ext.StopeRules),
         ("pillars", pillars, _ext.PillarRules),
         ("econ", econ, _ext.EconomicModel),
-    ):
-        if not isinstance(value, cls):
-            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
-    if mip is not None and not isinstance(mip, _ext.MipSettings):
-        raise InvalidInput(f"mip must be a MipSettings; got {type(mip).__name__}")
+        optional=(("mip", mip, _ext.MipSettings),),
+    )
     rho, real, dom = _realisation_inputs(
         "solve_realisation_stopes", rules, model_or_density, grade_realisations, domain
     )
@@ -2140,10 +2105,10 @@ def solve_realisation_stopes(
         real,
         dom,
         _exclusion(model_or_density, exclusion, real.shape[0]),
-        {int(k): float(v) for k, v in (level_opening_costs or {}).items()},
+        _costs(level_opening_costs),
         mip,
         float(cure_lag_days),
-        _quantiles(quantiles),
+        _float_1d(quantiles, "quantiles", atleast_1d=True),
         domain is not None or rules.allowed_domains is not None,
     )
 
@@ -2244,12 +2209,8 @@ def stope_risk_profile(
         raise InvalidInput(
             "layouts must be a StopeSelectionResult, a sequence of them, or a RealisationStopes"
         )
-    if not isinstance(econ, _ext.EconomicModel):
-        raise InvalidInput(f"econ must be an EconomicModel; got {type(econ).__name__}")
-    if hasattr(type(model_or_density), "__minetypes__") or isinstance(model_or_density, Mapping):
-        n = read_model(model_or_density).n
-    else:
-        n = np.asarray(model_or_density).size
+    _check_types(("econ", econ, _ext.EconomicModel))
+    n = _model_len(model_or_density)
     # The profile reads no domains; the placeholder keeps the reader off the model's column.
     rho, real, _ = _realisation_inputs(
         "stope_risk_profile",
@@ -2259,7 +2220,9 @@ def stope_risk_profile(
         np.zeros(n, dtype=np.int32),
     )
     return StopeRiskProfile(
-        *_ext._stope_risk_profile(layouts, econ, rho, real, recourse, _quantiles(quantiles))
+        *_ext._stope_risk_profile(
+            layouts, econ, rho, real, recourse, _float_1d(quantiles, "quantiles", atleast_1d=True)
+        )
     )
 
 
@@ -2319,6 +2282,19 @@ class Mesh:
         }
 
 
+def _check_offsets(arr: Any, total: int, what: str) -> np.ndarray:
+    off = np.ascontiguousarray(arr, dtype=np.uint32)
+    if (
+        off.ndim != 1
+        or len(off) < 1
+        or off[0] != 0
+        or off[-1] != total
+        or np.any(np.diff(off.astype(np.int64)) < 0)
+    ):
+        raise InvalidInput(f"{what} must run non-decreasing from 0 to {total}")
+    return off
+
+
 class Polylines:
     """3D strings, protocol kind ``polylines``: parts of vertices grouped into features."""
 
@@ -2348,26 +2324,13 @@ class Polylines:
         c = np.ascontiguousarray(coords, dtype=np.float64)
         if c.ndim != 2 or c.shape[1] != 3 or not np.all(np.isfinite(c)):
             raise InvalidInput("coords must be finite with shape (V, 3)")
-        off = np.ascontiguousarray(part_offsets, dtype=np.uint32)
-        if (
-            off.ndim != 1
-            or len(off) < 1
-            or off[0] != 0
-            or off[-1] != len(c)
-            or np.any(np.diff(off.astype(np.int64)) < 0)
-        ):
-            raise InvalidInput("part_offsets must run non-decreasing from 0 to the vertex count")
+        off = _check_offsets(part_offsets, len(c), "part_offsets")
         n_parts = len(off) - 1
-        feat = np.arange(n_parts + 1, dtype=np.uint32) if feature_offsets is None else feature_offsets
-        feat = np.ascontiguousarray(feat, dtype=np.uint32)
-        if (
-            feat.ndim != 1
-            or len(feat) < 1
-            or feat[0] != 0
-            or feat[-1] != n_parts
-            or np.any(np.diff(feat.astype(np.int64)) < 0)
-        ):
-            raise InvalidInput("feature_offsets must run non-decreasing from 0 to the part count")
+        feat = _check_offsets(
+            np.arange(n_parts + 1, dtype=np.uint32) if feature_offsets is None else feature_offsets,
+            n_parts,
+            "feature_offsets",
+        )
         shut = np.zeros(n_parts, dtype=bool) if closed is None else np.ascontiguousarray(closed, dtype=bool)
         if shut.shape != (n_parts,):
             raise InvalidInput(f"closed must have shape ({n_parts},)")
@@ -2488,13 +2451,11 @@ def design_underground_development(
     >>> layout.min_stope_clearance_m >= dev_rules.stope_standoff_m  # doctest: +SKIP
     True
     """
-    for name, value, cls in (
+    _check_types(
         ("framework", framework, _ext.StopeFramework),
         ("selection", selection, _ext.StopeSelectionResult),
         ("dev_rules", dev_rules, _ext.DevelopmentRules),
-    ):
-        if not isinstance(value, cls):
-            raise InvalidInput(f"{name} must be a {cls.__name__}; got {type(value).__name__}")
+    )
     return _ext._design_underground_development(framework, selection, dev_rules)
 
 
@@ -2564,15 +2525,13 @@ def optimize_stopes_with_development(
     >>> sel, layout, passes = mp.optimize_stopes_with_development(
     ...     fw, rules, pool, graph, dev_rules, econ, model)  # doctest: +SKIP
     """
-    if not isinstance(max_iterations, (int, np.integer)) or max_iterations < 0:
-        raise InvalidInput(f"max_iterations must be a non-negative integer; got {max_iterations!r}")
-    if not isinstance(dev_rules, _ext.DevelopmentRules):
-        raise InvalidInput(f"dev_rules must be a DevelopmentRules; got {type(dev_rules).__name__}")
+    max_iterations = _check_int(max_iterations, "max_iterations", min_val=0)
+    _check_types(("dev_rules", dev_rules, _ext.DevelopmentRules))
     costs: dict[int, float] = {}
     seen: set[tuple[int, ...]] = set()
     passes: list[FeedbackPass] = []
     best: tuple[float, Any, Any] | None = None
-    for _ in range(int(max_iterations) + 1):
+    for _ in range(max_iterations + 1):
         sel = select_stopes(
             framework,
             stope_rules,

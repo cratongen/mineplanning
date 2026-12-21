@@ -2,9 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use mineplanning_core::{
-    BlockGrid, BlockValuation, Column, ColumnValues, MineplanningError, NeumaierSum, Table,
-};
+use mineplanning_core::{BlockGrid, BlockValuation, Column, MineplanningError, NeumaierSum, Table};
 use serde::{Deserialize, Serialize};
 
 /// Reserve tables of a phase assignment.
@@ -52,22 +50,6 @@ impl Acc {
     }
 }
 
-fn f64_col(name: &str, unit: Option<&str>, values: Vec<f64>) -> Column {
-    Column {
-        name: name.into(),
-        unit: unit.map(Into::into),
-        values: ColumnValues::F64(values),
-    }
-}
-
-fn i32_col(name: &str, values: Vec<i32>) -> Column {
-    Column {
-        name: name.into(),
-        unit: None,
-        values: ColumnValues::I32(values),
-    }
-}
-
 fn totals(accs: &[&Acc], grade_names: &[String]) -> Vec<Column> {
     let mut blocks = Vec::new();
     let (mut rock, mut ore, mut waste, mut sr) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -90,32 +72,24 @@ fn totals(accs: &[&Acc], grade_names: &[String]) -> Vec<Column> {
         }
     }
     let mut cols = vec![
-        Column {
-            name: "blocks".into(),
-            unit: None,
-            values: ColumnValues::I64(blocks),
-        },
-        f64_col("rock_tonnes", Some("t"), rock),
-        f64_col("ore_tonnes", Some("t"), ore),
-        f64_col("waste_tonnes", Some("t"), waste),
-        f64_col("strip_ratio", None, sr),
+        Column::i64("blocks", blocks),
+        Column::f64("rock_tonnes", Some("t"), rock),
+        Column::f64("ore_tonnes", Some("t"), ore),
+        Column::f64("waste_tonnes", Some("t"), waste),
+        Column::f64("strip_ratio", None, sr),
     ];
     for (name, g) in grade_names.iter().zip(grade) {
-        cols.push(f64_col(&format!("grade_{name}"), None, g));
+        cols.push(Column::f64(format!("grade_{name}"), None, g));
     }
-    cols.push(f64_col("contained_metal", Some("t"), metal));
-    cols.push(f64_col("recovered_metal", Some("t"), recovered));
-    cols.push(f64_col("value", Some("currency"), value));
+    cols.push(Column::f64("contained_metal", Some("t"), metal));
+    cols.push(Column::f64("recovered_metal", Some("t"), recovered));
+    cols.push(Column::f64("value", Some("currency"), value));
     cols
 }
 
 fn table(mut keys: Vec<Column>, accs: &[&Acc], grade_names: &[String]) -> Table {
     keys.extend(totals(accs, grade_names));
-    Table {
-        columns: keys,
-        crs: None,
-        length_unit: None,
-    }
+    Table::new(keys)
 }
 
 /// Aggregate rock, ore, and waste tonnes, stripping ratio, ore-weighted grades,
@@ -165,13 +139,13 @@ pub fn evaluate_pit_reserves(
             .add(val, &grade_cols, i);
     }
 
-    let phase_keys = vec![i32_col("phase", by_phase.keys().copied().collect())];
+    let phase_keys = vec![Column::i32("phase", by_phase.keys().copied().collect())];
     let accs: Vec<&Acc> = by_phase.values().collect();
     let by_phase_t = table(phase_keys, &accs, &grade_names);
 
     let bench_keys = vec![
-        i32_col("bench", by_bench.keys().map(|b| b.0 as i32).collect()),
-        f64_col(
+        Column::i32("bench", by_bench.keys().map(|b| b.0 as i32).collect()),
+        Column::f64(
             "elevation",
             Some("m"),
             by_bench.keys().map(|b| grid.centroid_z(b.0)).collect(),
@@ -181,14 +155,14 @@ pub fn evaluate_pit_reserves(
     let by_bench_t = table(bench_keys, &accs, &grade_names);
 
     let panel_keys = vec![
-        i32_col("phase", by_panel.keys().map(|k| k.0).collect()),
-        i32_col("bench", by_panel.keys().map(|k| k.1.0 as i32).collect()),
-        f64_col(
+        Column::i32("phase", by_panel.keys().map(|k| k.0).collect()),
+        Column::i32("bench", by_panel.keys().map(|k| k.1.0 as i32).collect()),
+        Column::f64(
             "elevation",
             Some("m"),
             by_panel.keys().map(|k| grid.centroid_z(k.1.0)).collect(),
         ),
-        i32_col("destination_idx", by_panel.keys().map(|k| k.2).collect()),
+        Column::i32("destination_idx", by_panel.keys().map(|k| k.2).collect()),
     ];
     let accs: Vec<&Acc> = by_panel.values().collect();
     let by_panel_t = table(panel_keys, &accs, &grade_names);

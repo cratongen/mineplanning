@@ -2,6 +2,7 @@ use mineplanning_core::BlockGrid;
 
 use crate::framework::{FrameworkKind, StopeFramework};
 use crate::rules::StopeRules;
+use crate::solid::to_local;
 
 /// True mining thickness of the wall pair `(f_k, h_k)` in metres: the span along a
 /// model-derived normal, or the horizontal span times `sin(dip)` in a planar framework.
@@ -69,6 +70,27 @@ impl CellStats {
         self.excluded_volume += other.excluded_volume;
         self.merge_flags(other);
     }
+
+    fn metrics(&self) -> [f64; 5] {
+        [
+            self.tonnes,
+            self.metal,
+            self.waste_tonnes,
+            self.volume,
+            self.excluded_volume,
+        ]
+    }
+
+    fn from_metrics([tonnes, metal, waste_tonnes, volume, excluded_volume]: [f64; 5]) -> Self {
+        Self {
+            tonnes,
+            metal,
+            waste_tonnes,
+            volume,
+            excluded_volume,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -87,34 +109,23 @@ pub struct PairEval {
     pub first_domain: Option<i32>,
 }
 
-/// Prefix sums of tonnes, metal, waste tonnes, volume, and excluded volume over a row of
+/// Prefix sums of `[tonnes, metal, waste_tonnes, volume, excluded_volume]` over a row of
 /// cells.
 #[derive(Clone, Debug)]
-struct Prefix {
-    t: Vec<f64>,
-    m: Vec<f64>,
-    w: Vec<f64>,
-    v: Vec<f64>,
-    x: Vec<f64>,
-}
+struct Prefix(Vec<[f64; 5]>);
 
 impl Prefix {
     fn new(cells: &[CellStats]) -> Self {
-        let mut p = Self {
-            t: vec![0.0; cells.len() + 1],
-            m: vec![0.0; cells.len() + 1],
-            w: vec![0.0; cells.len() + 1],
-            v: vec![0.0; cells.len() + 1],
-            x: vec![0.0; cells.len() + 1],
-        };
-        for (c, s) in cells.iter().enumerate() {
-            p.t[c + 1] = p.t[c] + s.tonnes;
-            p.m[c + 1] = p.m[c] + s.metal;
-            p.w[c + 1] = p.w[c] + s.waste_tonnes;
-            p.v[c + 1] = p.v[c] + s.volume;
-            p.x[c + 1] = p.x[c] + s.excluded_volume;
+        let mut data = Vec::with_capacity(cells.len() + 1);
+        let mut acc = [0.0; 5];
+        data.push(acc);
+        for s in cells {
+            for (a, v) in acc.iter_mut().zip(s.metrics()) {
+                *a += v;
+            }
+            data.push(acc);
         }
-        p
+        Self(data)
     }
 }
 
@@ -261,29 +272,16 @@ impl SectionEvaluator {
         let lo = self.pad_lo as f64;
         let xa = (w_a / dw + lo).clamp(0.0, n as f64);
         let xb = (w_b / dw + lo).clamp(0.0, n as f64);
-        let pre = &self.cells_pre;
+        let pre = &self.cells_pre.0;
         let at = |x: f64| {
             let i = (x.floor() as usize).min(n - 1);
             let frac = x - i as f64;
-            let c = &self.cells[i];
-            [
-                pre.t[i] + frac * c.tonnes,
-                pre.m[i] + frac * c.metal,
-                pre.w[i] + frac * c.waste_tonnes,
-                pre.v[i] + frac * c.volume,
-                pre.x[i] + frac * c.excluded_volume,
-            ]
+            let m = self.cells[i].metrics();
+            std::array::from_fn::<f64, 5, _>(|k| pre[i][k] + frac * m[k])
         };
-        let [ta, ma, wa, va, xa_] = at(xa);
-        let [tb, mb, wb, vb, xb_] = at(xb);
-        let mut out = CellStats {
-            tonnes: tb - ta,
-            metal: mb - ma,
-            waste_tonnes: wb - wa,
-            volume: vb - va,
-            excluded_volume: xb_ - xa_,
-            ..CellStats::default()
-        };
+        let a = at(xa);
+        let b = at(xb);
+        let mut out = CellStats::from_metrics(std::array::from_fn(|k| b[k] - a[k]));
         let first = (xa.floor() as usize).min(n - 1);
         let last = ((xb.ceil() as usize).max(first + 1)).min(n);
         for c in &self.cells[first..last] {
@@ -294,14 +292,7 @@ impl SectionEvaluator {
 }
 
 fn span_of(pre: &Prefix, cells: &[CellStats], a: usize, b: usize) -> CellStats {
-    let mut out = CellStats {
-        tonnes: pre.t[b] - pre.t[a],
-        metal: pre.m[b] - pre.m[a],
-        waste_tonnes: pre.w[b] - pre.w[a],
-        volume: pre.v[b] - pre.v[a],
-        excluded_volume: pre.x[b] - pre.x[a],
-        ..CellStats::default()
-    };
+    let mut out = CellStats::from_metrics(std::array::from_fn(|k| pre.0[b][k] - pre.0[a][k]));
     for c in &cells[a..b] {
         out.merge_flags(c);
     }
@@ -452,12 +443,7 @@ fn axis_overlaps(grid: &BlockGrid, axis: usize, a: f64, b: f64) -> Vec<(i32, f64
 
 /// The block holding world point `pt`, or None outside the grid or on an omitted block.
 fn block_at(grid: &BlockGrid, pt: [f64; 3]) -> Option<usize> {
-    let dx = pt[0] - grid.origin[0];
-    let dy = pt[1] - grid.origin[1];
-    let dz = pt[2] - grid.origin[2];
-    // Local +y points at the azimuth (clockwise from north) and local +x at azimuth + 90.
-    let (s, c) = grid.rotation[0].to_radians().sin_cos();
-    let local = [dx * c - dy * s, dx * s + dy * c, dz];
+    let local = to_local(grid, pt);
     let mut idx = [0i32; 3];
     for k in 0..3 {
         let f = (local[k] / grid.size[k]).floor();

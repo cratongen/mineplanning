@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from typing import Any
 
 from mineplanning import _mineplanning as _ext
+from mineplanning._pit_design import _design_inputs, _topography
 from mineplanning.errors import InvalidInput
 
 
@@ -62,8 +64,6 @@ def cut_slope_sections(
         For each sector run with no sample whose section reaches the floor toe (for
         example every line crosses a vertical face or leaves the topography).
     """
-    import warnings
-
     strings, recipe = _strings(designed_pit)
     cuts, skipped = _ext._cut_slope_sections(
         strings, slopes, section_spacing_m=section_spacing_m, recipe=recipe
@@ -153,8 +153,6 @@ def check_pit_slopes(
     >>> check = mp.check_pit_slopes(pit, model, slopes, [rock])  # doctest: +SKIP
     >>> check.by_sector["fos_morgenstern_price"]  # doctest: +SKIP
     """
-    from mineplanning._pit_design import _design_inputs, _topography
-
     _, grid, dom = _design_inputs(model, slopes, domain, "check_pit_slopes")
     phreatic = _topography(phreatic_surface, "phreatic_surface")
     strings, recipe = _strings(designed_pit)

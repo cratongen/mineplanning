@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use mineplanning_core::{Column, ColumnValues, MineplanningError, Table};
+use mineplanning_core::{Column, MineplanningError, Table, from_json_str, to_json_string};
 use mineplanning_stope::solid::{
     Parallelepiped, TriMesh, min_norm_sq_over_box, stope_parts, to_world,
 };
@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::dubins::{
     AltitudeCase, Centreline, GradeOptions, Segment, State, Turn, Word, azimuth_of, dubins_3d,
 };
+use crate::geom2d::{cross, dot};
+use crate::util::{check_scalars, cross3, invalid, sub3};
 
 /// Geometry and cost rules of a development layout.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -34,19 +36,15 @@ pub struct DevelopmentRules {
     pub sample_step_m: f64,
 }
 
-fn invalid<T>(m: String) -> Result<T, MineplanningError> {
-    Err(MineplanningError::InvalidInput(m))
-}
-
 impl DevelopmentRules {
     pub fn validate(&self) -> Result<(), MineplanningError> {
         if !self.portal_pose.iter().all(|v| v.is_finite()) {
-            return invalid(format!(
+            return Err(invalid(format!(
                 "portal_pose must hold four finite numbers; got {:?}",
                 self.portal_pose
-            ));
+            )));
         }
-        for (name, v, positive) in [
+        check_scalars(&[
             ("min_radius_m", self.min_radius_m, true),
             ("max_gradient", self.max_gradient, true),
             ("sample_step_m", self.sample_step_m, true),
@@ -59,42 +57,34 @@ impl DevelopmentRules {
             ("decline_cost_per_m", self.decline_cost_per_m, false),
             ("access_cost_per_m", self.access_cost_per_m, false),
             ("drive_cost_per_m", self.drive_cost_per_m, false),
-        ] {
-            let ok = v.is_finite() && if positive { v > 0.0 } else { v >= 0.0 };
-            if !ok {
-                let want = if positive { "> 0" } else { ">= 0" };
-                return invalid(format!("{name} must be finite and {want}; got {v}"));
-            }
-        }
+        ])?;
         for (name, (w, h)) in [
             ("decline_profile_m", self.decline_profile_m),
             ("access_profile_m", self.access_profile_m),
             ("drive_profile_m", self.drive_profile_m),
         ] {
             if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
-                return invalid(format!(
+                return Err(invalid(format!(
                     "{name} must be a positive finite (width, height); got ({w}, {h})"
-                ));
+                )));
             }
             if !(0.5 * w < self.min_radius_m) {
-                return invalid(format!(
+                return Err(invalid(format!(
                     "{name} width {w} needs min_radius_m above {}; got {}",
                     0.5 * w,
                     self.min_radius_m
-                ));
+                )));
             }
         }
         Ok(())
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let r: Self = serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not a DevelopmentRules JSON: {e}"))
-        })?;
+        let r: Self = from_json_str(text, "DevelopmentRules")?;
         r.validate()?;
         Ok(r)
     }
@@ -193,10 +183,6 @@ struct Solid {
     boxes: Vec<(Parallelepiped, [f64; 3], [f64; 3])>,
 }
 
-fn dot2(a: [f64; 2], b: [f64; 2]) -> f64 {
-    a[0] * b[0] + a[1] * b[1]
-}
-
 /// Plan strike and footwall unit vectors of the selected stopes.
 fn plan_frame(
     fw: &StopeFramework,
@@ -221,10 +207,9 @@ fn plan_frame(
             }
             let len = n[0].hypot(n[1]);
             if !(len > 1e-12) {
-                return invalid(
-                    "the selected stopes have no mean horizontal footwall-to-hangingwall normal"
-                        .into(),
-                );
+                return Err(invalid(
+                    "the selected stopes have no mean horizontal footwall-to-hangingwall normal",
+                ));
             }
             let n = [n[0] / len, n[1] / len];
             Ok(([-n[1], n[0]], [-n[0], -n[1]]))
@@ -264,11 +249,7 @@ fn point_clearance(p: [f64; 3], solids: &[Solid]) -> f64 {
             if gap >= best {
                 continue;
             }
-            let c0 = [
-                pp.origin[0] - p[0],
-                pp.origin[1] - p[1],
-                pp.origin[2] - p[2],
-            ];
+            let c0 = sub3(pp.origin, p);
             let d = min_norm_sq_over_box(c0, &pp.edges, &[0.0; 3], &[1.0; 3]).sqrt();
             best = best.min(d);
         }
@@ -326,12 +307,14 @@ pub fn design_underground_development(
 ) -> Result<DevelopmentLayout, MineplanningError> {
     rules.validate()?;
     if sel.selected.is_empty() {
-        return invalid("the selection has no stopes; there is nothing to develop".into());
+        return Err(invalid(
+            "the selection has no stopes; there is nothing to develop",
+        ));
     }
     let (s, f) = plan_frame(&sel.framework, sel)?;
     let solids = stope_solids(sel)?;
     let plan = |a: f64, b: f64, z: f64| [a * s[0] + b * f[0], a * s[1] + b * f[1], z];
-    let ab = |p: &[f64; 3]| (dot2([p[0], p[1]], s), dot2([p[0], p[1]], f));
+    let ab = |p: &[f64; 3]| (dot([p[0], p[1]], s), dot([p[0], p[1]], f));
     let (r, step) = (rules.min_radius_m, rules.sample_step_m);
     let (stand, drive_off) = (rules.stope_standoff_m, rules.footwall_drive_offset_m);
 
@@ -377,9 +360,9 @@ pub fn design_underground_development(
             }
             shifts += 1;
             if shifts > MAX_SHIFTS {
-                return invalid(format!(
+                return Err(invalid(format!(
                     "level {level}: no crosscut junction keeps the {stand} m standoff"
-                ));
+                )));
             }
             b_junction += stand - d + 1.0;
         }
@@ -403,11 +386,7 @@ pub fn design_underground_development(
     let strike_az = azimuth_of(s[1].atan2(s[0]));
     let footwall_az = azimuth_of(f[1].atan2(f[0]));
     let toward_orebody_az = (footwall_az + 180.0).rem_euclid(360.0);
-    let loop_turn = if s[0] * f[1] - s[1] * f[0] > 0.0 {
-        Turn::L
-    } else {
-        Turn::R
-    };
+    let loop_turn = if cross(s, f) > 0.0 { Turn::L } else { Turn::R };
     let a_dec = 0.5 * (a_lo_all + a_hi_all);
     let mut b_dec = levels
         .iter()
@@ -436,10 +415,10 @@ pub fn design_underground_development(
     ];
     let portal_clear = point_clearance(portal, &solids);
     if portal_clear < stand - 1e-9 {
-        return invalid(format!(
+        return Err(invalid(format!(
             "the portal is {portal_clear} m from the nearest selected stope, inside the \
              {stand} m standoff; move the portal or reduce stope_standoff_m"
-        ));
+        )));
     }
     let mut shifts = 0;
     let (legs, accesses) = loop {
@@ -466,10 +445,10 @@ pub fn design_underground_development(
         }
         shifts += 1;
         if shifts > MAX_SHIFTS {
-            return invalid(format!(
+            return Err(invalid(format!(
                 "no decline position keeps the {stand} m standoff from the selected stopes; \
                  move the portal or reduce stope_standoff_m"
-            ));
+            )));
         }
         b_dec += stand - worst + 1.0;
     };
@@ -482,23 +461,45 @@ pub fn design_underground_development(
         n_nodes += 1;
         n_nodes - 1
     };
+    let make_seg = |heading: Heading,
+                    level: i32,
+                    from_node: u32,
+                    to_node: u32,
+                    centreline: Centreline,
+                    dubins: Option<(Word, AltitudeCase)>,
+                    min_clearance: f64| {
+        let ((width, height), cost_per_m) = match heading {
+            Heading::Decline => (rules.decline_profile_m, rules.decline_cost_per_m),
+            Heading::Access => (rules.access_profile_m, rules.access_cost_per_m),
+            Heading::OreDrive => (rules.drive_profile_m, rules.drive_cost_per_m),
+        };
+        DevSegment {
+            heading,
+            level,
+            from_node,
+            to_node,
+            centreline,
+            word: dubins.map(|d| d.0),
+            altitude_case: dubins.map(|d| d.1),
+            width,
+            height,
+            cost_per_m,
+            min_clearance,
+        }
+    };
     let mut waypoint = Vec::with_capacity(levels.len());
     let mut prev_node = 0u32;
     for (l, (leg, c)) in levels.iter().zip(&legs) {
         let node = new_node();
-        segments.push(DevSegment {
-            heading: Heading::Decline,
-            level: l.level,
-            from_node: prev_node,
-            to_node: node,
-            centreline: leg.centreline.clone(),
-            word: Some(leg.word),
-            altitude_case: Some(leg.altitude_case),
-            width: rules.decline_profile_m.0,
-            height: rules.decline_profile_m.1,
-            cost_per_m: rules.decline_cost_per_m,
-            min_clearance: *c,
-        });
+        segments.push(make_seg(
+            Heading::Decline,
+            l.level,
+            prev_node,
+            node,
+            leg.centreline.clone(),
+            Some((leg.word, leg.altitude_case)),
+            *c,
+        ));
         waypoint.push(node);
         prev_node = node;
     }
@@ -508,36 +509,28 @@ pub fn design_underground_development(
         let a_mid = 0.5 * (l.a_min + l.a_max);
         let junction = new_node();
         let acc_id = segments.len() as u32;
-        segments.push(DevSegment {
-            heading: Heading::Access,
-            level: l.level,
-            from_node: waypoint[i],
-            to_node: junction,
-            centreline: acc.centreline.clone(),
-            word: Some(acc.word),
-            altitude_case: Some(acc.altitude_case),
-            width: rules.access_profile_m.0,
-            height: rules.access_profile_m.1,
-            cost_per_m: rules.access_cost_per_m,
-            min_clearance: *c,
-        });
+        segments.push(make_seg(
+            Heading::Access,
+            l.level,
+            waypoint[i],
+            junction,
+            acc.centreline.clone(),
+            Some((acc.word, acc.altitude_case)),
+            *c,
+        ));
         dev_arcs.push((acc_id, i as u32));
         let mut feeder = (acc_id, junction);
         let ore = |centreline: Centreline, from_node: u32, to_node: u32| {
             let min_clearance = clearance(&centreline.sample(step), &solids);
-            DevSegment {
-                heading: Heading::OreDrive,
-                level: l.level,
+            make_seg(
+                Heading::OreDrive,
+                l.level,
                 from_node,
                 to_node,
                 centreline,
-                word: None,
-                altitude_case: None,
-                width: rules.drive_profile_m.0,
-                height: rules.drive_profile_m.1,
-                cost_per_m: rules.drive_cost_per_m,
+                None,
                 min_clearance,
-            }
+            )
         };
         let jp = plan(a_mid, l.b_junction, l.z);
         let tee = plan(a_mid, l.b_drive, l.z);
@@ -641,30 +634,6 @@ pub fn design_underground_development(
     })
 }
 
-fn f64_col(name: &str, unit: Option<&str>, values: Vec<f64>) -> Column {
-    Column {
-        name: name.into(),
-        unit: unit.map(Into::into),
-        values: ColumnValues::F64(values),
-    }
-}
-
-fn i32_col(name: &str, values: Vec<i32>) -> Column {
-    Column {
-        name: name.into(),
-        unit: None,
-        values: ColumnValues::I32(values),
-    }
-}
-
-fn i64_col(name: &str, values: Vec<i64>) -> Column {
-    Column {
-        name: name.into(),
-        unit: None,
-        values: ColumnValues::I64(values),
-    }
-}
-
 /// Rectangular `width x height` profile swept along a centreline: one closed outward
 /// shell. Each ring is perpendicular to the 3D tangent with its width horizontal.
 pub fn sweep_profile(c: &Centreline, width: f64, height: f64, step: f64) -> TriMesh {
@@ -676,11 +645,7 @@ pub fn sweep_profile(c: &Centreline, width: f64, height: f64, step: f64) -> TriM
         let t = [st.psi.cos() / n, st.psi.sin() / n, st.gradient / n];
         let side = [-st.psi.sin(), st.psi.cos(), 0.0];
         // up = t x side, so (side, up, t) is right-handed and up has a positive z.
-        let up = [
-            t[1] * side[2] - t[2] * side[1],
-            t[2] * side[0] - t[0] * side[2],
-            t[0] * side[1] - t[1] * side[0],
-        ];
+        let up = cross3(t, side);
         for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
             mesh.coords.push([
                 st.p[0] + a * hw * side[0] + b * hh * up[0],
@@ -719,59 +684,58 @@ impl DevelopmentLayout {
                 .fold(f64::INFINITY, f64::min)
         };
         Table {
-            columns: vec![
-                i64_col("segment_id", (0..segs.len() as i64).collect()),
-                i32_col("kind", segs.iter().map(|s| s.heading.code()).collect()),
-                i32_col("level", segs.iter().map(|s| s.level).collect()),
-                i64_col(
+            length_unit: Some("m".into()),
+            ..Table::new(vec![
+                Column::i64("segment_id", (0..segs.len() as i64).collect()),
+                Column::i32("kind", segs.iter().map(|s| s.heading.code()).collect()),
+                Column::i32("level", segs.iter().map(|s| s.level).collect()),
+                Column::i64(
                     "from_node",
                     segs.iter().map(|s| i64::from(s.from_node)).collect(),
                 ),
-                i64_col(
+                Column::i64(
                     "to_node",
                     segs.iter().map(|s| i64::from(s.to_node)).collect(),
                 ),
-                f64_col("length_m", Some("m"), col(&|s| s.length())),
-                f64_col(
+                Column::f64("length_m", Some("m"), col(&|s| s.length())),
+                Column::f64(
                     "plan_length_m",
                     Some("m"),
                     col(&|s| s.centreline.plan_length()),
                 ),
-                f64_col("width_m", Some("m"), col(&|s| s.width)),
-                f64_col("height_m", Some("m"), col(&|s| s.height)),
-                f64_col("area_m2", Some("m2"), col(&|s| s.width * s.height)),
-                f64_col(
+                Column::f64("width_m", Some("m"), col(&|s| s.width)),
+                Column::f64("height_m", Some("m"), col(&|s| s.height)),
+                Column::f64("area_m2", Some("m2"), col(&|s| s.width * s.height)),
+                Column::f64(
                     "volume_m3",
                     Some("m3"),
                     col(&|s| s.width * s.height * s.length()),
                 ),
-                f64_col("cost", None, col(&|s| s.cost())),
-                f64_col("start_x", Some("m"), col(&|s| s.centreline.start[0])),
-                f64_col("start_y", Some("m"), col(&|s| s.centreline.start[1])),
-                f64_col("start_z", Some("m"), col(&|s| s.centreline.start[2])),
-                f64_col("end_x", Some("m"), ends.iter().map(|e| e[0]).collect()),
-                f64_col("end_y", Some("m"), ends.iter().map(|e| e[1]).collect()),
-                f64_col("end_z", Some("m"), ends.iter().map(|e| e[2]).collect()),
-                f64_col(
+                Column::f64("cost", None, col(&|s| s.cost())),
+                Column::f64("start_x", Some("m"), col(&|s| s.centreline.start[0])),
+                Column::f64("start_y", Some("m"), col(&|s| s.centreline.start[1])),
+                Column::f64("start_z", Some("m"), col(&|s| s.centreline.start[2])),
+                Column::f64("end_x", Some("m"), ends.iter().map(|e| e[0]).collect()),
+                Column::f64("end_y", Some("m"), ends.iter().map(|e| e[1]).collect()),
+                Column::f64("end_z", Some("m"), ends.iter().map(|e| e[2]).collect()),
+                Column::f64(
                     "max_gradient",
                     None,
                     col(&|s| s.centreline.max_centreline_gradient()),
                 ),
-                f64_col(
+                Column::f64(
                     "max_inside_gradient",
                     None,
                     col(&|s| s.centreline.max_inside_gradient(s.width)),
                 ),
-                f64_col("min_turn_radius_m", Some("m"), col(&min_radius)),
-                f64_col(
+                Column::f64("min_turn_radius_m", Some("m"), col(&min_radius)),
+                Column::f64(
                     "min_stope_clearance_m",
                     Some("m"),
                     col(&|s| s.min_clearance),
                 ),
-                i64_col("target_stope_id", vec![-1; segs.len()]),
-            ],
-            crs: None,
-            length_unit: Some("m".into()),
+                Column::i64("target_stope_id", vec![-1; segs.len()]),
+            ])
         }
     }
 
@@ -779,29 +743,28 @@ impl DevelopmentLayout {
         let l = &self.levels;
         let col = |f: &dyn Fn(&LevelDevelopment) -> f64| l.iter().map(f).collect::<Vec<f64>>();
         Table {
-            columns: vec![
-                i32_col("level", l.iter().map(|x| x.level).collect()),
-                f64_col("elevation_m", Some("m"), col(&|x| x.elevation)),
-                f64_col("decline_m", Some("m"), col(&|x| x.decline_m)),
-                f64_col("access_m", Some("m"), col(&|x| x.access_m)),
-                f64_col("ore_drive_m", Some("m"), col(&|x| x.ore_drive_m)),
-                f64_col(
+            length_unit: Some("m".into()),
+            ..Table::new(vec![
+                Column::i32("level", l.iter().map(|x| x.level).collect()),
+                Column::f64("elevation_m", Some("m"), col(&|x| x.elevation)),
+                Column::f64("decline_m", Some("m"), col(&|x| x.decline_m)),
+                Column::f64("access_m", Some("m"), col(&|x| x.access_m)),
+                Column::f64("ore_drive_m", Some("m"), col(&|x| x.ore_drive_m)),
+                Column::f64(
                     "total_m",
                     Some("m"),
                     col(&|x| x.decline_m + x.access_m + x.ore_drive_m),
                 ),
-                f64_col("decline_cost", None, col(&|x| x.decline_cost)),
-                f64_col("access_cost", None, col(&|x| x.access_cost)),
-                f64_col("ore_drive_cost", None, col(&|x| x.ore_drive_cost)),
-                f64_col("opening_cost", None, col(&|x| x.opening_cost())),
-                f64_col(
+                Column::f64("decline_cost", None, col(&|x| x.decline_cost)),
+                Column::f64("access_cost", None, col(&|x| x.access_cost)),
+                Column::f64("ore_drive_cost", None, col(&|x| x.ore_drive_cost)),
+                Column::f64("opening_cost", None, col(&|x| x.opening_cost())),
+                Column::f64(
                     "total_cost",
                     None,
                     col(&|x| x.opening_cost() + x.ore_drive_cost),
                 ),
-            ],
-            crs: None,
-            length_unit: Some("m".into()),
+            ])
         }
     }
 
@@ -850,13 +813,11 @@ impl DevelopmentLayout {
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not a DevelopmentLayout JSON: {e}"))
-        })
+        from_json_str(text, "DevelopmentLayout")
     }
 }
 

@@ -191,6 +191,35 @@ impl BlockGrid {
         }
     }
 
+    /// Contiguous node-index range for bench `iz` (nodes are ordered by ascending `parent_linear`).
+    pub fn bench_node_range(&self, iz: u32) -> std::ops::Range<usize> {
+        let per = u64::from(self.nx()) * u64::from(self.ny());
+        let lo = u64::from(iz) * per;
+        let hi = lo + per;
+        match self.layout {
+            Layout::Regular => {
+                let n = self.n_blocks() as u64;
+                (lo.min(n) as usize)..(hi.min(n) as usize)
+            }
+            Layout::Masked => {
+                let a = self.index.partition_point(|&p| p < lo);
+                let b = self.index.partition_point(|&p| p < hi);
+                a..b
+            }
+        }
+    }
+
+    /// Rejects tilted grids (non-zero dip or rake) and returns the grid's vertical azimuth.
+    pub fn check_level_benches(&self, context: &str) -> Result<f64, MineplanningError> {
+        if self.rotation[1] != 0.0 || self.rotation[2] != 0.0 {
+            return Err(MineplanningError::InvalidInput(format!(
+                "{context} need level benches; the grid rotation has dip {} and rake {}",
+                self.rotation[1], self.rotation[2]
+            )));
+        }
+        Ok(self.rotation[0])
+    }
+
     /// Node id of parent cell `(ix, iy, iz)`, or `None` when the cell is outside
     /// the grid or absent from a mask.
     pub fn node_at(&self, ix: i32, iy: i32, iz: i32) -> Option<u32> {

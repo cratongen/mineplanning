@@ -71,15 +71,7 @@ impl Parallelepiped {
     }
 
     pub fn aabb(&self) -> ([f64; 3], [f64; 3]) {
-        let mut lo = [f64::INFINITY; 3];
-        let mut hi = [f64::NEG_INFINITY; 3];
-        for p in self.corners() {
-            for k in 0..3 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
-            }
-        }
-        (lo, hi)
+        points_aabb(&self.corners())
     }
 
     /// Centroid in world space.
@@ -92,6 +84,28 @@ impl Parallelepiped {
         }
         c
     }
+}
+
+fn points_aabb(pts: &[[f64; 3]]) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in pts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    (lo, hi)
+}
+
+fn apply_lattice(origin: [f64; 3], jac: &[[f64; 3]; 3], l: [f64; 3]) -> [f64; 3] {
+    let mut p = origin;
+    for a in 0..3 {
+        for k in 0..3 {
+            p[k] += jac[a][k] * l[a];
+        }
+    }
+    p
 }
 
 pub(crate) fn det3(m: [[f64; 3]; 3]) -> f64 {
@@ -151,12 +165,7 @@ pub fn to_world(
     b: &LatticeBox,
 ) -> Result<Parallelepiped, MineplanningError> {
     let (o, j) = lattice_jacobian(framework, b.i_u, b.i_v)?;
-    let mut origin = o;
-    for k in 0..3 {
-        for a in 0..3 {
-            origin[k] += j[a][k] * b.lo[a];
-        }
-    }
+    let origin = apply_lattice(o, &j, b.lo);
     let mut edges = [[0.0; 3]; 3];
     for a in 0..3 {
         let len = b.hi[a] - b.lo[a];
@@ -271,11 +280,24 @@ pub fn stope_envelope(
 /// every face with at most three free terms and keeping feasible solutions is exact.
 pub fn min_norm_sq_over_box(c0: [f64; 3], cols: &[[f64; 3]], lo: &[f64], hi: &[f64]) -> f64 {
     let k = cols.len();
+    debug_assert!(k <= 6);
     let mut best = f64::INFINITY;
-    let mut assign = vec![0u8; k];
+    let mut assign = [0u8; 6];
     loop {
-        let free: Vec<usize> = (0..k).filter(|&i| assign[i] == 2).collect();
-        if free.len() <= 3 {
+        let mut free = [0usize; 3];
+        let mut f = 0usize;
+        let mut too_many = false;
+        for i in 0..k {
+            if assign[i] == 2 {
+                if f == 3 {
+                    too_many = true;
+                    break;
+                }
+                free[f] = i;
+                f += 1;
+            }
+        }
+        if !too_many {
             let mut r = c0;
             for i in 0..k {
                 if assign[i] < 2 {
@@ -285,7 +307,6 @@ pub fn min_norm_sq_over_box(c0: [f64; 3], cols: &[[f64; 3]], lo: &[f64], hi: &[f
                     }
                 }
             }
-            let f = free.len();
             let mut ok = true;
             let mut tf = [0.0; 3];
             if f > 0 {
@@ -384,15 +405,18 @@ pub fn parallelepiped_distance(a: &Parallelepiped, b: &Parallelepiped) -> f64 {
 /// touch, negative when they are apart.
 pub fn parallelepiped_penetration(a: &Parallelepiped, b: &Parallelepiped) -> f64 {
     let (ca, cb) = (a.corners(), b.corners());
-    let mut axes = Vec::with_capacity(15);
+    let mut axes = [([0.0; 3], [0.0; 3]); 15];
+    let mut idx = 0;
     for p in [a, b] {
         for k in 0..3 {
-            axes.push((p.edges[k], p.edges[(k + 1) % 3]));
+            axes[idx] = (p.edges[k], p.edges[(k + 1) % 3]);
+            idx += 1;
         }
     }
     for ea in a.edges {
         for eb in b.edges {
-            axes.push((ea, eb));
+            axes[idx] = (ea, eb);
+            idx += 1;
         }
     }
     let mut depth = f64::INFINITY;
@@ -420,8 +444,8 @@ pub fn parallelepiped_penetration(a: &Parallelepiped, b: &Parallelepiped) -> f64
 /// World distance between two lattice boxes of one frame with Jacobian `jac`: the
 /// smallest world length of a lattice vector in the Minkowski difference `a - b`.
 pub fn lattice_distance(jac: &[[f64; 3]; 3], a: &LatticeBox, b: &LatticeBox) -> f64 {
-    let lo: Vec<f64> = (0..3).map(|k| a.lo[k] - b.hi[k]).collect();
-    let hi: Vec<f64> = (0..3).map(|k| a.hi[k] - b.lo[k]).collect();
+    let lo: [f64; 3] = std::array::from_fn(|k| a.lo[k] - b.hi[k]);
+    let hi: [f64; 3] = std::array::from_fn(|k| a.hi[k] - b.lo[k]);
     min_norm_sq_over_box([0.0; 3], jac, &lo, &hi)
         .max(0.0)
         .sqrt()
@@ -442,7 +466,7 @@ pub fn aabb_distance(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> f64 
 }
 
 /// Grid-local coordinates (block axes, origin at the grid origin) of a world point.
-fn to_local(grid: &BlockGrid, p: [f64; 3]) -> [f64; 3] {
+pub(crate) fn to_local(grid: &BlockGrid, p: [f64; 3]) -> [f64; 3] {
     let d = sub(p, grid.origin);
     let (s, c) = grid.rotation[0].to_radians().sin_cos();
     [d[0] * c - d[1] * s, d[0] * s + d[1] * c, d[2]]
@@ -450,24 +474,6 @@ fn to_local(grid: &BlockGrid, p: [f64; 3]) -> [f64; 3] {
 
 /// A convex polyhedron as outward-wound faces.
 type Poly = Vec<Vec<[f64; 3]>>;
-
-fn box_poly(lo: [f64; 3], hi: [f64; 3]) -> Poly {
-    let p = |x: usize, y: usize, z: usize| {
-        [
-            if x == 0 { lo[0] } else { hi[0] },
-            if y == 0 { lo[1] } else { hi[1] },
-            if z == 0 { lo[2] } else { hi[2] },
-        ]
-    };
-    vec![
-        vec![p(0, 0, 0), p(0, 1, 0), p(1, 1, 0), p(1, 0, 0)],
-        vec![p(0, 0, 1), p(1, 0, 1), p(1, 1, 1), p(0, 1, 1)],
-        vec![p(0, 0, 0), p(1, 0, 0), p(1, 0, 1), p(0, 0, 1)],
-        vec![p(0, 1, 0), p(0, 1, 1), p(1, 1, 1), p(1, 1, 0)],
-        vec![p(0, 0, 0), p(0, 0, 1), p(0, 1, 1), p(0, 1, 0)],
-        vec![p(1, 0, 0), p(1, 1, 0), p(1, 1, 1), p(1, 0, 1)],
-    ]
-}
 
 fn parallelepiped_poly(pp: &Parallelepiped) -> Poly {
     // Faces of the unit cube mapped through the edges; a left-handed map reverses winding.
@@ -603,14 +609,7 @@ struct LocalSolid {
 impl LocalSolid {
     fn new(grid: &BlockGrid, pp: &Parallelepiped) -> Self {
         let corners = pp.corners().map(|p| to_local(grid, p));
-        let mut lo = [f64::INFINITY; 3];
-        let mut hi = [f64::NEG_INFINITY; 3];
-        for p in &corners {
-            for k in 0..3 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
-            }
-        }
+        let (lo, hi) = points_aabb(&corners);
         let local = Parallelepiped {
             origin: corners[0],
             edges: [
@@ -619,7 +618,7 @@ impl LocalSolid {
                 sub(corners[4], corners[0]),
             ],
         };
-        let len: Vec<f64> = local.edges.iter().map(|e| dot(*e, *e).sqrt()).collect();
+        let len: [f64; 3] = local.edges.map(|e| dot(e, e).sqrt());
         // Edges along the block axes: the intersection with each block is a box.
         let axis_aligned = local
             .edges
@@ -662,8 +661,13 @@ impl LocalSolid {
                 .product::<f64>();
         }
         let inside = self.inv.is_some_and(|m| {
-            box_poly(blo, bhi).iter().flatten().all(|p| {
-                let d = sub(*p, self.local.origin);
+            (0..8).all(|c| {
+                let p = [
+                    if c & 1 == 0 { blo[0] } else { bhi[0] },
+                    if c & 2 == 0 { blo[1] } else { bhi[1] },
+                    if c & 4 == 0 { blo[2] } else { bhi[2] },
+                ];
+                let d = sub(p, self.local.origin);
                 (0..3).all(|r| {
                     let t = dot(m[r], d);
                     (-1e-12..=1.0 + 1e-12).contains(&t)
@@ -899,13 +903,7 @@ fn frame_mesh(
     let mut vertex = |mesh: &mut TriMesh, g: [usize; 3]| -> u32 {
         *ids.entry(g).or_insert_with(|| {
             let l = [ticks[0][g[0]], ticks[1][g[1]], ticks[2][g[2]]];
-            let mut p = o;
-            for a in 0..3 {
-                for kk in 0..3 {
-                    p[kk] += jac[a][kk] * l[a];
-                }
-            }
-            mesh.coords.push(p);
+            mesh.coords.push(apply_lattice(o, &jac, l));
             (mesh.coords.len() - 1) as u32
         })
     };

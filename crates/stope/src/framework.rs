@@ -1,4 +1,4 @@
-use mineplanning_core::{BlockGrid, Layout, MineplanningError};
+use mineplanning_core::{BlockGrid, Layout, MineplanningError, from_json_str, to_json_string};
 use serde::{Deserialize, Serialize};
 
 /// Serializable copy of the parent block-model geometry.
@@ -378,13 +378,11 @@ impl StopeFramework {
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let parsed: Self = serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not a StopeFramework JSON: {e}"))
-        })?;
+        let parsed: Self = from_json_str(text, "StopeFramework")?;
         match parsed.kind {
             FrameworkKind::Planar {
                 origin,

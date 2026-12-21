@@ -11,14 +11,11 @@ use serde::{Deserialize, Serialize};
 use crate::geom2d::{
     BoolOp, FillRule, Join, P2, Region, Ring, add, bbox, boolean, boundary_distance,
     closest_on_segment, contains, dist, main_ring, normalize, offset_region, offset_uniform,
-    region_area, scale, sub, union_all,
+    region_area, reverse_ring_edges, scale, signed_area, sub, union_all,
 };
 use crate::pit_design::{triangulate_ring, zip_rings};
 use crate::topo::Topography;
-
-fn invalid(msg: impl Into<String>) -> MineplanningError {
-    MineplanningError::InvalidInput(msg.into())
-}
+use crate::util::{bisect, check_finite, invalid, solver_err, try_bisect, wf, zip_chains};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DumpParams {
@@ -81,7 +78,6 @@ struct Angles {
 impl Angles {
     /// Cotangent of the repose angle of the toe segment nearest each segment's midpoint.
     fn dists(&self, region: &Region, h: f64) -> Vec<Vec<f64>> {
-        let n = self.toe.len();
         region
             .iter()
             .map(|ring| {
@@ -92,20 +88,7 @@ impl Angles {
                             return h * self.cot[0];
                         }
                         let mid = scale(add(ring[i], ring[(i + 1) % m]), 0.5);
-                        let k = (0..n)
-                            .min_by(|&a, &b| {
-                                let da = dist(
-                                    mid,
-                                    closest_on_segment(mid, self.toe[a], self.toe[(a + 1) % n]).0,
-                                );
-                                let db = dist(
-                                    mid,
-                                    closest_on_segment(mid, self.toe[b], self.toe[(b + 1) % n]).0,
-                                );
-                                da.total_cmp(&db)
-                            })
-                            .unwrap();
-                        h * self.cot[k]
+                        h * self.cot[nearest_segment(mid, &self.toe)]
                     })
                     .collect()
             })
@@ -114,12 +97,13 @@ impl Angles {
 }
 
 fn shrink(base: &Region, ang: &Angles, h: f64, arc: f64) -> Result<Region, MineplanningError> {
-    offset_region(base, &ang.dists(base, h), false, Join::Round, arc).map_err(|message| {
-        MineplanningError::SolverError {
-            solver: "wavefront offset",
-            message,
-        }
-    })
+    wf(offset_region(
+        base,
+        &ang.dists(base, h),
+        false,
+        Join::Round,
+        arc,
+    ))
 }
 
 /// Lift volume by the prismoidal (Simpson) rule on the base, mid-height, and top
@@ -148,13 +132,143 @@ fn lift(
     })
 }
 
+trait DumpStepper {
+    /// Builds one lift from `z` up to `z + h`, returning `(lift, hit_apex)`.
+    fn step(&self, z: f64, h: f64) -> Result<(DumpLift, bool), MineplanningError>;
+    /// Rebuilds the lift from `z` up to `z + h_max` truncated to volume `need`.
+    fn trim_to_volume(&self, z: f64, h_max: f64, need: f64) -> Result<DumpLift, MineplanningError>;
+    /// Applies the berm setback after `lf`; returns `false` when the setback closes the dump.
+    fn advance(&mut self, lf: &DumpLift) -> Result<bool, MineplanningError>;
+}
+
+fn run_lifts(
+    stepper: &mut impl DumpStepper,
+    params: &DumpParams,
+    mut z: f64,
+) -> Result<(Vec<DumpLift>, f64, String), MineplanningError> {
+    let mut lifts = Vec::new();
+    let mut total = 0.0;
+    let stop;
+    loop {
+        if let Some(m) = params.max_lifts
+            && lifts.len() as u32 >= m
+        {
+            stop = "max_lifts".to_string();
+            break;
+        }
+        let mut h = params.lift_height_m;
+        let mut reason = None;
+        if let Some(t) = params.target_elevation_m {
+            if t - z <= 1e-9 {
+                stop = "target_elevation".to_string();
+                break;
+            }
+            if t - z <= h {
+                h = t - z;
+                reason = Some("target_elevation");
+            }
+        }
+        let (mut lf, hit_apex) = stepper.step(z, h)?;
+        if hit_apex {
+            reason = Some("apex");
+        }
+        if let Some(target) = params.target_volume_m3
+            && total + lf.volume >= target
+        {
+            lf = stepper.trim_to_volume(z, lf.top_z - z, target - total)?;
+            reason = Some("target_volume");
+        }
+        total += lf.volume;
+        z = lf.top_z;
+        let continues = if reason.is_none() {
+            stepper.advance(&lf)?
+        } else {
+            true
+        };
+        lifts.push(lf);
+        if let Some(r) = reason {
+            stop = r.to_string();
+            break;
+        }
+        if !continues {
+            stop = "setback_closes".to_string();
+            break;
+        }
+    }
+    Ok((lifts, total, stop))
+}
+
+struct Horizontal {
+    base: Region,
+    ang: Angles,
+    arc: f64,
+    setback: f64,
+}
+
+impl DumpStepper for Horizontal {
+    fn step(&self, z: f64, h: f64) -> Result<(DumpLift, bool), MineplanningError> {
+        let lf = lift(&self.base, &self.ang, h, self.arc, z)?;
+        if !lf.top.is_empty() {
+            return Ok((lf, false));
+        }
+        // The lift closes before its full height: bisect for the apex height.
+        let (lo, hi) = try_bisect(0.0, h, 80, 0.0, |m| {
+            Ok(shrink(&self.base, &self.ang, m, self.arc)?.is_empty())
+        })?;
+        let mid = shrink(&self.base, &self.ang, 0.5 * hi, self.arc)?;
+        let top = shrink(&self.base, &self.ang, lo, self.arc)?;
+        let a1 = region_area(&self.base);
+        let am = region_area(&mid);
+        Ok((
+            DumpLift {
+                base_z: z,
+                top_z: z + hi,
+                base: self.base.clone(),
+                top,
+                base_area: a1,
+                mid_area: am,
+                top_area: 0.0,
+                volume: hi / 6.0 * (a1 + 4.0 * am),
+                face: Vec::new(),
+            },
+            true,
+        ))
+    }
+
+    fn trim_to_volume(&self, z: f64, h_max: f64, need: f64) -> Result<DumpLift, MineplanningError> {
+        let (_, hi) = try_bisect(0.0, h_max, 80, 0.0, |m| {
+            Ok(lift(&self.base, &self.ang, m, self.arc, z)?.volume >= need)
+        })?;
+        lift(&self.base, &self.ang, hi, self.arc, z)
+    }
+
+    fn advance(&mut self, lf: &DumpLift) -> Result<bool, MineplanningError> {
+        let next = if self.setback > 0.0 {
+            wf(offset_uniform(
+                &lf.top,
+                -self.setback,
+                Join::Round,
+                self.arc,
+            ))?
+        } else {
+            lf.top.clone()
+        };
+        if next.is_empty() {
+            return Ok(false);
+        }
+        self.base = next;
+        Ok(true)
+    }
+}
+
 pub fn design_dump(toe: &[[f64; 3]], params: &DumpParams) -> Result<DumpDesign, MineplanningError> {
     if toe.len() < 3 {
         return Err(invalid("a dump toe needs at least 3 vertices"));
     }
-    if toe.iter().flatten().any(|v| !v.is_finite()) {
-        return Err(invalid("dump toe coordinates must be finite"));
-    }
+    check_finite(
+        toe.iter().flatten().copied(),
+        "dump toe coordinates must be finite",
+    )?;
     let z0 = toe[0][2];
     let horizontal = toe.iter().all(|p| (p[2] - z0).abs() <= 1e-6);
     if !horizontal && params.topography.is_none() {
@@ -195,126 +309,36 @@ pub fn design_dump(toe: &[[f64; 3]], params: &DumpParams) -> Result<DumpDesign, 
     }
     let mut pts: Vec<P2> = toe.iter().map(|p| [p[0], p[1]]).collect();
     let mut cot: Vec<f64> = ra.iter().map(|a| 1.0 / a.to_radians().tan()).collect();
-    if crate::geom2d::signed_area(&pts) < 0.0 {
+    if signed_area(&pts) < 0.0 {
         pts.reverse();
         if cot.len() > 1 {
-            // Reversing the vertices maps segment i to segment n - 2 - i (mod n).
-            let old = cot.clone();
-            for i in 0..n {
-                cot[i] = old[(2 * n - 2 - i) % n];
-            }
+            reverse_ring_edges(&mut cot);
         }
     }
     let arc = params.arc_step_deg.to_radians();
     if let Some(topo) = &params.topography {
         return design_draped(&pts, &cot, topo, params, arc);
     }
-    let ang = Angles {
-        toe: pts.clone(),
-        cot,
-    };
-    let mut base = normalize(&[pts.clone()]);
+    let base = normalize(&[pts.clone()]);
     if base.is_empty() {
         return Err(invalid("the dump toe ring encloses no area"));
     }
-    let mut z = z0;
-    let mut total = 0.0;
-    let mut lifts = Vec::new();
-    let stop;
-    loop {
-        if let Some(m) = params.max_lifts
-            && lifts.len() as u32 >= m
-        {
-            stop = "max_lifts".to_string();
-            break;
-        }
-        let mut h = params.lift_height_m;
-        let mut reason = None;
-        if let Some(t) = params.target_elevation_m {
-            if t - z <= 1e-9 {
-                stop = "target_elevation".to_string();
-                break;
-            }
-            if t - z <= h {
-                h = t - z;
-                reason = Some("target_elevation");
-            }
-        }
-        let mut lf = lift(&base, &ang, h, arc, z)?;
-        if lf.top.is_empty() {
-            // The lift closes before its full height: bisect for the apex height.
-            let (mut lo, mut hi) = (0.0, h);
-            for _ in 0..80 {
-                let m = 0.5 * (lo + hi);
-                if shrink(&base, &ang, m, arc)?.is_empty() {
-                    hi = m;
-                } else {
-                    lo = m;
-                }
-            }
-            let mid = shrink(&base, &ang, 0.5 * hi, arc)?;
-            let top = shrink(&base, &ang, lo, arc)?;
-            let a1 = region_area(&base);
-            let am = region_area(&mid);
-            lf = DumpLift {
-                base_z: z,
-                top_z: z + hi,
-                base: base.clone(),
-                top,
-                base_area: a1,
-                mid_area: am,
-                top_area: 0.0,
-                volume: hi / 6.0 * (a1 + 4.0 * am),
-                face: Vec::new(),
-            };
-            reason = Some("apex");
-        }
-        if let Some(target) = params.target_volume_m3
-            && total + lf.volume >= target
-        {
-            let need = target - total;
-            let full = lf.top_z - z;
-            let (mut lo, mut hi) = (0.0, full);
-            for _ in 0..80 {
-                let m = 0.5 * (lo + hi);
-                if lift(&base, &ang, m, arc, z)?.volume >= need {
-                    hi = m;
-                } else {
-                    lo = m;
-                }
-            }
-            lf = lift(&base, &ang, hi, arc, z)?;
-            reason = Some("target_volume");
-        }
-        total += lf.volume;
-        z = lf.top_z;
-        let next = if params.berm_setback_m > 0.0 {
-            offset_uniform(&lf.top, -params.berm_setback_m, Join::Round, arc).map_err(
-                |message| MineplanningError::SolverError {
-                    solver: "wavefront offset",
-                    message,
-                },
-            )?
-        } else {
-            lf.top.clone()
-        };
-        lifts.push(lf);
-        if let Some(r) = reason {
-            stop = r.to_string();
-            break;
-        }
-        if next.is_empty() {
-            stop = "setback_closes".to_string();
-            break;
-        }
-        base = next;
-    }
+    let mut stepper = Horizontal {
+        base,
+        ang: Angles {
+            toe: pts.clone(),
+            cot,
+        },
+        arc,
+        setback: params.berm_setback_m,
+    };
+    let (lifts, volume, stop) = run_lifts(&mut stepper, params, z0)?;
     Ok(DumpDesign {
         toe: pts,
         toe_z: z0,
         params: params.clone(),
         lifts,
-        volume: total,
+        volume,
         stop,
         draped: false,
         toe_zs: vec![z0; n],
@@ -374,7 +398,7 @@ fn two_disc_hull(c1: P2, r1: f64, c2: P2, r2: f64, arc: f64) -> Ring {
 
 struct Draped<'a> {
     toe: Vec<[f64; 3]>,
-    cot: Vec<f64>,
+    ang: Angles,
     poly: Region,
     topo: &'a Topography,
     bb: [f64; 4],
@@ -383,6 +407,7 @@ struct Draped<'a> {
     /// the elevation of the current lift base.
     setback: f64,
     face: Option<(Region, f64)>,
+    apex: f64,
 }
 
 impl Draped<'_> {
@@ -391,7 +416,7 @@ impl Draped<'_> {
         let mut hulls: Vec<Ring> = Vec::new();
         for i in 0..n {
             let (a, b) = (self.toe[i], self.toe[(i + 1) % n]);
-            let c = self.cot[i];
+            let c = self.ang.cot[i];
             let (ra, rb) = ((z - a[2]) * c, (z - b[2]) * c);
             if ra <= 0.0 && rb <= 0.0 {
                 continue;
@@ -435,11 +460,7 @@ impl Draped<'_> {
     /// The zone grown by the setback plus the repose run over `dz` (the angle of
     /// the toe segment nearest each zone segment).
     fn keep_off(&self, zone: &Region, dz: f64) -> Region {
-        let ang = Angles {
-            toe: self.toe.iter().map(|p| [p[0], p[1]]).collect(),
-            cot: self.cot.clone(),
-        };
-        let mut d = ang.dists(zone, dz.max(0.0));
+        let mut d = self.ang.dists(zone, dz.max(0.0));
         d.iter_mut().flatten().for_each(|v| *v += self.setback);
         // The offset only fails on a degenerate zone; then no point is kept.
         offset_region(zone, &d, true, Join::Round, self.arc).unwrap_or_else(|_| self.poly.clone())
@@ -501,19 +522,48 @@ impl Draped<'_> {
     }
 
     /// Highest elevation in `[lo, hi]` with a non-empty section, given one at `lo`.
-    fn apex_from(&self, mut lo: f64, mut hi: f64) -> f64 {
+    fn apex_from(&self, lo: f64, hi: f64) -> f64 {
         if self.area(hi) > 0.0 {
             return hi;
         }
-        for _ in 0..80 {
-            let m = 0.5 * (lo + hi);
-            if self.area(m) > 0.0 {
-                lo = m;
-            } else {
-                hi = m;
-            }
+        bisect(lo, hi, 80, 0.0, |m| !(self.area(m) > 0.0)).1
+    }
+}
+
+impl DumpStepper for Draped<'_> {
+    fn step(&self, z: f64, h: f64) -> Result<(DumpLift, bool), MineplanningError> {
+        let top = (z + h).min(self.apex);
+        let hit_apex = z + h >= self.apex;
+        Ok((self.lift(z, top), hit_apex))
+    }
+
+    fn trim_to_volume(&self, z: f64, h_max: f64, need: f64) -> Result<DumpLift, MineplanningError> {
+        let (_, hi) = bisect(z, z + h_max, 60, 0.0, |m| self.volume(z, m) >= need);
+        Ok(self.lift(z, hi))
+    }
+
+    fn advance(&mut self, lf: &DumpLift) -> Result<bool, MineplanningError> {
+        if self.setback <= 0.0 {
+            return Ok(true);
         }
-        hi
+        let z = lf.top_z;
+        // The next lift keeps off the zone below its base: everything in the toe
+        // polygon but this lift's top and the ground above it.
+        let ground = self.topo.ground_at_or_above(z, Some(self.bb));
+        let platform = boolean(
+            &lf.top,
+            &boolean(&self.poly, &ground, BoolOp::Intersection, FillRule::NonZero),
+            BoolOp::Union,
+            FillRule::NonZero,
+        );
+        let zone = boolean(&self.poly, &platform, BoolOp::Difference, FillRule::NonZero);
+        self.face = Some((zone, z));
+        let first = z + 1e-9 * (1.0 + z.abs());
+        if self.area(first) <= 0.0 {
+            return Ok(false);
+        }
+        self.apex = self.apex_from(first, self.apex);
+        Ok(true)
     }
 }
 
@@ -542,8 +592,6 @@ fn design_draped(
         let c = if cot.len() == 1 { cot[0] } else { cot[i] };
         let mut ts = topo.crossings(a, b);
         ts.retain(|t| *t > 1e-9 && *t < 1.0 - 1e-9);
-        ts.sort_by(f64::total_cmp);
-        ts.dedup_by(|x, y| (*x - *y).abs() <= 1e-12);
         for t in std::iter::once(0.0).chain(ts) {
             let p = add(a, scale(sub(b, a), t));
             toe.push([p[0], p[1], ground(p)?]);
@@ -562,40 +610,36 @@ fn design_draped(
     let z_toe_max = toe.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
     let diam = dist([bb[0], bb[1]], [bb[2], bb[3]]);
     let t_max = seg_cot.iter().map(|c| 1.0 / c).fold(0.0, f64::max);
+    let ang = Angles {
+        toe: toe.iter().map(|p| [p[0], p[1]]).collect(),
+        cot: seg_cot,
+    };
     let mut dr = Draped {
         toe,
-        cot: seg_cot,
+        ang,
         poly,
         topo,
         bb,
         arc,
         setback: params.berm_setback_m,
         face: None,
+        apex: 0.0,
     };
     // Apex: highest elevation with a non-empty section.
-    let (mut lo, mut hi) = (z_lo, z_toe_max + diam * t_max + 1.0);
+    let hi = z_toe_max + diam * t_max + 1.0;
     // On an inclined base the lowest ground can lie on the toe itself, where the
     // section is empty; start the apex search from the first sampled elevation with
     // a non-empty section.
-    let span = hi - lo;
+    let span = hi - z_lo;
     let Some(first) = (1..=256)
-        .map(|i| lo + span * i as f64 / 257.0)
+        .map(|i| z_lo + span * i as f64 / 257.0)
         .find(|z| dr.area(*z) > 0.0)
     else {
         return Err(invalid(
             "the dump toe encloses no ground below its repose envelope",
         ));
     };
-    lo = first;
-    for _ in 0..80 {
-        let m = 0.5 * (lo + hi);
-        if dr.area(m) > 0.0 {
-            lo = m;
-        } else {
-            hi = m;
-        }
-    }
-    let apex = hi;
+    dr.apex = dr.apex_from(first, hi);
     if let Some(t) = params.target_elevation_m
         && !(t > z_lo)
     {
@@ -603,87 +647,18 @@ fn design_draped(
             "target_elevation_m must lie above the lowest ground under the dump ({z_lo} m)"
         )));
     }
-    let h = params.lift_height_m;
-    let mut lifts: Vec<DumpLift> = Vec::new();
-    let mut total = 0.0;
-    let mut z = z_lo;
-    let mut apex = apex;
-    let stop;
-    loop {
-        if let Some(m) = params.max_lifts
-            && lifts.len() as u32 >= m
-        {
-            stop = "max_lifts".to_string();
-            break;
-        }
-        let mut top = z + h;
-        let mut reason = None;
-        if top >= apex {
-            top = apex;
-            reason = Some("apex");
-        }
-        if let Some(t) = params.target_elevation_m
-            && t <= top
-        {
-            top = t.min(apex);
-            reason = Some(if t < apex { "target_elevation" } else { "apex" });
-        }
-        let mut lf = dr.lift(z, top);
-        if let Some(target) = params.target_volume_m3
-            && total + lf.volume >= target
-        {
-            let need = target - total;
-            let (mut a, mut b) = (z, top);
-            for _ in 0..60 {
-                let m = 0.5 * (a + b);
-                if dr.volume(z, m) >= need {
-                    b = m;
-                } else {
-                    a = m;
-                }
-            }
-            lf = dr.lift(z, b);
-            reason = Some("target_volume");
-        }
-        total += lf.volume;
-        z = lf.top_z;
-        if reason.is_none() && dr.setback > 0.0 {
-            // The next lift keeps off the zone below its base: everything in the toe
-            // polygon but this lift's top and the ground above it.
-            let ground = dr.topo.ground_at_or_above(z, Some(dr.bb));
-            let platform = boolean(
-                &lf.top,
-                &boolean(&dr.poly, &ground, BoolOp::Intersection, FillRule::NonZero),
-                BoolOp::Union,
-                FillRule::NonZero,
-            );
-            let zone = boolean(&dr.poly, &platform, BoolOp::Difference, FillRule::NonZero);
-            dr.face = Some((zone, z));
-            let first = z + 1e-9 * (1.0 + z.abs());
-            if dr.area(first) <= 0.0 {
-                lifts.push(lf);
-                stop = "setback_closes".to_string();
-                break;
-            }
-            apex = dr.apex_from(first, apex);
-        }
-        lifts.push(lf);
-        if let Some(r) = reason {
-            stop = r.to_string();
-            break;
-        }
-    }
+    let (lifts, volume, stop) = run_lifts(&mut dr, params, z_lo)?;
     Ok(DumpDesign {
         toe: pts.to_vec(),
         toe_z: z_lo,
         params: params.clone(),
         lifts,
-        volume: total,
+        volume,
         stop,
         draped: true,
         toe_zs: dr.toe.iter().map(|p| p[2]).collect(),
-        draped_toe: dr.toe.clone(),
-        draped_cot: dr.cot.clone(),
+        draped_toe: dr.toe,
+        draped_cot: dr.ang.cot,
     })
 }
 
@@ -893,31 +868,22 @@ fn draped_surface(d: &DumpDesign) -> Result<(Vec<[f64; 3]>, Vec<[u32; 3]>), Mine
         span.sort_by(|a, b| x_at(a, ym).total_cmp(&x_at(b, ym)));
         for pair in span.chunks(2) {
             let [l, r] = pair else {
-                return Err(MineplanningError::SolverError {
-                    solver: "to_surface",
-                    message: "the draped dump toe is not a simple polygon".into(),
-                });
+                return Err(solver_err(
+                    "to_surface",
+                    "the draped dump toe is not a simple polygon",
+                ));
             };
             let a = chain(&lines[j], x_at(l, y0), x_at(r, y0));
             let b = chain(&lines[j + 1], x_at(l, y1), x_at(r, y1));
             let p = |i: u32| [coords[i as usize][0], coords[i as usize][1]];
-            let (mut i, mut k) = (0usize, 0usize);
-            while i + 1 < a.len() || k + 1 < b.len() {
-                let adv_a = if i + 1 == a.len() {
-                    false
-                } else if k + 1 == b.len() {
-                    true
-                } else {
-                    dist(p(a[i + 1]), p(b[k])) <= dist(p(a[i]), p(b[k + 1]))
-                };
-                if adv_a {
-                    plan_tris.push([a[i], a[i + 1], b[k]]);
-                    i += 1;
-                } else {
-                    plan_tris.push([a[i], b[k + 1], b[k]]);
-                    k += 1;
-                }
-            }
+            zip_chains(
+                a.len().saturating_sub(1),
+                b.len().saturating_sub(1),
+                |i| a[i],
+                |k| b[k],
+                |i, k| dist(p(a[i]), p(b[k])),
+                &mut plan_tris,
+            );
         }
     }
     // Plan boundary: edges used by one triangle only.
@@ -955,6 +921,7 @@ fn draped_surface(d: &DumpDesign) -> Result<(Vec<[f64; 3]>, Vec<[u32; 3]>), Mine
             .fold(f64::INFINITY, f64::min)
             .min(cap);
         // Each set-back lift stays its setback plus its repose run off the zone below.
+        let mut seg_tan: Option<f64> = None;
         for lf in d.lifts.iter().filter(|l| !l.face.is_empty()) {
             if env <= lf.base_z {
                 break;
@@ -964,8 +931,8 @@ fn draped_surface(d: &DumpDesign) -> Result<(Vec<[f64; 3]>, Vec<[u32; 3]>), Mine
             } else {
                 boundary_distance(v, &lf.face)
             };
-            let s = nearest_segment(v, &plan);
-            env = env.min(lf.base_z + (off - d.params.berm_setback_m).max(0.0) * tans[s]);
+            let tan = *seg_tan.get_or_insert_with(|| tans[nearest_segment(v, &plan)]);
+            env = env.min(lf.base_z + (off - d.params.berm_setback_m).max(0.0) * tan);
         }
         if env > g + 1e-9 {
             top_id[i] = coords.len() as u32;

@@ -1,7 +1,7 @@
 use mineplanning_core::MineplanningError;
 use serde::{Deserialize, Serialize};
 
-use crate::strength::{DomainStrength, GAMMA_W, check_polyline};
+use crate::strength::{DomainStrength, GAMMA_W, check_polyline, invalid};
 
 /// Why a trial slip surface was dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -46,10 +46,6 @@ pub fn interp(pts: &[[f64; 2]], x: f64) -> f64 {
     let k = pts.partition_point(|p| p[0] <= x);
     let (a, b) = (pts[k - 1], pts[k]);
     a[1] + (x - a[0]) / (b[0] - a[0]) * (b[1] - a[1])
-}
-
-fn invalid(message: impl Into<String>) -> MineplanningError {
-    MineplanningError::InvalidInput(message.into())
 }
 
 /// A 2D section in the solve frame: the face descends toward `+x`.
@@ -322,83 +318,130 @@ pub struct Slices {
     pub crack_x: Option<f64>,
 }
 
-/// Exact area and x-moment of each layer in the column between the base
-/// chord `(xl, bl)-(xr, br)` and the ground.
-fn column(sec: &Section, xl: f64, xr: f64, bl: f64, br: f64, area: &mut [f64], xmom: &mut [f64]) {
-    area.iter_mut().for_each(|a| *a = 0.0);
-    xmom.iter_mut().for_each(|a| *a = 0.0);
-    let mut bp = vec![xl, xr];
-    for line in std::iter::once(&sec.ground).chain(sec.boundaries.iter()) {
-        bp.extend(line.iter().map(|p| p[0]).filter(|&x| x > xl && x < xr));
+fn push_crossing(cuts: &mut Vec<f64>, p: f64, q: f64, dp: f64, dq: f64) {
+    if dp * dq < 0.0 {
+        cuts.push(p + dp / (dp - dq) * (q - p));
     }
+}
+
+fn add_trapezoid(area: &mut f64, xmom: &mut f64, s: f64, e: f64, ts: f64, te: f64) {
+    let dx = e - s;
+    *area += 0.5 * (ts + te) * dx;
+    *xmom += dx * (2.0 * s * ts + s * te + e * ts + 2.0 * e * te) / 6.0;
+}
+
+fn integrate_column_spans(
+    sec: &Section,
+    xl: f64,
+    xr: f64,
+    bl: f64,
+    br: f64,
+    extra_x: impl Iterator<Item = f64>,
+    area: &mut [f64],
+    xmom: &mut [f64],
+    mut on_span: impl FnMut(f64, f64, f64, f64, f64, f64, &mut Vec<f64>, &mut [f64], &mut [f64]),
+) {
+    area.fill(0.0);
+    xmom.fill(0.0);
+    let mut bp = vec![xl, xr];
+    bp.extend(
+        sec.ground
+            .iter()
+            .map(|p| p[0])
+            .chain(extra_x)
+            .filter(|&x| x > xl && x < xr),
+    );
     bp.sort_by(f64::total_cmp);
     bp.dedup();
-    let nb = sec.boundaries.len();
     let chord = |x: f64| bl + (x - xl) / (xr - xl) * (br - bl);
-    let mut vp = vec![0.0; nb + 2];
-    let mut vq = vec![0.0; nb + 2];
     let mut cuts = Vec::new();
-    let mut sorted = vec![0.0; nb];
-    let mut ts = vec![0.0; nb + 1];
-    let mut te = vec![0.0; nb + 1];
     for w in bp.windows(2) {
         let (p, q) = (w[0], w[1]);
         if !(q > p) {
             continue;
         }
-        vp[0] = sec.ground_y(p);
-        vq[0] = sec.ground_y(q);
-        vp[1] = chord(p);
-        vq[1] = chord(q);
-        for (k, b) in sec.boundaries.iter().enumerate() {
-            vp[k + 2] = interp(b, p);
-            vq[k + 2] = interp(b, q);
-        }
         cuts.clear();
         cuts.push(p);
         cuts.push(q);
-        for i in 0..vp.len() {
-            for j in i + 1..vp.len() {
-                let (dp, dq) = (vp[i] - vp[j], vq[i] - vq[j]);
-                if dp * dq < 0.0 {
-                    cuts.push(p + dp / (dp - dq) * (q - p));
+        on_span(
+            p,
+            q,
+            sec.ground_y(p),
+            sec.ground_y(q),
+            chord(p),
+            chord(q),
+            &mut cuts,
+            area,
+            xmom,
+        );
+    }
+}
+
+/// Exact area and x-moment of each layer in the column between the base
+/// chord `(xl, bl)-(xr, br)` and the ground.
+fn column(sec: &Section, xl: f64, xr: f64, bl: f64, br: f64, area: &mut [f64], xmom: &mut [f64]) {
+    let nb = sec.boundaries.len();
+    let mut vp = vec![0.0; nb + 2];
+    let mut vq = vec![0.0; nb + 2];
+    let mut sorted = vec![0.0; nb];
+    let mut ts = vec![0.0; nb + 1];
+    let mut te = vec![0.0; nb + 1];
+    let extra = sec.boundaries.iter().flat_map(|b| b.iter().map(|p| p[0]));
+    integrate_column_spans(
+        sec,
+        xl,
+        xr,
+        bl,
+        br,
+        extra,
+        area,
+        xmom,
+        |p, q, gp, gq, cp, cq, cuts, area, xmom| {
+            vp[0] = gp;
+            vq[0] = gq;
+            vp[1] = cp;
+            vq[1] = cq;
+            for (k, b) in sec.boundaries.iter().enumerate() {
+                vp[k + 2] = interp(b, p);
+                vq[k + 2] = interp(b, q);
+            }
+            for i in 0..vp.len() {
+                for j in i + 1..vp.len() {
+                    push_crossing(cuts, p, q, vp[i] - vp[j], vq[i] - vq[j]);
                 }
             }
-        }
-        cuts.sort_by(f64::total_cmp);
-        let at =
-            |v0: &[f64], v1: &[f64], x: f64, k: usize| v0[k] + (x - p) / (q - p) * (v1[k] - v0[k]);
-        let mut thick = |x: f64, out: &mut [f64]| {
-            let g = at(&vp, &vq, x, 0);
-            let b = at(&vp, &vq, x, 1);
-            for k in 0..nb {
-                sorted[k] = at(&vp, &vq, x, k + 2);
+            cuts.sort_by(f64::total_cmp);
+            let at = |x: f64, k: usize| vp[k] + (x - p) / (q - p) * (vq[k] - vp[k]);
+            let mut thick = |x: f64, out: &mut [f64]| {
+                let g = at(x, 0);
+                let b = at(x, 1);
+                for k in 0..nb {
+                    sorted[k] = at(x, k + 2);
+                }
+                sorted.sort_by(|a, b| b.total_cmp(a));
+                for j in 0..=nb {
+                    let upper = if j == 0 { f64::INFINITY } else { sorted[j - 1] };
+                    let lower = if j == nb {
+                        f64::NEG_INFINITY
+                    } else {
+                        sorted[j]
+                    };
+                    out[j] = (g.min(upper) - b.max(lower)).max(0.0);
+                }
+            };
+            for c in cuts.windows(2) {
+                let (s, e) = (c[0], c[1]);
+                if !(e > s) {
+                    continue;
+                }
+                thick(s, &mut ts);
+                thick(e, &mut te);
+                for j in 0..=nb {
+                    add_trapezoid(&mut area[j], &mut xmom[j], s, e, ts[j], te[j]);
+                }
             }
-            sorted.sort_by(|a, b| b.total_cmp(a));
-            for j in 0..=nb {
-                let upper = if j == 0 { f64::INFINITY } else { sorted[j - 1] };
-                let lower = if j == nb {
-                    f64::NEG_INFINITY
-                } else {
-                    sorted[j]
-                };
-                out[j] = (g.min(upper) - b.max(lower)).max(0.0);
-            }
-        };
-        for c in cuts.windows(2) {
-            let (s, e) = (c[0], c[1]);
-            if !(e > s) {
-                continue;
-            }
-            thick(s, &mut ts);
-            thick(e, &mut te);
-            for j in 0..=nb {
-                area[j] += 0.5 * (ts[j] + te[j]) * (e - s);
-                xmom[j] +=
-                    (e - s) * (2.0 * s * ts[j] + s * te[j] + e * ts[j] + 2.0 * e * te[j]) / 6.0;
-            }
-        }
-    }
+        },
+    );
 }
 
 /// Exact area and x-moment of each material in the column between the base
@@ -413,73 +456,54 @@ fn column_grid(
     area: &mut [f64],
     xmom: &mut [f64],
 ) {
-    area.iter_mut().for_each(|a| *a = 0.0);
-    xmom.iter_mut().for_each(|a| *a = 0.0);
-    let mut bp = vec![xl, xr];
-    bp.extend(
-        sec.ground
-            .iter()
-            .map(|p| p[0])
-            .filter(|&x| x > xl && x < xr),
-    );
-    bp.extend(g.x_breaks.iter().copied().filter(|&x| x > xl && x < xr));
-    bp.sort_by(f64::total_cmp);
-    bp.dedup();
-    let chord = |x: f64| bl + (x - xl) / (xr - xl) * (br - bl);
     let nb = g.n_bands();
-    let mut cuts = Vec::new();
-    for w in bp.windows(2) {
-        let (p, q) = (w[0], w[1]);
-        if !(q > p) {
-            continue;
-        }
-        let (gp, gq) = (sec.ground_y(p), sec.ground_y(q));
-        let (cp, cq) = (chord(p), chord(q));
-        cuts.clear();
-        cuts.push(p);
-        cuts.push(q);
-        let mut cut_at = |vp: f64, vq: f64| {
-            if vp * vq < 0.0 {
-                cuts.push(p + vp / (vp - vq) * (q - p));
+    integrate_column_spans(
+        sec,
+        xl,
+        xr,
+        bl,
+        br,
+        g.x_breaks.iter().copied(),
+        area,
+        xmom,
+        |p, q, gp, gq, cp, cq, cuts, area, xmom| {
+            push_crossing(cuts, p, q, gp - cp, gq - cq);
+            let (lo, hi) = (cp.min(cq), gp.max(gq));
+            for &z in g.z_breaks.iter().filter(|&&z| z > lo && z < hi) {
+                push_crossing(cuts, p, q, gp - z, gq - z);
+                push_crossing(cuts, p, q, cp - z, cq - z);
             }
-        };
-        cut_at(gp - cp, gq - cq);
-        let (lo, hi) = (cp.min(cq), gp.max(gq));
-        for &z in g.z_breaks.iter().filter(|&&z| z > lo && z < hi) {
-            cut_at(gp - z, gq - z);
-            cut_at(cp - z, cq - z);
-        }
-        cuts.sort_by(f64::total_cmp);
-        let cell = g.cell(0.5 * (p + q)) * nb;
-        for c in cuts.windows(2) {
-            let (s, e) = (c[0], c[1]);
-            if !(e > s) {
-                continue;
-            }
+            cuts.sort_by(f64::total_cmp);
+            let cell = g.cell(0.5 * (p + q)) * nb;
             let at = |v0: f64, v1: f64, x: f64| v0 + (x - p) / (q - p) * (v1 - v0);
-            let (gs, ge, bs, be) = (at(gp, gq, s), at(gp, gq, e), at(cp, cq, s), at(cp, cq, e));
-            for band in 0..nb {
-                let bot = if band == 0 {
-                    f64::NEG_INFINITY
-                } else {
-                    g.z_breaks[band - 1]
-                };
-                let top = if band == nb - 1 {
-                    f64::INFINITY
-                } else {
-                    g.z_breaks[band]
-                };
-                let ts = (gs.min(top) - bs.max(bot)).max(0.0);
-                let te = (ge.min(top) - be.max(bot)).max(0.0);
-                if ts == 0.0 && te == 0.0 {
+            for c in cuts.windows(2) {
+                let (s, e) = (c[0], c[1]);
+                if !(e > s) {
                     continue;
                 }
-                let m = g.material[cell + band];
-                area[m] += 0.5 * (ts + te) * (e - s);
-                xmom[m] += (e - s) * (2.0 * s * ts + s * te + e * ts + 2.0 * e * te) / 6.0;
+                let (gs, ge, bs, be) = (at(gp, gq, s), at(gp, gq, e), at(cp, cq, s), at(cp, cq, e));
+                for band in 0..nb {
+                    let bot = if band == 0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        g.z_breaks[band - 1]
+                    };
+                    let top = if band == nb - 1 {
+                        f64::INFINITY
+                    } else {
+                        g.z_breaks[band]
+                    };
+                    let ts = (gs.min(top) - bs.max(bot)).max(0.0);
+                    let te = (ge.min(top) - be.max(bot)).max(0.0);
+                    if ts == 0.0 && te == 0.0 {
+                        continue;
+                    }
+                    let m = g.material[cell + band];
+                    add_trapezoid(&mut area[m], &mut xmom[m], s, e, ts, te);
+                }
             }
-        }
-    }
+        },
+    );
 }
 
 impl Slices {

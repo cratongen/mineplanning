@@ -8,7 +8,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from mineplanning import _mineplanning as _ext
-from mineplanning._protocol import Table
+from mineplanning._protocol import Table, _uint_1d
 from mineplanning.errors import InvalidInput
 
 
@@ -191,13 +191,7 @@ def locate_shaft_and_orepass(
         raise InvalidInput(f"access_xy must have shape (n, 2); got {xy.shape}")
     if rl.ndim != 1 or t.ndim != 1:
         raise InvalidInput("access_rl and tonnes must be one-dimensional")
-    if decline is None:
-        dec = np.zeros(len(rl), dtype=np.uint32)
-    else:
-        raw = np.asarray(decline)
-        if raw.ndim != 1 or raw.dtype.kind not in "iu" or (raw.size and raw.min() < 0):
-            raise InvalidInput("decline must be a 1D array of integers >= 0")
-        dec = np.ascontiguousarray(raw, dtype=np.uint32)
+    dec = np.zeros(len(rl), dtype=np.uint32) if decline is None else _uint_1d(decline, "decline", np.uint32)
     n_declines = int(dec.max()) + 1 if dec.size else 1
     g = np.asarray(decline_gradient, dtype=np.float64)
     if g.ndim > 1 or (g.ndim == 1 and len(g) != n_declines):

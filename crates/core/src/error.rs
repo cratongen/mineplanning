@@ -88,3 +88,15 @@ impl ValidationReport {
         Err(MineplanningError::InvalidInput(text))
     }
 }
+
+pub fn to_json_string<T: Serialize>(value: &T) -> Result<String, MineplanningError> {
+    serde_json::to_string(value).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+}
+
+pub fn from_json_str<'a, T: Deserialize<'a>>(
+    text: &'a str,
+    label: &str,
+) -> Result<T, MineplanningError> {
+    serde_json::from_str(text)
+        .map_err(|e| MineplanningError::InvalidInput(format!("not a {label} JSON: {e}")))
+}

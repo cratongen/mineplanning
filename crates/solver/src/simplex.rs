@@ -20,10 +20,10 @@
 
 use std::time::Instant;
 
-use mineplanning_core::MineplanningError;
+use mineplanning_core::{MineplanningError, splitmix64_unit};
 use serde::{Deserialize, Serialize};
 
-use crate::lu::{BasisFactor, SparseVec};
+use crate::lu::{BasisFactor, SparseVec, transpose_csc};
 use crate::stats::{self, Counter, Laps};
 
 /// Direction of the objective.
@@ -36,7 +36,7 @@ pub enum Sense {
 
 impl Sense {
     /// `+1` for minimize, `-1` for maximize: the factor that turns the model into a minimization.
-    fn sign(self) -> f64 {
+    pub(crate) fn sign(self) -> f64 {
         match self {
             Self::Minimize => 1.0,
             Self::Maximize => -1.0,
@@ -424,7 +424,7 @@ impl SimplexSolver {
             factor: None,
         });
         let out = self
-            .solve_node(&ScaledLp::new(model), bounds, warm.as_ref())
+            .solve_node(model, &ScaledLp::new(model), bounds, warm.as_ref())
             .map(|(mut sol, end)| {
                 sol.basis = end.map(|w| w.basis);
                 sol
@@ -456,12 +456,13 @@ impl SimplexSolver {
     /// in the solution.
     pub(crate) fn solve_node(
         &self,
+        model: &LpModel,
         lp: &ScaledLp,
         bounds: Option<(&[f64], &[f64])>,
         warm: Option<&WarmStart>,
     ) -> Result<(LpSolution, Option<WarmStart>), MineplanningError> {
         let clock = Instant::now();
-        let out = self.solve_inner(lp, bounds, warm);
+        let out = self.solve_inner(model, lp, bounds, warm);
         stats::add(Counter::LpSolves, 1);
         stats::add(Counter::LpNs, clock.elapsed().as_nanos() as u64);
         out
@@ -469,11 +470,11 @@ impl SimplexSolver {
 
     fn solve_inner(
         &self,
+        model: &LpModel,
         lp: &ScaledLp,
         bounds: Option<(&[f64], &[f64])>,
         warm: Option<&WarmStart>,
     ) -> Result<(LpSolution, Option<WarmStart>), MineplanningError> {
-        let model = lp.model;
         let n = model.num_cols();
         let m = model.num_rows();
         let (col_lo, col_up) = match bounds {
@@ -515,7 +516,7 @@ impl SimplexSolver {
             }
         }
         let clock = Instant::now();
-        let mut work = Work::new(lp, col_lo, col_up, &self.settings);
+        let mut work = Work::new(model, lp, col_lo, col_up, &self.settings);
         stats::add(Counter::LpSetupNs, clock.elapsed().as_nanos() as u64);
         let max_iter = self.settings.max_iterations.unwrap_or(100 * (m + n) + 1000);
         let (status, iterations) = work.run(warm, max_iter)?;
@@ -581,8 +582,7 @@ fn scale_factors(m: usize, cols: &[Vec<(usize, f64)>]) -> (Vec<f64>, Vec<f64>) {
 /// A model in the scaled form the simplex works on. Columns `0..n` are the model's and
 /// column `n + i` is the logical of row `i`, with the single entry `-1`. A solve only reads
 /// it, so branch and bound scales once and solves every node on the same copy.
-pub(crate) struct ScaledLp<'a> {
-    model: &'a LpModel,
+pub(crate) struct ScaledLp {
     /// Column `j` holds `entries[start[j]..start[j + 1]]`.
     start: Vec<usize>,
     entries: Vec<(usize, f64)>,
@@ -595,8 +595,8 @@ pub(crate) struct ScaledLp<'a> {
     cost: Vec<f64>,
 }
 
-impl<'a> ScaledLp<'a> {
-    pub(crate) fn new(model: &'a LpModel) -> Self {
+impl ScaledLp {
+    pub(crate) fn new(model: &LpModel) -> Self {
         let clock = Instant::now();
         let (n, m) = (model.num_cols(), model.num_rows());
         let (row_scale, col_scale) = scale_factors(m, &model.cols);
@@ -617,26 +617,11 @@ impl<'a> ScaledLp<'a> {
             entries.push((i, -1.0));
             start.push(entries.len());
         }
-        let mut row_start = vec![0usize; m + 1];
-        for &(i, _) in &entries {
-            row_start[i + 1] += 1;
-        }
-        for i in 0..m {
-            row_start[i + 1] += row_start[i];
-        }
-        let mut at = row_start.clone();
-        let mut by_row = vec![(0usize, 0.0_f64); entries.len()];
-        for j in 0..n + m {
-            for &(i, v) in &entries[start[j]..start[j + 1]] {
-                by_row[at[i]] = (j, v);
-                at[i] += 1;
-            }
-        }
+        let (row_start, by_row) = transpose_csc(m, n + m, |j| &entries[start[j]..start[j + 1]]);
         let ns = clock.elapsed().as_nanos() as u64;
         stats::add(Counter::LpSetupNs, ns);
         stats::add(Counter::LpNs, ns);
         Self {
-            model,
             start,
             entries,
             row_start,
@@ -669,7 +654,8 @@ pub(crate) struct WarmStart {
 }
 
 struct Work<'a> {
-    lp: &'a ScaledLp<'a>,
+    model: &'a LpModel,
+    lp: &'a ScaledLp,
     m: usize,
     n: usize,
     cost: Vec<f64>,
@@ -710,19 +696,16 @@ const SHIFT_MIN: f64 = 1e-13;
 /// Scale of the lexicographic cost perturbation in the scaled problem.
 const PERTURBATION: f64 = 1e-7;
 
-/// Deterministic hash of a column index into `[0, 1)` (SplitMix64 finalizer).
-fn unit_hash(j: usize) -> f64 {
-    let mut z = (j as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^= z >> 31;
-    (z >> 11) as f64 / (1u64 << 53) as f64
-}
-
 impl<'a> Work<'a> {
-    fn new(lp: &'a ScaledLp<'a>, col_lo: &[f64], col_up: &[f64], settings: &LpSettings) -> Self {
-        let n = lp.model.num_cols();
-        let m = lp.model.num_rows();
+    fn new(
+        model: &'a LpModel,
+        lp: &'a ScaledLp,
+        col_lo: &[f64],
+        col_up: &[f64],
+        settings: &LpSettings,
+    ) -> Self {
+        let n = model.num_cols();
+        let m = model.num_rows();
         let mut lo = vec![0.0; n + m];
         let mut up = vec![0.0; n + m];
         for j in 0..n {
@@ -730,10 +713,11 @@ impl<'a> Work<'a> {
             up[j] = col_up[j] / lp.col_scale[j];
         }
         for i in 0..m {
-            lo[n + i] = lp.model.row_lower[i] * lp.row_scale[i];
-            up[n + i] = lp.model.row_upper[i] * lp.row_scale[i];
+            lo[n + i] = model.row_lower[i] * lp.row_scale[i];
+            up[n + i] = model.row_upper[i] * lp.row_scale[i];
         }
         Self {
+            model,
             lp,
             m,
             n,
@@ -756,6 +740,13 @@ impl<'a> Work<'a> {
         }
     }
 
+    fn clamp_art_bounds(&self, j: usize) -> f64 {
+        match self.status[j] {
+            VarStatus::AtLower => (-self.big).min(self.up[j]),
+            _ => self.big.max(self.lo[j]),
+        }
+    }
+
     /// Places non-basic `j` at the dual-feasible side for reduced cost `dj`.
     fn place(&mut self, j: usize, dj: f64) {
         let (lo, up) = (self.lo[j], self.up[j]);
@@ -764,22 +755,20 @@ impl<'a> Work<'a> {
             self.status[j] = VarStatus::AtLower;
             self.x[j] = lo;
         } else if dj > self.tol_d {
+            self.status[j] = VarStatus::AtLower;
             if lo.is_finite() {
-                self.status[j] = VarStatus::AtLower;
                 self.x[j] = lo;
             } else {
-                self.status[j] = VarStatus::AtLower;
                 self.artificial[j] = true;
-                self.x[j] = (-self.big).min(up);
+                self.x[j] = self.clamp_art_bounds(j);
             }
         } else if dj < -self.tol_d {
+            self.status[j] = VarStatus::AtUpper;
             if up.is_finite() {
-                self.status[j] = VarStatus::AtUpper;
                 self.x[j] = up;
             } else {
-                self.status[j] = VarStatus::AtUpper;
                 self.artificial[j] = true;
-                self.x[j] = self.big.max(lo);
+                self.x[j] = self.clamp_art_bounds(j);
             }
         } else if lo.is_finite() {
             self.status[j] = VarStatus::AtLower;
@@ -858,6 +847,26 @@ impl<'a> Work<'a> {
             solver: "simplex",
             message: "the basis stayed singular after repair".into(),
         })
+    }
+
+    fn refresh_basis(
+        &mut self,
+        fresh: &mut bool,
+        laps: &mut Laps,
+    ) -> Result<(), MineplanningError> {
+        self.refactor()?;
+        self.recompute();
+        *fresh = true;
+        laps.lap(Counter::LpRefactorNs);
+        Ok(())
+    }
+
+    fn ftran_col(&self, j: usize, out: &mut SparseVec) {
+        out.clear();
+        for &(i, v) in self.lp.column(j) {
+            out.add(i, v);
+        }
+        self.factor().ftran(out);
     }
 
     fn factor(&self) -> &BasisFactor {
@@ -986,7 +995,8 @@ impl<'a> Work<'a> {
             if self.status[j] == VarStatus::Basic || self.lo[j] == self.up[j] {
                 continue;
             }
-            let delta = PERTURBATION * (1.0 + self.lp.cost[j].abs()) * (1.0 + unit_hash(j));
+            let h = splitmix64_unit((j as u64).wrapping_add(0x9e37_79b9_7f4a_7c15));
+            let delta = PERTURBATION * (1.0 + self.lp.cost[j].abs()) * (1.0 + h);
             let sign = match self.status[j] {
                 VarStatus::AtLower => 1.0,
                 VarStatus::AtUpper => -1.0,
@@ -1026,10 +1036,7 @@ impl<'a> Work<'a> {
         self.big *= 100.0;
         for j in 0..self.n + self.m {
             if self.artificial[j] {
-                self.x[j] = match self.status[j] {
-                    VarStatus::AtLower => (-self.big).min(self.up[j]),
-                    _ => self.big.max(self.lo[j]),
-                };
+                self.x[j] = self.clamp_art_bounds(j);
             }
         }
         self.recompute_primal();
@@ -1039,10 +1046,7 @@ impl<'a> Work<'a> {
     /// cost, every basic variable staying feasible: a primal ray.
     fn is_ray(&self, j: usize) -> bool {
         let mut alpha = SparseVec::new(self.m);
-        for &(i, v) in self.lp.column(j) {
-            alpha.add(i, v);
-        }
-        self.factor().ftran(&mut alpha);
+        self.ftran_col(j, &mut alpha);
         // Decreasing cost: x_j moves by -sign(d_j) * t, so x_B moves by sign(d_j) * t * alpha.
         let dir = self.d[j].signum();
         for &k in &alpha.nz {
@@ -1092,10 +1096,7 @@ impl<'a> Work<'a> {
         loop {
             let rebuild = REFACTOR_DRAG * (self.lp.entries.len() + self.factor().nnz());
             if self.factor().updates() >= self.refactor_interval || self.factor().drag() > rebuild {
-                self.refactor()?;
-                self.recompute();
-                fresh = true;
-                laps.lap(Counter::LpRefactorNs);
+                self.refresh_basis(&mut fresh, &mut laps)?;
             }
             let Some(r) = self.choose_leaving(bland) else {
                 if !fresh || shifted {
@@ -1188,10 +1189,7 @@ impl<'a> Work<'a> {
                 self.ratio_test(&alpha_r, &touched, sigma, infeasible_by, exact, bland)
             else {
                 if !fresh {
-                    self.refactor()?;
-                    self.recompute();
-                    fresh = true;
-                    laps.lap(Counter::LpRefactorNs);
+                    self.refresh_basis(&mut fresh, &mut laps)?;
                     continue;
                 }
                 let helps = (0..n + m).any(|j| {
@@ -1211,11 +1209,7 @@ impl<'a> Work<'a> {
             };
             laps.lap(Counter::LpRatioNs);
 
-            alpha_q.clear();
-            for &(i, v) in self.lp.column(q) {
-                alpha_q.add(i, v);
-            }
-            self.factor().ftran(&mut alpha_q);
+            self.ftran_col(q, &mut alpha_q);
             let piv = alpha_q.v[r];
             // Row and column computations of the pivot must agree, and the column must
             // solve B alpha = a_q, or the factors drifted.
@@ -1237,10 +1231,7 @@ impl<'a> Work<'a> {
                         ),
                     });
                 }
-                self.refactor()?;
-                self.recompute();
-                fresh = true;
-                laps.lap(Counter::LpRefactorNs);
+                self.refresh_basis(&mut fresh, &mut laps)?;
                 continue;
             }
 
@@ -1317,10 +1308,7 @@ impl<'a> Work<'a> {
             {
                 fresh = false;
             } else {
-                self.refactor()?;
-                self.recompute();
-                fresh = true;
-                laps.lap(Counter::LpRefactorNs);
+                self.refresh_basis(&mut fresh, &mut laps)?;
             }
             laps.lap(Counter::LpReplaceNs);
 
@@ -1460,7 +1448,7 @@ impl<'a> Work<'a> {
 
     fn solution(&self, iterations: usize) -> LpSolution {
         let (n, m) = (self.n, self.m);
-        let model = self.lp.model;
+        let model = self.model;
         let sign = model.sense.sign();
         let x: Vec<f64> = (0..n).map(|j| self.x[j] * self.lp.col_scale[j]).collect();
         let y = self.duals();
@@ -1851,7 +1839,7 @@ pub(crate) mod tests {
             let scaled = ScaledLp::new(&lp);
             let mut lo = lp.col_lower().to_vec();
             let mut up = lp.col_upper().to_vec();
-            let (_, mut warm) = solver.solve_node(&scaled, None, None).unwrap();
+            let (_, mut warm) = solver.solve_node(&lp, &scaled, None, None).unwrap();
             for depth in 0..8 {
                 let Some(mut parent) = warm.take() else {
                     break;
@@ -1864,10 +1852,14 @@ pub(crate) mod tests {
                     lo[j] = cut;
                 }
                 let bounds = Some((lo.as_slice(), up.as_slice()));
-                let (cold, _) = solver.solve_node(&scaled, bounds, None).unwrap();
-                let (shared, _) = solver.solve_node(&scaled, bounds, Some(&parent)).unwrap();
+                let (cold, _) = solver.solve_node(&lp, &scaled, bounds, None).unwrap();
+                let (shared, _) = solver
+                    .solve_node(&lp, &scaled, bounds, Some(&parent))
+                    .unwrap();
                 parent.factor = None;
-                let (node, end) = solver.solve_node(&scaled, bounds, Some(&parent)).unwrap();
+                let (node, end) = solver
+                    .solve_node(&lp, &scaled, bounds, Some(&parent))
+                    .unwrap();
                 assert_eq!(node.status, cold.status, "trial {trial} depth {depth}");
                 assert_eq!(shared.status, cold.status, "trial {trial} depth {depth}");
                 if cold.status == LpStatus::Optimal {
@@ -1892,7 +1884,7 @@ pub(crate) mod tests {
             let lp = random_lp(&mut rng, 25, 15, Sense::Maximize);
             let scaled = ScaledLp::new(&lp);
             let (sol, end) = SimplexSolver::default()
-                .solve_node(&scaled, None, None)
+                .solve_node(&lp, &scaled, None, None)
                 .unwrap();
             let Some(end) = end else { continue };
             let factor = end.factor.as_ref().unwrap();
@@ -2130,7 +2122,7 @@ pub(crate) mod tests {
         let solve = |lp: &LpModel, max_rounds: usize| {
             let scaled = ScaledLp::new(lp);
             let settings = LpSettings::default();
-            let mut work = Work::new(&scaled, lp.col_lower(), lp.col_upper(), &settings);
+            let mut work = Work::new(lp, &scaled, lp.col_lower(), lp.col_upper(), &settings);
             work.max_rounds = max_rounds;
             let (status, iterations) = work.run(None, 100_000).unwrap();
             (status, work.solution(iterations).objective)

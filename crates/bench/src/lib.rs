@@ -5,7 +5,7 @@
 //! nesting, mass and metal balance, solver status, standoffs), and returns the timed
 //! work as a closure. The tests below run every builder on a small model.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use mineplanning_core::rng::Xoshiro256PlusPlus;
@@ -25,10 +25,10 @@ use mineplanning_slope::{
 use mineplanning_solver::{MipSettings, MipStatus, PrecedenceGraph, SelectionRule};
 use mineplanning_stope::reserves::exact_block_fractions;
 use mineplanning_stope::{
-    BlockAttributes, CvarMethod, CvarProblem, GridSpec, ObjectiveMode, PillarMode, PillarRules,
-    StopeFramework, StopeRules, StopeSelectionResult, build_pillar_conflicts,
-    generate_stope_candidates, lower_tail_cvar, select_and_evaluate, select_stopes,
-    solve_cvar_selection,
+    BlockAttributes, ConflictGraph, CvarMethod, CvarProblem, GridSpec, ObjectiveMode, PillarMode,
+    PillarRules, StopeCandidatePool, StopeFramework, StopeRules, StopeSelectionResult,
+    build_pillar_conflicts, generate_stope_candidates, lower_tail_cvar, select_and_evaluate,
+    select_stopes, solve_cvar_selection,
 };
 
 type Res<T> = Result<T, MineplanningError>;
@@ -71,21 +71,72 @@ fn uniforms(seed: u64, n: usize) -> Vec<f64> {
         .collect()
 }
 
+fn sector_row(azimuth_deg: f64) -> SlopeSectorRow {
+    SlopeSectorRow {
+        domain: 1,
+        azimuth_deg,
+        face_angle_deg: 70.0,
+        bench_height_m: 10.0,
+        berm_width_m: 6.0,
+        min_berm_width_m: 4.0,
+        inter_ramp_deg: None,
+        ramp_allowance_deg: None,
+    }
+}
+
+fn sector_slopes(azimuths: &[f64]) -> Res<SlopeSectorTable> {
+    SlopeSectorTable::new(
+        azimuths.iter().copied().map(sector_row).collect(),
+        AzimuthInterp::Cosine,
+    )
+}
+
 /// Eight wall sectors centred every 45 degrees from north, 10 m benches.
 pub fn eight_sector_slopes() -> Res<SlopeSectorTable> {
-    let rows = (0..8)
-        .map(|k| SlopeSectorRow {
-            domain: 1,
-            azimuth_deg: 22.5 + 45.0 * f64::from(k),
-            face_angle_deg: 70.0,
-            bench_height_m: 10.0,
-            berm_width_m: 6.0,
-            min_berm_width_m: 4.0,
-            inter_ramp_deg: None,
-            ramp_allowance_deg: None,
-        })
-        .collect();
-    SlopeSectorTable::new(rows, AzimuthInterp::Cosine)
+    let az: Vec<f64> = (0..8).map(|k| 22.5 + 45.0 * f64::from(k)).collect();
+    sector_slopes(&az)
+}
+
+fn waste_dest(mining_cost: f64) -> Res<Destination> {
+    Destination::new(
+        "waste".into(),
+        DestinationKind::Waste,
+        None,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        mining_cost,
+        0.0,
+        0.0,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_dest(
+    name: &str,
+    element: &str,
+    price: f64,
+    selling: f64,
+    recovery: f64,
+    grade_scale: f64,
+    mining: f64,
+    processing: f64,
+) -> Res<Destination> {
+    Destination::new(
+        name.into(),
+        DestinationKind::Process,
+        Some(element.into()),
+        price,
+        selling,
+        recovery,
+        grade_scale,
+        mining,
+        processing,
+        0.0,
+        None,
+    )
 }
 
 fn build(max_bench_span: u32) -> PrecedenceBuild {
@@ -130,38 +181,10 @@ pub fn precedence(nx: u32, ny: u32, nz: u32) -> Res<Workload> {
 
 /// Waste, leach and mill destinations on a copper grade in percent.
 pub fn copper_econ() -> Res<EconomicModel> {
-    let cu = |name: &str, recovery: f64, processing: f64| {
-        Destination::new(
-            name.into(),
-            DestinationKind::Process,
-            Some("cu".into()),
-            8500.0,
-            500.0,
-            recovery,
-            0.01,
-            2.5,
-            processing,
-            0.0,
-            None,
-        )
-    };
-    let waste = Destination::new(
-        "waste".into(),
-        DestinationKind::Waste,
-        None,
-        0.0,
-        0.0,
-        1.0,
-        1.0,
-        2.5,
-        0.0,
-        0.0,
-        None,
-    )?;
     EconomicModel::new(vec![
-        waste,
-        cu("leach", 0.55, 4.0)?,
-        cu("mill", 0.88, 14.0)?,
+        waste_dest(2.5)?,
+        process_dest("leach", "cu", 8500.0, 500.0, 0.55, 0.01, 2.5, 4.0)?,
+        process_dest("mill", "cu", 8500.0, 500.0, 0.88, 0.01, 2.5, 14.0)?,
     ])
 }
 
@@ -368,36 +391,13 @@ pub fn vein(sections: u32, levels: u32) -> Res<Vein> {
         None,
         None,
     )?;
-    let waste = Destination::new(
-        "waste".into(),
-        DestinationKind::Waste,
-        None,
-        0.0,
-        0.0,
-        1.0,
-        1.0,
-        0.0,
-        0.0,
-        0.0,
-        None,
-    )?;
-    let mill = Destination::new(
-        "mill".into(),
-        DestinationKind::Process,
-        Some("au".into()),
-        90.0,
-        0.0,
-        0.92,
-        1.0,
-        45.0,
-        25.0,
-        0.0,
-        None,
-    )?;
     Ok(Vein {
         framework,
         rules,
-        econ: EconomicModel::new(vec![waste, mill])?,
+        econ: EconomicModel::new(vec![
+            waste_dest(0.0)?,
+            process_dest("mill", "au", 90.0, 0.0, 0.92, 1.0, 45.0, 25.0)?,
+        ])?,
         density: vec![2.85; n],
         grades: BTreeMap::from([("au".to_string(), au)]),
         pillars: PillarRules::new(PillarMode::Pillar, 4.0, 5.0, 0.0)?,
@@ -412,20 +412,34 @@ fn exact_mip() -> MipSettings {
     }
 }
 
+fn stope_pool_and_graph(
+    v: &Vein,
+    pillars: &PillarRules,
+) -> Res<(StopeCandidatePool, ConflictGraph)> {
+    let pool = generate_stope_candidates(
+        &v.framework,
+        &v.rules,
+        &v.econ,
+        &v.density,
+        &v.grades,
+        None,
+        None,
+    )?;
+    let graph = build_pillar_conflicts(&v.framework, &v.rules, &pool, pillars)?;
+    Ok((pool, graph))
+}
+
+fn has_conflict(edges: &[(u32, u32)], chosen: &BTreeSet<u32>) -> bool {
+    edges
+        .iter()
+        .any(|(a, b)| chosen.contains(a) && chosen.contains(b))
+}
+
 /// Section-DP candidates, the pillar conflict graph with its clique cover, and the
 /// exact selection MIP.
 pub fn stope_selection(v: Vein) -> Res<Workload> {
     let solve = |v: &Vein| -> Res<_> {
-        let pool = generate_stope_candidates(
-            &v.framework,
-            &v.rules,
-            &v.econ,
-            &v.density,
-            &v.grades,
-            None,
-            None,
-        )?;
-        let graph = build_pillar_conflicts(&v.framework, &v.rules, &pool, &v.pillars)?;
+        let (pool, graph) = stope_pool_and_graph(v, &v.pillars)?;
         let sel = select_stopes(&pool, &graph, &BTreeMap::new(), &exact_mip())?;
         Ok((pool, graph, sel))
     };
@@ -433,12 +447,8 @@ pub fn stope_selection(v: Vein) -> Res<Workload> {
     if sel.report.status != MipStatus::Optimal || sel.selected_ids.is_empty() {
         return fail(format!("selection status {:?}", sel.report.status));
     }
-    let chosen: std::collections::BTreeSet<u32> = sel.selected_ids.iter().copied().collect();
-    if graph
-        .edges
-        .iter()
-        .any(|(a, b)| chosen.contains(a) && chosen.contains(b))
-    {
+    let chosen: BTreeSet<u32> = sel.selected_ids.iter().copied().collect();
+    if has_conflict(&graph.edges, &chosen) {
         return fail("two selected stopes conflict".into());
     }
     for c in pool.candidates.iter().filter(|c| chosen.contains(&c.id)) {
@@ -470,17 +480,8 @@ pub fn stope_selection(v: Vein) -> Res<Workload> {
 /// Selects stopes on the vein in paste fill (no pillars, so every level can hold stopes)
 /// and checks their reserves against exact block fractions.
 pub fn selected_stopes(v: &Vein) -> Res<StopeSelectionResult> {
-    let pool = generate_stope_candidates(
-        &v.framework,
-        &v.rules,
-        &v.econ,
-        &v.density,
-        &v.grades,
-        None,
-        None,
-    )?;
     let fill = PillarRules::new(PillarMode::Fill, 0.0, 0.0, 0.0)?;
-    let graph = build_pillar_conflicts(&v.framework, &v.rules, &pool, &fill)?;
+    let (pool, graph) = stope_pool_and_graph(v, &fill)?;
     let blocks = BlockAttributes {
         density: &v.density,
         grade: &v.grades["au"],
@@ -532,16 +533,7 @@ pub struct CvarCase {
 }
 
 pub fn cvar_case(v: &Vein, n_scenarios: usize) -> Res<Rc<CvarCase>> {
-    let pool = generate_stope_candidates(
-        &v.framework,
-        &v.rules,
-        &v.econ,
-        &v.density,
-        &v.grades,
-        None,
-        None,
-    )?;
-    let graph = build_pillar_conflicts(&v.framework, &v.rules, &pool, &v.pillars)?;
+    let (pool, graph) = stope_pool_and_graph(v, &v.pillars)?;
     let viable: BTreeMap<u32, (i32, u32, f64)> = pool
         .candidates
         .iter()
@@ -606,14 +598,10 @@ pub fn cvar_selection(case: &Rc<CvarCase>, names: [&'static str; 2]) -> Res<[Wor
         };
         let r = point.selection.report;
         let cv = lower_tail_cvar(&point.scenario_values, 0.1)?;
-        let chosen: std::collections::BTreeSet<u32> =
-            point.selection.selected_ids.iter().copied().collect();
+        let chosen: BTreeSet<u32> = point.selection.selected_ids.iter().copied().collect();
         if r.status != MipStatus::Optimal
             || !close(cv, point.cvar, 1e-12)
-            || case
-                .edges
-                .iter()
-                .any(|(a, b)| chosen.contains(a) && chosen.contains(b))
+            || has_conflict(&case.edges, &chosen)
         {
             return fail(format!(
                 "{name}: status {:?}, CVaR {cv} vs {}",
@@ -718,20 +706,31 @@ pub fn decline_layout(sel: StopeSelectionResult) -> Res<Workload> {
     })
 }
 
+fn radial_shell(g: &BlockGrid, radius_at_z: impl Fn(u32) -> f64) -> Vec<bool> {
+    let c = 5.0 * f64::from(g.count[0]);
+    (0..g.n_blocks())
+        .map(|node| {
+            let (ix, iy, iz) = g.ijk_of_node(node);
+            (f64::from(ix) * 10.0 + 5.0 - c).hypot(f64::from(iy) * 10.0 + 5.0 - c) < radius_at_z(iz)
+        })
+        .collect()
+}
+
+fn default_pit_params(ramps: Vec<RampRule>) -> PitDesignParams {
+    PitDesignParams {
+        min_floor_width_m: 30.0,
+        smoothing_radius_m: 20.0,
+        arc_step_deg: 5.0,
+        ramps,
+        topography: None,
+    }
+}
+
 /// A cone shell `benches` blocks deep that widens 18 m per bench, as in `examples/07-*`.
 fn cone(benches: u32) -> Res<(BlockGrid, Vec<bool>)> {
     let nxy = ((50.0 + 18.0 * f64::from(benches)) / 5.0).ceil() as u32 + 4;
     let g = grid([0.0; 3], [10.0; 3], [nxy, nxy, benches])?;
-    let c = 5.0 * f64::from(nxy);
-    let shell = (0..g.n_blocks())
-        .map(|node| {
-            let (ix, iy, iz) = g.ijk_of_node(node);
-            let r = ((f64::from(ix) * 10.0 + 5.0 - c).powi(2)
-                + (f64::from(iy) * 10.0 + 5.0 - c).powi(2))
-            .sqrt();
-            r < 50.0 + 18.0 * f64::from(iz)
-        })
-        .collect();
+    let shell = radial_shell(&g, |iz| 50.0 + 18.0 * f64::from(iz));
     Ok((g, shell))
 }
 
@@ -748,38 +747,20 @@ pub fn pit_design(benches: u32) -> Res<Workload> {
     let (g, shell) = cone(benches)?;
     let n = g.n_blocks();
     let c = 5.0 * f64::from(g.count[0]);
-    let slopes = SlopeSectorTable::new(
-        vec![SlopeSectorRow {
-            domain: 1,
-            azimuth_deg: 0.0,
-            face_angle_deg: 70.0,
-            bench_height_m: 10.0,
-            berm_width_m: 6.0,
-            min_berm_width_m: 4.0,
-            inter_ramp_deg: None,
-            ramp_allowance_deg: None,
-        }],
-        AzimuthInterp::Cosine,
-    )?;
-    let params = PitDesignParams {
-        min_floor_width_m: 30.0,
-        smoothing_radius_m: 20.0,
-        arc_step_deg: 5.0,
-        ramps: vec![RampRule {
-            exit_point: [c, 2.0 * c - 10.0, 10.0 * f64::from(benches)],
-            exit_azimuth_deg: 0.0,
-            width_m: 20.0,
-            max_gradient: 0.10,
-            clockwise: false,
-            single_lane_width_m: None,
-            single_lane_benches: 0,
-            min_turn_radius_m: 15.0,
-            switchback_radius_m: 20.0,
-            switchback_graded: false,
-            switchback_azimuths_deg: vec![270.0, 90.0],
-        }],
-        topography: None,
-    };
+    let slopes = sector_slopes(&[0.0])?;
+    let params = default_pit_params(vec![RampRule {
+        exit_point: [c, 2.0 * c - 10.0, 10.0 * f64::from(benches)],
+        exit_azimuth_deg: 0.0,
+        width_m: 20.0,
+        max_gradient: 0.10,
+        clockwise: false,
+        single_lane_width_m: None,
+        single_lane_benches: 0,
+        min_turn_radius_m: 15.0,
+        switchback_radius_m: 20.0,
+        switchback_graded: false,
+        switchback_azimuths_deg: vec![270.0, 90.0],
+    }]);
     let domain = vec![1; n];
     let pit = design_pit(&g, &domain, &shell, &slopes, &params, &[], &[], None)?;
     let switchbacks = pit
@@ -824,21 +805,9 @@ pub fn slope_check(
     let nxy = 2 * (10 + 2 * benches);
     let g = grid([0.0; 3], [10.0; 3], [nxy, nxy, benches])?;
     let n = g.n_blocks();
-    let c = 5.0 * f64::from(nxy);
-    let shell: Vec<bool> = (0..n)
-        .map(|node| {
-            let (ix, iy, _) = g.ijk_of_node(node);
-            (f64::from(ix) * 10.0 + 5.0 - c).hypot(f64::from(iy) * 10.0 + 5.0 - c) < 100.0
-        })
-        .collect();
+    let shell = radial_shell(&g, |_| 100.0);
     let slopes = eight_sector_slopes()?;
-    let params = PitDesignParams {
-        min_floor_width_m: 30.0,
-        smoothing_radius_m: 20.0,
-        arc_step_deg: 5.0,
-        ramps: Vec::new(),
-        topography: None,
-    };
+    let params = default_pit_params(Vec::new());
     let pit = design_pit(&g, &vec![1; n], &shell, &slopes, &params, &[], &[], None)?;
     if errors(&pit) > 0 {
         return fail(format!("design findings {:?}", pit.validation.findings));

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use mineplanning_core::MineplanningError;
+use mineplanning_core::{MineplanningError, from_json_str, to_json_string};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -124,12 +124,11 @@ impl PillarRules {
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let p: Self = serde_json::from_str(text)
-            .map_err(|e| MineplanningError::InvalidInput(format!("not a PillarRules JSON: {e}")))?;
+        let p: Self = from_json_str(text, "PillarRules")?;
         Self::new(p.mode, p.rib_pillar_m, p.sill_pillar_m, p.substope_pillar_m)
     }
 }
@@ -151,13 +150,43 @@ pub struct ConflictGraph {
 
 impl ConflictGraph {
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        serde_json::from_str(text)
-            .map_err(|e| MineplanningError::InvalidInput(format!("not a ConflictGraph JSON: {e}")))
+        from_json_str(text, "ConflictGraph")
     }
+}
+
+/// The viable candidates of a pool in conflict-graph order, after checking the graph was
+/// built from this pool.
+pub(crate) fn graph_candidates<'p>(
+    pool: &'p StopeCandidatePool,
+    graph: &ConflictGraph,
+) -> Result<Vec<&'p StopeCandidate>, MineplanningError> {
+    let by_id: HashMap<u32, &StopeCandidate> = pool
+        .candidates
+        .iter()
+        .filter(|c| c.is_viable())
+        .map(|c| (c.id, c))
+        .collect();
+    let out: Vec<&StopeCandidate> = graph
+        .candidate_ids
+        .iter()
+        .map(|id| {
+            by_id.get(id).copied().ok_or_else(|| {
+                MineplanningError::InvalidInput(format!(
+                    "conflict graph candidate {id} is not a viable candidate of the pool; build the graph from this pool"
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    if out.len() != by_id.len() {
+        return Err(MineplanningError::InvalidInput(
+            "the pool has viable candidates the conflict graph does not list; build the graph from this pool".into(),
+        ));
+    }
+    Ok(out)
 }
 
 /// Relation between two envelopes for one pillar width.
@@ -228,8 +257,12 @@ fn lattice_gap(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> f64 {
         .fold(f64::NEG_INFINITY, f64::max)
 }
 
+/// Classifies two envelopes against `width` and tolerance `eps`. With `Some(jac)` both
+/// envelopes belong to one framework (same-frame pairs use `lattice_distance`; cross-frame
+/// pairs in a model-derived framework use lattice touch/overlap plus world overlap). With
+/// `None` the envelopes belong to different frameworks and are judged in world space.
 fn classify(
-    jac: &HashMap<(u32, u32), [[f64; 3]; 3]>,
+    jac: Option<&HashMap<(u32, u32), [[f64; 3]; 3]>>,
     a: &Envelope,
     b: &Envelope,
     width: f64,
@@ -238,7 +271,7 @@ fn classify(
     let mut best = f64::INFINITY;
     for pa in &a.pieces {
         for pb in &b.pieces {
-            let cross_frame = pa.frame != pb.frame;
+            let cross_frame = jac.is_some() && pa.frame != pb.frame;
             if cross_frame {
                 // Pieces in different section frames meet where their lattice boxes meet:
                 // overlapping boxes overlap, and boxes sharing a lattice face or edge touch
@@ -246,8 +279,7 @@ fn classify(
                 if interiors_overlap(&pa.lbox, &pb.lbox, eps) {
                     return Relation::Overlap;
                 }
-                let lb = |p: &Piece| (p.lbox.lo, p.lbox.hi);
-                if lattice_gap(&lb(pa), &lb(pb)) <= eps {
+                if lattice_gap(&(pa.lbox.lo, pa.lbox.hi), &(pb.lbox.lo, pb.lbox.hi)) <= eps {
                     best = 0.0;
                     continue;
                 }
@@ -256,19 +288,29 @@ fn classify(
             if gap > eps && gap >= width {
                 continue;
             }
-            let d = if !cross_frame {
-                if interiors_overlap(&pa.lbox, &pb.lbox, eps) {
-                    return Relation::Overlap;
+            let d = match jac {
+                Some(jac) if !cross_frame => {
+                    if interiors_overlap(&pa.lbox, &pb.lbox, eps) {
+                        return Relation::Overlap;
+                    }
+                    lattice_distance(&jac[&pa.frame], &pa.lbox, &pb.lbox)
                 }
-                lattice_distance(&jac[&pa.frame], &pa.lbox, &pb.lbox)
-            } else {
-                // Separate in the lattice but meeting in world space: the frame turn made
-                // them overlap.
-                let d = parallelepiped_distance(&pa.world, &pb.world);
-                if d <= eps {
-                    return Relation::Overlap;
+                Some(_) => {
+                    // Separate in the lattice but meeting in world space: the frame turn made
+                    // them overlap.
+                    let d = parallelepiped_distance(&pa.world, &pb.world);
+                    if d <= eps {
+                        return Relation::Overlap;
+                    }
+                    d
                 }
-                d
+                None => {
+                    let d = parallelepiped_distance(&pa.world, &pb.world);
+                    if d <= eps && parallelepiped_penetration(&pa.world, &pb.world) > eps {
+                        return Relation::Overlap;
+                    }
+                    d
+                }
             };
             best = best.min(d);
         }
@@ -279,6 +321,79 @@ fn classify(
         Relation::Near(best)
     } else {
         Relation::Clear
+    }
+}
+
+fn envelope_eps<'a>(envs: impl IntoIterator<Item = &'a Envelope>) -> f64 {
+    let extent = envs
+        .into_iter()
+        .flat_map(|e| (0..3).map(move |k| e.aabb.1[k] - e.aabb.0[k]))
+        .fold(1.0_f64, f64::max);
+    1e-9 * extent
+}
+
+/// Parallel x-axis sweep-and-prune over items sorted by `env_of(item).aabb.0[0]`.
+fn sweep_aabb_pairs<T: Sync, R: Send>(
+    items: &[T],
+    env_of: impl Fn(&T) -> &Envelope + Sync,
+    w_max: f64,
+    eps: f64,
+    width_of: impl Fn(&T, &T) -> Option<f64> + Sync,
+    on_pair: impl Fn(usize, usize, f64) -> Option<R> + Sync,
+) -> Vec<R> {
+    (0..items.len())
+        .into_par_iter()
+        .flat_map_iter(|i| {
+            let ea = env_of(&items[i]);
+            let mut out = Vec::new();
+            for j in (i + 1)..items.len() {
+                let eb = env_of(&items[j]);
+                if eb.aabb.0[0] > ea.aabb.1[0] + w_max + eps {
+                    break;
+                }
+                let Some(w) = width_of(&items[i], &items[j]) else {
+                    continue;
+                };
+                let gap = aabb_distance(&ea.aabb, &eb.aabb);
+                if gap > eps && gap >= w {
+                    continue;
+                }
+                if let Some(r) = on_pair(i, j, w) {
+                    out.push(r);
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+fn finalize_conflict_graph(
+    pillars: PillarRules,
+    candidate_ids: Vec<u32>,
+    mut edges: Vec<(u32, u32)>,
+    mut touching: Vec<(u32, u32)>,
+    pairs: Vec<((u32, u32), Relation)>,
+    extra_cliques: impl FnOnce(&[(u32, u32)]) -> Vec<Vec<u32>>,
+) -> ConflictGraph {
+    for (pair, rel) in pairs {
+        match rel {
+            Relation::Touch if pillars.mode == PillarMode::Fill => touching.push(pair),
+            Relation::Clear => {}
+            _ => edges.push(pair),
+        }
+    }
+    edges.sort_unstable();
+    touching.sort_unstable();
+    let extra = extra_cliques(&edges);
+    let cliques = clique_cover(&candidate_ids, &edges, extra);
+    let n_components = components(&candidate_ids, &edges).len();
+    ConflictGraph {
+        pillars,
+        candidate_ids,
+        edges,
+        touching,
+        cliques,
+        n_components,
     }
 }
 
@@ -317,32 +432,19 @@ pub fn build_pillar_conflicts(
         }
     }
     envs.sort_by(|a, b| a.aabb.0[0].total_cmp(&b.aabb.0[0]).then(a.id.cmp(&b.id)));
-    let extent = envs
-        .iter()
-        .flat_map(|e| (0..3).map(move |k| e.aabb.1[k] - e.aabb.0[k]))
-        .fold(1.0_f64, f64::max);
-    let eps = 1e-9 * extent;
+    let eps = envelope_eps(&envs);
     let w_max = pillars.max_width();
 
     // Pairs near in world space, plus, across the section frames of a model-derived
     // framework, pairs whose lattice bounds meet.
-    let mut near: Vec<(usize, usize)> = (0..envs.len())
-        .into_par_iter()
-        .flat_map_iter(|i| {
-            let a = &envs[i];
-            let mut out = Vec::new();
-            for (j, b) in envs.iter().enumerate().skip(i + 1) {
-                if b.aabb.0[0] > a.aabb.1[0] + w_max + eps {
-                    break;
-                }
-                let gap = aabb_distance(&a.aabb, &b.aabb);
-                if gap <= eps || gap < pillars.width(a.column, b.column) {
-                    out.push((i, j));
-                }
-            }
-            out
-        })
-        .collect();
+    let mut near = sweep_aabb_pairs(
+        &envs,
+        |e| e,
+        w_max,
+        eps,
+        |a, b| Some(pillars.width(a.column, b.column)),
+        |i, j, _| Some((i, j)),
+    );
     if matches!(framework.kind, FrameworkKind::ModelDerived { .. }) {
         let mut order: Vec<usize> = (0..envs.len()).collect();
         order.sort_by(|&x, &y| {
@@ -367,44 +469,32 @@ pub fn build_pillar_conflicts(
         .into_par_iter()
         .filter_map(|(i, j)| {
             let (a, b) = (&envs[i], &envs[j]);
-            let rel = classify(&jac, a, b, pillars.width(a.column, b.column), eps);
+            let rel = classify(Some(&jac), a, b, pillars.width(a.column, b.column), eps);
             (rel != Relation::Clear).then(|| ((a.id.min(b.id), a.id.max(b.id)), rel))
         })
         .collect();
-
-    let mut edges = Vec::new();
-    let mut touching = Vec::new();
-    for (pair, rel) in pairs {
-        match rel {
-            Relation::Touch if pillars.mode == PillarMode::Fill => touching.push(pair),
-            Relation::Clear => {}
-            _ => edges.push(pair),
-        }
-    }
-    edges.sort_unstable();
-    touching.sort_unstable();
 
     let by_id: HashMap<u32, &StopeCandidate> = viable.iter().map(|c| (c.id, *c)).collect();
     let mut by_level: BTreeMap<i32, Vec<u32>> = BTreeMap::new();
     for &id in &ids {
         by_level.entry(by_id[&id].level).or_default().push(id);
     }
-    let mut extra = Vec::new();
-    for members in by_level.values() {
-        if let Some(k) = interval_cliques(framework, pillars, &by_id, members, &edges) {
-            extra.extend(k);
-        }
-    }
-    let cliques = clique_cover(&ids, &edges, extra);
-    let n_components = components(&ids, &edges).len();
-    Ok(ConflictGraph {
-        pillars: *pillars,
-        candidate_ids: ids,
-        edges,
-        touching,
-        cliques,
-        n_components,
-    })
+    Ok(finalize_conflict_graph(
+        *pillars,
+        ids,
+        Vec::new(),
+        Vec::new(),
+        pairs,
+        |edges| {
+            let mut extra = Vec::new();
+            for members in by_level.values() {
+                if let Some(k) = interval_cliques(framework, pillars, &by_id, members, edges) {
+                    extra.extend(k);
+                }
+            }
+            extra
+        },
+    ))
 }
 
 /// One framework's candidates in a [`DesignPool`].
@@ -443,12 +533,11 @@ impl DesignPool {
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let pool: Self = serde_json::from_str(text)
-            .map_err(|e| MineplanningError::InvalidInput(format!("not a DesignPool JSON: {e}")))?;
+        let pool: Self = from_json_str(text, "DesignPool")?;
         pool.designs.validate()?;
         Ok(pool)
     }
@@ -485,32 +574,6 @@ fn elevation(
         }
     }
     Ok((lo, hi))
-}
-
-/// Relation of two envelopes of different frameworks from their world parallelepipeds:
-/// they overlap when two pieces interpenetrate by more than `eps`.
-fn classify_world(a: &Envelope, b: &Envelope, width: f64, eps: f64) -> Relation {
-    let mut best = f64::INFINITY;
-    for pa in &a.pieces {
-        for pb in &b.pieces {
-            let gap = aabb_distance(&pa.aabb, &pb.aabb);
-            if gap > eps && gap >= width {
-                continue;
-            }
-            let d = parallelepiped_distance(&pa.world, &pb.world);
-            if d <= eps && parallelepiped_penetration(&pa.world, &pb.world) > eps {
-                return Relation::Overlap;
-            }
-            best = best.min(d);
-        }
-    }
-    if best <= eps {
-        Relation::Touch
-    } else if best < width - eps {
-        Relation::Near(best)
-    } else {
-        Relation::Clear
-    }
 }
 
 /// Merges the candidate pools of several frameworks into one design-tagged pool and builds
@@ -629,11 +692,7 @@ pub fn merge_stope_pools(
             .total_cmp(&b.env.aabb.0[0])
             .then(a.env.id.cmp(&b.env.id))
     });
-    let extent = all
-        .iter()
-        .flat_map(|t| (0..3).map(move |k| t.env.aabb.1[k] - t.env.aabb.0[k]))
-        .fold(1.0_f64, f64::max);
-    let eps = 1e-9 * extent;
+    let eps = envelope_eps(all.iter().map(|t| &t.env));
     let w_max = pillars.rib_pillar_m.max(pillars.sill_pillar_m);
     let n_designs = designs.ids.len();
     let chains: Vec<Vec<usize>> = (0..n_designs).map(|d| dx.chain(d)).collect();
@@ -644,36 +703,27 @@ pub fn merge_stope_pools(
             .all(|x| banned[a].binary_search(x).is_err()),
         _ => true,
     };
-    let pairs: Vec<((u32, u32), Relation)> = (0..all.len())
-        .into_par_iter()
-        .flat_map_iter(|i| {
-            let a = &all[i];
-            let mut out = Vec::new();
-            for b in &all[i + 1..] {
-                if b.env.aabb.0[0] > a.env.aabb.1[0] + w_max + eps {
-                    break;
-                }
-                if a.part == b.part || !compatible(a.design, b.design) {
-                    continue;
-                }
+    let pairs = sweep_aabb_pairs(
+        &all,
+        |t| &t.env,
+        w_max,
+        eps,
+        |a, b| {
+            (a.part != b.part && compatible(a.design, b.design)).then(|| {
                 let side_by_side = a.z.1.min(b.z.1) - a.z.0.max(b.z.0) > eps;
-                let width = if side_by_side {
+                if side_by_side {
                     pillars.rib_pillar_m
                 } else {
                     pillars.sill_pillar_m
-                };
-                let gap = aabb_distance(&a.env.aabb, &b.env.aabb);
-                if gap > eps && gap >= width {
-                    continue;
                 }
-                let rel = classify_world(&a.env, &b.env, width, eps);
-                if rel != Relation::Clear {
-                    out.push(((a.env.id.min(b.env.id), a.env.id.max(b.env.id)), rel));
-                }
-            }
-            out
-        })
-        .collect();
+            })
+        },
+        |i, j, width| {
+            let (a, b) = (&all[i].env, &all[j].env);
+            let rel = classify(None, a, b, width, eps);
+            (rel != Relation::Clear).then(|| ((a.id.min(b.id), a.id.max(b.id)), rel))
+        },
+    );
 
     let mut ids = Vec::new();
     let mut edges = Vec::new();
@@ -685,30 +735,14 @@ pub fn merge_stope_pools(
         touching.extend(g.touching);
         extra.extend(g.cliques);
     }
-    for (pair, rel) in pairs {
-        match rel {
-            Relation::Touch if pillars.mode == PillarMode::Fill => touching.push(pair),
-            _ => edges.push(pair),
-        }
-    }
-    edges.sort_unstable();
-    touching.sort_unstable();
-    let cliques = clique_cover(&ids, &edges, extra);
-    let n_components = components(&ids, &edges).len();
+    let graph = finalize_conflict_graph(*pillars, ids, edges, touching, pairs, |_| extra);
     Ok(DesignPool {
         parts: out_parts,
         designs: DesignAlternatives {
             candidates: tags,
             ..designs.clone()
         },
-        graph: ConflictGraph {
-            pillars: *pillars,
-            candidate_ids: ids,
-            edges,
-            touching,
-            cliques,
-            n_components,
-        },
+        graph,
     })
 }
 
@@ -835,31 +869,44 @@ pub fn clique_cover(ids: &[u32], edges: &[(u32, u32)], extra: Vec<Vec<u32>>) -> 
     kept
 }
 
+/// Disjoint-set union with path halving, keeping the smallest index as root.
+pub(crate) struct UnionFind(Vec<usize>);
+
+impl UnionFind {
+    pub(crate) fn new(n: usize) -> Self {
+        Self((0..n).collect())
+    }
+
+    pub(crate) fn find(&mut self, mut x: usize) -> usize {
+        while self.0[x] != x {
+            self.0[x] = self.0[self.0[x]];
+            x = self.0[x];
+        }
+        x
+    }
+
+    pub(crate) fn union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb {
+            self.0[ra.max(rb)] = ra.min(rb);
+        }
+    }
+}
+
 /// Connected components of the graph on `ids` with `edges`, each sorted, ordered by
 /// smallest member.
 pub fn components(ids: &[u32], edges: &[(u32, u32)]) -> Vec<Vec<u32>> {
     let index: HashMap<u32, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-    let mut parent: Vec<usize> = (0..ids.len()).collect();
-    fn find(p: &mut [usize], mut x: usize) -> usize {
-        while p[x] != x {
-            p[x] = p[p[x]];
-            x = p[x];
-        }
-        x
-    }
+    let mut uf = UnionFind::new(ids.len());
     for &(a, b) in edges {
         let (Some(&ia), Some(&ib)) = (index.get(&a), index.get(&b)) else {
             continue;
         };
-        let (ra, rb) = (find(&mut parent, ia), find(&mut parent, ib));
-        if ra != rb {
-            parent[ra.max(rb)] = ra.min(rb);
-        }
+        uf.union(ia, ib);
     }
     let mut groups: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
     for i in 0..ids.len() {
-        let r = find(&mut parent, i);
-        groups.entry(r).or_default().push(ids[i]);
+        groups.entry(uf.find(i)).or_default().push(ids[i]);
     }
     let mut out: Vec<Vec<u32>> = groups.into_values().collect();
     for g in &mut out {

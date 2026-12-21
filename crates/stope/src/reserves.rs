@@ -4,17 +4,19 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use mineplanning_core::{
-    Column, ColumnValues, DestinationKind, EconomicModel, MineplanningError, SubBlocks, Table,
-    ValidationReport,
+    Column, DestinationKind, EconomicModel, MineplanningError, SubBlocks, Table, ValidationReport,
+    from_json_str, to_json_string,
 };
 use mineplanning_solver::MipSettings;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::conflict::{ConflictGraph, DesignPool, PillarMode};
-use crate::framework::StopeFramework;
+use crate::conflict::{ConflictGraph, DesignPool, PillarMode, graph_candidates};
+use crate::framework::{GridSpec, StopeFramework};
 use crate::rules::{ObjectiveMode, StopeRules};
-use crate::section_dp::{EconParams, StopeCandidate, StopeCandidatePool, extract_econ_params};
+use crate::section_dp::{
+    EconParams, StopeCandidate, StopeCandidatePool, check_rock_block, extract_econ_params,
+};
 use crate::select::{
     CvarMethod, CvarProblem, CvarSelection, DesignAlternatives, NO_WINNER, Selection,
     SelectionProblem, cvar_frontier, lower_tail_cvar, select_stopes, solve_cvar_selection,
@@ -227,17 +229,11 @@ fn validate_blocks(blocks: &BlockAttributes<'_>, n: usize) -> Result<(), Minepla
         )));
     }
     for b in 0..n {
-        let rho = blocks.density[b];
-        if rho < 0.0 || rho.is_infinite() {
-            return Err(MineplanningError::InvalidInput(format!(
-                "density[{b}] must be finite and >= 0 (NaN marks air)"
-            )));
-        }
-        if rho > 0.0 && !(blocks.grade[b].is_finite() && blocks.grade[b] >= 0.0) {
-            return Err(MineplanningError::InvalidInput(format!(
-                "grade at rock block {b} must be finite and >= 0"
-            )));
-        }
+        check_rock_block(
+            blocks.density[b],
+            blocks.grade[b],
+            format_args!("block {b}"),
+        )?;
     }
     Ok(())
 }
@@ -427,6 +423,38 @@ pub struct Realisations<'a> {
     pub test_domains: bool,
 }
 
+impl Realisations<'_> {
+    pub(crate) fn validate_lengths(&self, n: usize) -> Result<(), MineplanningError> {
+        let s = self.n_scenarios;
+        if s == 0 {
+            return Err(MineplanningError::InvalidInput(
+                "grade realisations need at least one realisation".into(),
+            ));
+        }
+        if self.grades.len() != n * s {
+            return Err(MineplanningError::InvalidInput(format!(
+                "the grade realisations need {n} x {s} entries; got {}",
+                self.grades.len()
+            )));
+        }
+        for (what, len) in [
+            ("density", Some(self.density.len())),
+            ("domain", self.domain.map(<[i32]>::len)),
+        ] {
+            if let Some(len) = len
+                && len != n
+                && len != n * s
+            {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "{what} must have one entry per block ({n}) or one per block and realisation ({}); got {len}",
+                    n * s
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Value of block `b` in realisation `k` from an array of `n` or `n * s` block-major values.
 pub(crate) fn pick<T: Copy>(v: &[T], n: usize, s: usize, b: usize, k: usize) -> T {
     if v.len() == n { v[b] } else { v[b * s + k] }
@@ -496,7 +524,7 @@ impl Recourse {
 
 /// Diluted tonnes and metal of one candidate in each realisation, summed in the order
 /// [`scenario_inputs`] sums them so both route a stope alike.
-pub(crate) fn scenario_mass(
+fn scenario_mass(
     f: &BlockFractions,
     real: &Realisations<'_>,
     n: usize,
@@ -518,6 +546,46 @@ pub(crate) fn scenario_mass(
         }
     }
     (tonnes, metal)
+}
+
+pub(crate) struct RoutedScenarioMass {
+    pub(crate) tonnes: Vec<f64>,
+    pub(crate) metal: Vec<f64>,
+    pub(crate) milled_tonnes: Vec<f64>,
+    pub(crate) waste_tonnes: Vec<f64>,
+    pub(crate) milled_metal: Vec<f64>,
+}
+
+/// Per-realisation diluted mass and mill/waste split for one candidate under `recourse`.
+pub(crate) fn route_scenario_mass(
+    f: &BlockFractions,
+    real: &Realisations<'_>,
+    n: usize,
+    cell: f64,
+    recourse: Recourse,
+    cutoff_grade: f64,
+    econ: &EconParams,
+) -> RoutedScenarioMass {
+    let (tonnes, metal) = scenario_mass(f, real, n, cell);
+    let s = real.n_scenarios;
+    let (mut milled_tonnes, mut waste_tonnes, mut milled_metal) =
+        (vec![0.0; s], vec![0.0; s], vec![0.0; s]);
+    for j in 0..s {
+        let (milled, _) = recourse.route(tonnes[j], metal[j], cutoff_grade, econ);
+        if milled {
+            milled_tonnes[j] = tonnes[j];
+            milled_metal[j] = metal[j];
+        } else {
+            waste_tonnes[j] = tonnes[j];
+        }
+    }
+    RoutedScenarioMass {
+        tonnes,
+        metal,
+        milled_tonnes,
+        waste_tonnes,
+        milled_metal,
+    }
 }
 
 /// Risk settings of [`select_and_evaluate_cvar`].
@@ -563,35 +631,24 @@ pub(crate) struct ScenarioInputs {
     recourse: Recourse,
 }
 
-/// The viable candidates of a pool in conflict-graph order, after checking the graph was
-/// built from this pool.
-fn graph_candidates<'p>(
-    pool: &'p StopeCandidatePool,
-    graph: &ConflictGraph,
-) -> Result<Vec<&'p StopeCandidate>, MineplanningError> {
-    let by_id: HashMap<u32, &StopeCandidate> = pool
-        .candidates
-        .iter()
-        .filter(|c| c.is_viable())
-        .map(|c| (c.id, c))
-        .collect();
-    let out: Vec<&StopeCandidate> = graph
-        .candidate_ids
-        .iter()
-        .map(|id| {
-            by_id.get(id).copied().ok_or_else(|| {
-                MineplanningError::InvalidInput(format!(
-                    "conflict graph candidate {id} is not a viable candidate of the pool; build the graph from this pool"
-                ))
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    if out.len() != by_id.len() {
-        return Err(MineplanningError::InvalidInput(
-            "the pool has viable candidates the conflict graph does not list; build the graph from this pool".into(),
-        ));
+impl ScenarioInputs {
+    fn cvar_problem<'a>(
+        &'a self,
+        n_scenarios: usize,
+        graph: &'a ConflictGraph,
+        level_opening_costs: &'a BTreeMap<i32, f64>,
+    ) -> CvarProblem<'a> {
+        CvarProblem {
+            ids: &self.ids,
+            levels: &self.levels,
+            values: &self.values,
+            n_scenarios,
+            edges: &graph.edges,
+            cliques: &graph.cliques,
+            level_opening_costs,
+            designs: None,
+        }
     }
-    Ok(out)
 }
 
 /// Scenario values `V = Phi G`: one pass over each candidate's sparse diluted fractions,
@@ -601,8 +658,7 @@ fn graph_candidates<'p>(
 pub(crate) fn scenario_inputs(
     framework: &StopeFramework,
     rules: &StopeRules,
-    pool: &StopeCandidatePool,
-    graph: &ConflictGraph,
+    cands: &[&StopeCandidate],
     econ: &EconomicModel,
     real: &Realisations<'_>,
     probability_target: f64,
@@ -653,31 +709,7 @@ pub(crate) fn scenario_inputs(
     let grid = framework.grid.to_block_grid()?;
     let n = grid.n_blocks();
     let s = real.n_scenarios;
-    if s == 0 {
-        return Err(MineplanningError::InvalidInput(
-            "grade realisations need at least one realisation".into(),
-        ));
-    }
-    if real.grades.len() != n * s {
-        return Err(MineplanningError::InvalidInput(format!(
-            "the grade realisations need {n} x {s} entries; got {}",
-            real.grades.len()
-        )));
-    }
-    for (what, len) in [
-        ("density", Some(real.density.len())),
-        ("domain", real.domain.map(<[i32]>::len)),
-    ] {
-        if let Some(len) = len
-            && len != n
-            && len != n * s
-        {
-            return Err(MineplanningError::InvalidInput(format!(
-                "{what} must have one entry per block ({n}) or one per block and realisation ({}); got {len}",
-                n * s
-            )));
-        }
-    }
+    real.validate_lengths(n)?;
     let per_density = real.density.len() != n;
     let mut mean_density = if per_density {
         vec![0.0; n]
@@ -690,18 +722,8 @@ pub(crate) fn scenario_inputs(
         let (mut rho_sum, mut metal_sum) = (0.0, 0.0);
         for (k, &g) in row.iter().enumerate() {
             let rho = pick(real.density, n, s, b, k);
-            if rho < 0.0 || rho.is_infinite() {
-                return Err(MineplanningError::InvalidInput(format!(
-                    "density of block {b} in realisation {k} must be finite and >= 0 (NaN marks air)"
-                )));
-            }
-            if !(rho > 0.0) {
+            if !check_rock_block(rho, g, format_args!("block {b} in realisation {k}"))? {
                 continue;
-            }
-            if !(g.is_finite() && g >= 0.0) {
-                return Err(MineplanningError::InvalidInput(format!(
-                    "grade of rock block {b} in realisation {k} must be finite and >= 0"
-                )));
             }
             rho_sum += rho;
             metal_sum += rho * g;
@@ -724,7 +746,6 @@ pub(crate) fn scenario_inputs(
         n,
     )?;
     let econ_params = extract_econ_params(econ, &rules.grade_attr)?;
-    let cands = graph_candidates(pool, graph)?;
     let cell = grid.cell_volume();
     let track_waste = rules.max_waste_fraction.is_some();
     let evaluated: Vec<(BlockFractions, Vec<f64>, usize)> = cands
@@ -778,7 +799,7 @@ pub(crate) fn scenario_inputs(
                                 .1
                         }
                         ObjectiveMode::NetAboveCutoff => {
-                            (metal[j] - rules.cutoff_grade * tonnes[j]) * econ_params.p_net
+                            econ_params.gross_value(rules, tonnes[j], metal[j])
                         }
                     };
                     gross - rules.stope_development_cost
@@ -857,18 +878,19 @@ fn cvar_result(
     let (mut milled_t, mut waste_t, mut milled_m) = (vec![0.0; s], vec![0.0; s], vec![0.0; s]);
     let mut stope_values = HashMap::new();
     for id in &point.selection.selected_ids {
-        let (tonnes, metal) = scenario_mass(&inputs.fracs[id], real, n, cell);
+        let routed = route_scenario_mass(
+            &inputs.fracs[id],
+            real,
+            n,
+            cell,
+            inputs.recourse,
+            rules.cutoff_grade,
+            &inputs.econ_params,
+        );
         for j in 0..s {
-            let (milled, _) =
-                inputs
-                    .recourse
-                    .route(tonnes[j], metal[j], rules.cutoff_grade, &inputs.econ_params);
-            if milled {
-                milled_t[j] += tonnes[j];
-                milled_m[j] += metal[j];
-            } else {
-                waste_t[j] += tonnes[j];
-            }
+            milled_t[j] += routed.milled_tonnes[j];
+            waste_t[j] += routed.waste_tonnes[j];
+            milled_m[j] += routed.milled_metal[j];
         }
         let row = &inputs.values[rows[id] * s..(rows[id] + 1) * s];
         stope_values.insert(*id, row.iter().sum::<f64>() / s as f64);
@@ -904,6 +926,33 @@ fn cvar_result(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn prepare_cvar_eval(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    pool: &StopeCandidatePool,
+    graph: &ConflictGraph,
+    econ: &EconomicModel,
+    real: &Realisations<'_>,
+    probability_target: f64,
+    recourse: Recourse,
+    fractions: Option<&PrecomputedFractions>,
+    cure_lag_days: f64,
+) -> Result<ScenarioInputs, MineplanningError> {
+    check_cure_lag(cure_lag_days)?;
+    let cands = graph_candidates(pool, graph)?;
+    scenario_inputs(
+        framework,
+        rules,
+        &cands,
+        econ,
+        real,
+        probability_target,
+        recourse,
+        fractions,
+    )
+}
+
 /// Risk-aware selection over grade realisations (Rockafellar-Uryasev CVaR MIP), then exact
 /// reserves of the selection at the mean grade of the realisations. Under a recourse other
 /// than [`Recourse::AlwaysMill`] the value of each stope is its mean over the realisations.
@@ -920,8 +969,7 @@ pub fn select_and_evaluate_cvar(
     fractions: Option<&PrecomputedFractions>,
     cure_lag_days: f64,
 ) -> Result<StopeSelectionResult, MineplanningError> {
-    check_cure_lag(cure_lag_days)?;
-    let inputs = scenario_inputs(
+    let inputs = prepare_cvar_eval(
         framework,
         rules,
         pool,
@@ -931,17 +979,9 @@ pub fn select_and_evaluate_cvar(
         options.probability_target,
         options.recourse,
         fractions,
+        cure_lag_days,
     )?;
-    let problem = CvarProblem {
-        ids: &inputs.ids,
-        levels: &inputs.levels,
-        values: &inputs.values,
-        n_scenarios: real.n_scenarios,
-        edges: &graph.edges,
-        cliques: &graph.cliques,
-        level_opening_costs,
-        designs: None,
-    };
+    let problem = inputs.cvar_problem(real.n_scenarios, graph, level_opening_costs);
     let point = solve_cvar_selection(
         &problem,
         options.lambda_ev,
@@ -985,8 +1025,7 @@ pub fn cvar_frontier_and_evaluate(
     fractions: Option<&PrecomputedFractions>,
     cure_lag_days: f64,
 ) -> Result<Vec<StopeSelectionResult>, MineplanningError> {
-    check_cure_lag(cure_lag_days)?;
-    let inputs = scenario_inputs(
+    let inputs = prepare_cvar_eval(
         framework,
         rules,
         pool,
@@ -996,17 +1035,9 @@ pub fn cvar_frontier_and_evaluate(
         probability_target,
         recourse,
         fractions,
+        cure_lag_days,
     )?;
-    let problem = CvarProblem {
-        ids: &inputs.ids,
-        levels: &inputs.levels,
-        values: &inputs.values,
-        n_scenarios: real.n_scenarios,
-        edges: &graph.edges,
-        cliques: &graph.cliques,
-        level_opening_costs,
-        designs: None,
-    };
+    let problem = inputs.cvar_problem(real.n_scenarios, graph, level_opening_costs);
     cvar_frontier(&problem, alpha, max_points, method, settings)?
         .into_iter()
         .map(|point| {
@@ -1075,6 +1106,30 @@ fn part_selection(joint: &Selection, (lo, hi): (u32, u32)) -> Selection {
     }
 }
 
+/// Computes `shared_faces`, primary stopes, and odd-cycle validation findings for
+/// selected stopes in `"fill"` or `"pillar"` mode.
+fn colour_touching_stopes(
+    selected_ids: &[u32],
+    touching: &[(u32, u32)],
+    mode: PillarMode,
+    scope: &str,
+) -> (Vec<(u32, u32)>, BTreeSet<u32>, ValidationReport) {
+    let sel_set: BTreeSet<u32> = selected_ids.iter().copied().collect();
+    let shared_faces: Vec<(u32, u32)> = touching
+        .iter()
+        .filter(|(a, b)| sel_set.contains(a) && sel_set.contains(b))
+        .copied()
+        .collect();
+    let (primary, odd_cycles) = primary_colouring(selected_ids, &shared_faces, mode);
+    let mut validation = ValidationReport::default();
+    for cycle in &odd_cycles {
+        validation.push_error(format!(
+            "fill-mode stopes {cycle:?}{scope} touch in an odd cycle, so no alternating primary and secondary pattern exists and is_primary marks two touching stopes alike; set the primary stopes by hand"
+        ));
+    }
+    (shared_faces, primary, validation)
+}
+
 /// Assembles the joint result; primary and secondary stopes alternate over the touching
 /// pairs of the whole pool, so the colouring of each part is redone here.
 fn design_result(
@@ -1083,25 +1138,12 @@ fn design_result(
     mut parts: Vec<StopeSelectionResult>,
     risk: (f64, Option<f64>, Option<f64>, Vec<f64>),
 ) -> DesignSelectionResult {
-    let sel_set: BTreeSet<u32> = selection.selected_ids.iter().copied().collect();
-    let shared_faces: Vec<(u32, u32)> = pool
-        .graph
-        .touching
-        .iter()
-        .filter(|(a, b)| sel_set.contains(a) && sel_set.contains(b))
-        .copied()
-        .collect();
-    let (primary, odd_cycles) = primary_colouring(
+    let (shared_faces, primary, validation) = colour_touching_stopes(
         &selection.selected_ids,
-        &shared_faces,
+        &pool.graph.touching,
         pool.graph.pillars.mode,
+        " of the design pool",
     );
-    let mut validation = ValidationReport::default();
-    for cycle in &odd_cycles {
-        validation.push_error(format!(
-            "fill-mode stopes {cycle:?} of the design pool touch in an odd cycle, so no alternating primary and secondary pattern exists and is_primary marks two touching stopes alike; set the primary stopes by hand"
-        ));
-    }
     for part in &mut parts {
         for s in &mut part.by_stope {
             s.is_primary = primary.contains(&s.stope_id);
@@ -1237,21 +1279,12 @@ pub fn select_and_evaluate_designs_cvar(
         .parts
         .iter()
         .map(|part| {
-            // scenario_inputs reads the candidates of a graph; here, the part's viable ones.
-            let mut own = ConflictGraph {
-                pillars: pool.graph.pillars,
-                candidate_ids: part.pool.viable_candidates().iter().map(|c| c.id).collect(),
-                edges: Vec::new(),
-                touching: Vec::new(),
-                cliques: Vec::new(),
-                n_components: 0,
-            };
-            own.candidate_ids.sort_unstable();
+            let mut cands = part.pool.viable_candidates();
+            cands.sort_by_key(|c| c.id);
             scenario_inputs(
                 &part.framework,
                 &part.rules,
-                &part.pool,
-                &own,
+                &cands,
                 econ,
                 real,
                 options.probability_target,
@@ -1355,43 +1388,35 @@ impl DesignSelectionResult {
         }
         let on = |id: &u32| self.selection.selected_designs.contains(id);
         let stope = |id: &u32| stopes.get(id).copied().unwrap_or_default();
-        let grid = self.parts.first().map(|p| &p.framework.grid);
-        Table {
-            columns: vec![
-                i32_col("design", d.ids.iter().map(|&id| id as i32).collect()),
-                i32_col(
+        grid_table(
+            self.parts.first().map(|p| &p.framework.grid),
+            vec![
+                Column::i32("design", d.ids.iter().map(|&id| id as i32).collect()),
+                Column::i32(
                     "parent",
                     d.ids
                         .iter()
                         .map(|id| parent.get(id).map_or(-1, |&p| p as i32))
                         .collect(),
                 ),
-                f64_col("opening_cost", Some("currency"), d.costs.clone()),
-                Column {
-                    name: "selected".into(),
-                    unit: None,
-                    values: ColumnValues::Bool(d.ids.iter().map(on).collect()),
-                },
-                i32_col("n_stopes", d.ids.iter().map(|id| stope(id).0).collect()),
-                f64_col(
+                Column::f64("opening_cost", Some("currency"), d.costs.clone()),
+                Column::bool("selected", d.ids.iter().map(on).collect()),
+                Column::i32("n_stopes", d.ids.iter().map(|id| stope(id).0).collect()),
+                Column::f64(
                     "value",
                     Some("currency"),
                     d.ids.iter().map(|id| stope(id).1).collect(),
                 ),
             ],
-            crs: grid.and_then(|g| g.crs.clone()),
-            length_unit: grid.and_then(|g| g.length_unit.clone()),
-        }
+        )
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not a DesignSelectionResult JSON: {e}"))
-        })
+        from_json_str(text, "DesignSelectionResult")
     }
 }
 
@@ -1420,14 +1445,13 @@ fn evaluate(
         .iter()
         .map(|id| by_id[id].clone())
         .collect();
-    let sel_set: BTreeSet<u32> = selection.selected_ids.iter().copied().collect();
 
-    let shared_faces: Vec<(u32, u32)> = graph
-        .touching
-        .iter()
-        .filter(|(a, b)| sel_set.contains(a) && sel_set.contains(b))
-        .copied()
-        .collect();
+    let (shared_faces, primary, validation) = colour_touching_stopes(
+        &selection.selected_ids,
+        &graph.touching,
+        graph.pillars.mode,
+        "",
+    );
     let mut vertical_arcs = Vec::new();
     for a in &selected {
         for b in &selected {
@@ -1438,14 +1462,6 @@ fn evaluate(
         }
     }
     vertical_arcs.sort_unstable();
-    let (primary, odd_cycles) =
-        primary_colouring(&selection.selected_ids, &shared_faces, graph.pillars.mode);
-    let mut validation = ValidationReport::default();
-    for cycle in &odd_cycles {
-        validation.push_error(format!(
-            "fill-mode stopes {cycle:?} touch in an odd cycle, so no alternating primary and secondary pattern exists and is_primary marks two touching stopes alike; set the primary stopes by hand"
-        ));
-    }
 
     let cell = grid.cell_volume();
     let fracs: Vec<&BlockFractions> = selected
@@ -1509,12 +1525,7 @@ fn evaluate(
                 }
             }
         }
-        let at_mean_grade = match rules.objective {
-            ObjectiveMode::TotalSubjectToCutoff => {
-                md * econ_params.p_net - td * econ_params.c_stope
-            }
-            ObjectiveMode::NetAboveCutoff => (md - rules.cutoff_grade * td) * econ_params.p_net,
-        } - rules.stope_development_cost;
+        let at_mean_grade = econ_params.stope_value(rules, td, md);
         let value = risk
             .stope_values
             .as_ref()
@@ -1709,62 +1720,47 @@ fn primary_colouring(
     (primary, cycles)
 }
 
-pub(crate) fn f64_col(name: &str, unit: Option<&str>, v: Vec<f64>) -> Column {
-    Column {
-        name: name.into(),
-        unit: unit.map(Into::into),
-        values: ColumnValues::F64(v),
+fn grid_table(grid: Option<&GridSpec>, columns: Vec<Column>) -> Table {
+    let mut table = Table::new(columns);
+    if let Some(g) = grid {
+        table.crs = g.crs.clone();
+        table.length_unit = g.length_unit.clone();
     }
-}
-
-pub(crate) fn i32_col(name: &str, v: Vec<i32>) -> Column {
-    Column {
-        name: name.into(),
-        unit: None,
-        values: ColumnValues::I32(v),
-    }
+    table
 }
 
 impl StopeSelectionResult {
     fn table(&self, columns: Vec<Column>) -> Table {
-        Table {
-            columns,
-            crs: self.framework.grid.crs.clone(),
-            length_unit: self.framework.grid.length_unit.clone(),
-        }
+        grid_table(Some(&self.framework.grid), columns)
     }
 
     pub fn by_stope_table(&self) -> Table {
         let s = &self.by_stope;
         let f = |g: fn(&StopeReserve) -> f64| s.iter().map(g).collect::<Vec<f64>>();
         self.table(vec![
-            i32_col("stope_id", s.iter().map(|r| r.stope_id as i32).collect()),
-            i32_col("level", s.iter().map(|r| r.level).collect()),
-            f64_col("u_start", Some("m"), f(|r| r.u_start)),
-            f64_col("u_end", Some("m"), f(|r| r.u_end)),
-            f64_col("centroid_x", Some("m"), f(|r| r.centroid[0])),
-            f64_col("centroid_y", Some("m"), f(|r| r.centroid[1])),
-            f64_col("centroid_z", Some("m"), f(|r| r.centroid[2])),
-            f64_col("designed_tonnes", Some("t"), f(|r| r.designed_tonnes)),
-            f64_col("skin_tonnes", Some("t"), f(|r| r.skin_tonnes)),
-            f64_col("diluted_tonnes", Some("t"), f(|r| r.diluted_tonnes)),
-            f64_col("designed_grade", None, f(|r| r.designed_grade)),
-            f64_col("diluted_grade", None, f(|r| r.diluted_grade)),
-            f64_col("designed_metal", None, f(|r| r.designed_metal)),
-            f64_col("skin_metal", None, f(|r| r.skin_metal)),
-            f64_col("diluted_metal", None, f(|r| r.diluted_metal)),
-            f64_col("value", Some("currency"), f(|r| r.value)),
-            f64_col(
+            Column::i32("stope_id", s.iter().map(|r| r.stope_id as i32).collect()),
+            Column::i32("level", s.iter().map(|r| r.level).collect()),
+            Column::f64("u_start", Some("m"), f(|r| r.u_start)),
+            Column::f64("u_end", Some("m"), f(|r| r.u_end)),
+            Column::f64("centroid_x", Some("m"), f(|r| r.centroid[0])),
+            Column::f64("centroid_y", Some("m"), f(|r| r.centroid[1])),
+            Column::f64("centroid_z", Some("m"), f(|r| r.centroid[2])),
+            Column::f64("designed_tonnes", Some("t"), f(|r| r.designed_tonnes)),
+            Column::f64("skin_tonnes", Some("t"), f(|r| r.skin_tonnes)),
+            Column::f64("diluted_tonnes", Some("t"), f(|r| r.diluted_tonnes)),
+            Column::f64("designed_grade", None, f(|r| r.designed_grade)),
+            Column::f64("diluted_grade", None, f(|r| r.diluted_grade)),
+            Column::f64("designed_metal", None, f(|r| r.designed_metal)),
+            Column::f64("skin_metal", None, f(|r| r.skin_metal)),
+            Column::f64("diluted_metal", None, f(|r| r.diluted_metal)),
+            Column::f64("value", Some("currency"), f(|r| r.value)),
+            Column::f64(
                 "backfill_volume_m3",
                 Some("m3"),
                 f(|r| r.backfill_volume_m3),
             ),
-            f64_col("cure_lag_days", Some("d"), f(|r| r.cure_lag_days)),
-            Column {
-                name: "is_primary".into(),
-                unit: None,
-                values: ColumnValues::Bool(s.iter().map(|r| r.is_primary).collect()),
-            },
+            Column::f64("cure_lag_days", Some("d"), f(|r| r.cure_lag_days)),
+            Column::bool("is_primary", s.iter().map(|r| r.is_primary).collect()),
         ])
     }
 
@@ -1772,17 +1768,17 @@ impl StopeSelectionResult {
         let s = &self.by_level;
         let f = |g: fn(&LevelReserve) -> f64| s.iter().map(g).collect::<Vec<f64>>();
         self.table(vec![
-            i32_col("level", s.iter().map(|r| r.level).collect()),
-            i32_col("n_stopes", s.iter().map(|r| r.n_stopes as i32).collect()),
-            f64_col("designed_tonnes", Some("t"), f(|r| r.designed_tonnes)),
-            f64_col("skin_tonnes", Some("t"), f(|r| r.skin_tonnes)),
-            f64_col("diluted_tonnes", Some("t"), f(|r| r.diluted_tonnes)),
-            f64_col("designed_metal", None, f(|r| r.designed_metal)),
-            f64_col("skin_metal", None, f(|r| r.skin_metal)),
-            f64_col("diluted_metal", None, f(|r| r.diluted_metal)),
-            f64_col("diluted_grade", None, f(|r| r.diluted_grade)),
-            f64_col("value", Some("currency"), f(|r| r.value)),
-            f64_col("opening_cost", Some("currency"), f(|r| r.opening_cost)),
+            Column::i32("level", s.iter().map(|r| r.level).collect()),
+            Column::i32("n_stopes", s.iter().map(|r| r.n_stopes as i32).collect()),
+            Column::f64("designed_tonnes", Some("t"), f(|r| r.designed_tonnes)),
+            Column::f64("skin_tonnes", Some("t"), f(|r| r.skin_tonnes)),
+            Column::f64("diluted_tonnes", Some("t"), f(|r| r.diluted_tonnes)),
+            Column::f64("designed_metal", None, f(|r| r.designed_metal)),
+            Column::f64("skin_metal", None, f(|r| r.skin_metal)),
+            Column::f64("diluted_metal", None, f(|r| r.diluted_metal)),
+            Column::f64("diluted_grade", None, f(|r| r.diluted_grade)),
+            Column::f64("value", Some("currency"), f(|r| r.value)),
+            Column::f64("opening_cost", Some("currency"), f(|r| r.opening_cost)),
         ])
     }
 
@@ -1790,12 +1786,12 @@ impl StopeSelectionResult {
         let s = &self.by_domain;
         let f = |g: fn(&DomainReserve) -> f64| s.iter().map(g).collect::<Vec<f64>>();
         self.table(vec![
-            i32_col("domain", s.iter().map(|r| r.domain).collect()),
-            f64_col("designed_tonnes", Some("t"), f(|r| r.designed_tonnes)),
-            f64_col("diluted_tonnes", Some("t"), f(|r| r.diluted_tonnes)),
-            f64_col("designed_metal", None, f(|r| r.designed_metal)),
-            f64_col("diluted_metal", None, f(|r| r.diluted_metal)),
-            f64_col("diluted_grade", None, f(|r| r.diluted_grade)),
+            Column::i32("domain", s.iter().map(|r| r.domain).collect()),
+            Column::f64("designed_tonnes", Some("t"), f(|r| r.designed_tonnes)),
+            Column::f64("diluted_tonnes", Some("t"), f(|r| r.diluted_tonnes)),
+            Column::f64("designed_metal", None, f(|r| r.designed_metal)),
+            Column::f64("diluted_metal", None, f(|r| r.diluted_metal)),
+            Column::f64("diluted_grade", None, f(|r| r.diluted_grade)),
         ])
     }
 
@@ -1815,21 +1811,14 @@ impl StopeSelectionResult {
         );
         l.sort_unstable();
         self.table(vec![
-            i32_col("stope_id", l.iter().map(|r| r.0 as i32).collect()),
-            Column {
-                name: "winner".into(),
-                unit: None,
-                values: ColumnValues::I64(
-                    l.iter()
-                        .map(|r| if r.1 == NO_WINNER { -1 } else { i64::from(r.1) })
-                        .collect(),
-                ),
-            },
-            Column {
-                name: "probability_target_failed".into(),
-                unit: None,
-                values: ColumnValues::Bool(l.iter().map(|r| r.2).collect()),
-            },
+            Column::i32("stope_id", l.iter().map(|r| r.0 as i32).collect()),
+            Column::i64(
+                "winner",
+                l.iter()
+                    .map(|r| if r.1 == NO_WINNER { -1 } else { i64::from(r.1) })
+                    .collect(),
+            ),
+            Column::bool("probability_target_failed", l.iter().map(|r| r.2).collect()),
         ])
     }
 
@@ -1850,13 +1839,11 @@ impl StopeSelectionResult {
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not a StopeSelectionResult JSON: {e}"))
-        })
+        from_json_str(text, "StopeSelectionResult")
     }
 }
 

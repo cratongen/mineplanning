@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mineplanning_core::{BlockGrid, MemoryBudget, MineplanningError, SlopeSectorTable};
+use mineplanning_core::{
+    BlockGrid, MemoryBudget, MineplanningError, SlopeSectorTable, check_density, is_air_density,
+};
 use mineplanning_solver::PrecedenceGraph;
 use rayon::prelude::*;
 
@@ -126,11 +127,7 @@ pub fn build_slope_precedence(
             )));
         }
         for (i, &value) in rho.iter().enumerate() {
-            if value.is_infinite() || value < 0.0 {
-                return Err(MineplanningError::InvalidInput(format!(
-                    "density[{i}] must be finite and >= 0, or NaN for air"
-                )));
-            }
+            check_density(value, i)?;
         }
     }
     if build.max_bench_span < 1 || build.max_bench_span > i32::MAX as u32 {
@@ -139,7 +136,7 @@ pub fn build_slope_precedence(
         ));
     }
     let k = build.max_bench_span as i32;
-    let azimuth0 = level_azimuth(grid)?;
+    let azimuth0 = grid.check_level_benches("slope precedence")?;
     let mut used = BTreeSet::new();
     for i in 0..n {
         if is_air(density, i) {
@@ -335,23 +332,6 @@ impl Sweep<'_> {
         (slot != AIR).then_some((to, slot))
     }
 
-    fn bench_nodes(&self, iz: u32) -> Range<usize> {
-        let n = self.grid.n_blocks();
-        let first = |iz: u32| {
-            let (mut lo, mut hi) = (0, n);
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if self.grid.ijk_of_node(mid).2 < iz {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            lo
-        };
-        first(iz)..first(iz + 1)
-    }
-
     /// Whether the cone of a block sits on rock of its own domain with no contact beside it.
     fn cone_is_clear(&self, at: [i32; 3], slot: u32) -> bool {
         // The far end of the cone is the likeliest to leave the domain or the grid.
@@ -415,7 +395,8 @@ impl Sweep<'_> {
             .collect();
         for iz in 0..self.grid.nz() {
             // Arcs climb, so this bench is final once the benches below it are done.
-            self.bench_nodes(iz)
+            self.grid
+                .bench_node_range(iz)
                 .into_par_iter()
                 .with_min_len(CHUNK)
                 .for_each_init(Vec::new, |out, node| {
@@ -432,7 +413,7 @@ impl Sweep<'_> {
 
     /// Arcs of bench `iz`. `above` holds the benches over it, top bench first.
     fn bench_arcs(&self, iz: u32, above: &[Bench], covered: Option<&[bool]>) -> Bench {
-        let nodes = self.bench_nodes(iz);
+        let nodes = self.grid.bench_node_range(iz);
         let first = nodes.start;
         let parts: Vec<(Vec<u32>, Vec<u32>)> = nodes
             .clone()
@@ -517,13 +498,7 @@ impl Sweep<'_> {
 }
 
 fn is_air(density: Option<&[f64]>, node: usize) -> bool {
-    match density {
-        None => false,
-        Some(rho) => {
-            let value = rho[node];
-            value == 0.0 || value.is_nan()
-        }
-    }
+    density.is_some_and(|rho| is_air_density(rho[node]))
 }
 
 /// The 8 neighbours one bench up. They only detect a nearby domain contact, which a steep cone
@@ -532,19 +507,6 @@ fn ring() -> impl Iterator<Item = [i32; 3]> {
     (-1..=1)
         .flat_map(|dx| (-1..=1).map(move |dy| [dx, dy, 1]))
         .filter(|&d| d != [0, 0, 1])
-}
-
-/// Grid azimuth in degrees. Wall azimuths are world azimuths, so a grid turned
-/// about the vertical adds its azimuth to every offset. Dip and rake tilt the
-/// benches, which M1 does not model.
-fn level_azimuth(grid: &BlockGrid) -> Result<f64, MineplanningError> {
-    let [azimuth, dip, rake] = grid.rotation;
-    if dip != 0.0 || rake != 0.0 {
-        return Err(MineplanningError::InvalidInput(format!(
-            "slope precedence needs level benches; the grid rotation has dip {dip} and rake {rake}"
-        )));
-    }
-    Ok(azimuth)
 }
 
 fn enumerate_offsets(

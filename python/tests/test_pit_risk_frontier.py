@@ -87,7 +87,9 @@ def case():
     au = two_zone_grades(rng)
     p = rng.uniform(0.5, 1.5, S)
     p /= p.sum()
-    values = np.column_stack([mp.evaluate_economics(model, econ, grades={"au": au[:, k]}).value for k in range(S)])
+    values = np.column_stack(
+        [mp.evaluate_economics(model, econ, grades={"au": au[:, k]}).value for k in range(S)]
+    )
     return model, graph, econ, au, p, values
 
 
@@ -169,7 +171,9 @@ def test_frontier_pits_are_closures_on_the_exact_frontier(target):
         assert e[k] == pytest.approx(pit.total_value, rel=1e-11, abs=1e-6)
         assert table["total_tonnes"][k] == pit.total_tonnes == pytest.approx(summary["total_tonnes_mean"][k])
         assert table["blocks"][k] == pit.mask.sum()
-        assert table["cvar"][k] == pytest.approx(lower_tail_mean(front.realisation_values[k], p, 0.1), rel=1e-12)
+        assert table["cvar"][k] == pytest.approx(
+            lower_tail_mean(front.realisation_values[k], p, 0.1), rel=1e-12
+        )
     for mine, theirs in [
         ("expected_value", "value_mean"),
         ("target", "value_target"),

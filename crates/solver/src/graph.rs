@@ -1,6 +1,6 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use mineplanning_core::MineplanningError;
+use mineplanning_core::{MineplanningError, from_json_str, to_json_string};
 
 /// Directed precedence. An arc `(from, to)` means `from` cannot be mined until
 /// `to` is mined. Slope cones point `to` at the block above.
@@ -277,14 +277,11 @@ impl PrecedenceGraph {
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(&self.dto())
-            .map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(&self.dto())
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let dto: GraphDto = serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not a PrecedenceGraph JSON: {e}"))
-        })?;
+        let dto: GraphDto = from_json_str(text, "PrecedenceGraph")?;
         Self::from_dto(dto)
     }
 

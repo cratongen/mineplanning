@@ -74,6 +74,120 @@ pub fn dist(a: P2, b: P2) -> f64 {
     norm(sub(a, b))
 }
 
+pub(crate) fn unit(v: P2) -> P2 {
+    let l = norm(v);
+    if l > 0.0 {
+        [v[0] / l, v[1] / l]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+pub(crate) fn centroid(ring: &[P2]) -> P2 {
+    let n = ring.len();
+    let o = ring[0];
+    let (mut cx, mut cy, mut a2) = (0.0, 0.0, 0.0);
+    for i in 0..n {
+        let p = sub(ring[i], o);
+        let q = sub(ring[(i + 1) % n], o);
+        let c = cross(p, q);
+        a2 += c;
+        cx += (p[0] + q[0]) * c;
+        cy += (p[1] + q[1]) * c;
+    }
+    if a2.abs() < 1e-300 {
+        return o;
+    }
+    [o[0] + cx / (3.0 * a2), o[1] + cy / (3.0 * a2)]
+}
+
+pub(crate) fn angle_about(c: P2, p: P2) -> f64 {
+    let d = sub(p, c);
+    d[1].atan2(d[0])
+}
+
+pub(crate) fn wrap(a: f64) -> f64 {
+    let t = std::f64::consts::TAU;
+    (a + std::f64::consts::PI).rem_euclid(t) - std::f64::consts::PI
+}
+
+pub(crate) fn bbox_overlaps(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
+pub(crate) fn bbox_contains(b: &[f64; 4], p: P2) -> bool {
+    p[0] >= b[0] && p[0] <= b[2] && p[1] >= b[1] && p[1] <= b[3]
+}
+
+pub(crate) fn bbox_of_pts(pts: impl IntoIterator<Item = P2>) -> Option<[f64; 4]> {
+    let mut b = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut any = false;
+    for p in pts {
+        any = true;
+        b[0] = b[0].min(p[0]);
+        b[1] = b[1].min(p[1]);
+        b[2] = b[2].max(p[0]);
+        b[3] = b[3].max(p[1]);
+    }
+    any.then_some(b)
+}
+
+/// Remaps per-edge values (edge `i`: vertex `i` to `i + 1`) after reversing a ring's vertices.
+pub(crate) fn reverse_ring_edges<T>(vals: &mut [T]) {
+    let n = vals.len();
+    if n > 1 {
+        vals[..n - 1].reverse();
+    }
+}
+
+/// Keeps the part of polygon `poly` where the linear function `f(p) >= 0`
+/// (Sutherland-Hodgman against one half-plane).
+pub(crate) fn clip_linear(poly: &[P2], f: impl Fn(P2) -> f64) -> Vec<P2> {
+    let n = poly.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n + 1);
+    let (mut a, mut fa) = (poly[0], f(poly[0]));
+    let (p0, f0) = (a, fa);
+    for i in 0..n {
+        let (b, fb) = if i + 1 < n {
+            let p = poly[i + 1];
+            (p, f(p))
+        } else {
+            (p0, f0)
+        };
+        if fa >= 0.0 {
+            out.push(a);
+        }
+        if (fa >= 0.0) != (fb >= 0.0) {
+            let t = fa / (fa - fb);
+            out.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+        }
+        (a, fa) = (b, fb);
+    }
+    out
+}
+
+/// Clips a polygon to the left of each edge of a counter-clockwise convex polygon `clip`.
+pub(crate) fn clip_to_convex(poly: &[P2], clip: &[P2]) -> Vec<P2> {
+    let m = clip.len();
+    let mut cur = poly.to_vec();
+    for i in 0..m {
+        if cur.len() < 3 {
+            return Vec::new();
+        }
+        let (a, b) = (clip[i], clip[(i + 1) % m]);
+        cur = clip_linear(&cur, |q| cross(sub(b, a), sub(q, a)));
+    }
+    if cur.len() < 3 { Vec::new() } else { cur }
+}
+
 /// Shoelace signed area, positive when counter-clockwise.
 pub fn signed_area(ring: &[P2]) -> f64 {
     let n = ring.len();
@@ -123,23 +237,7 @@ pub fn contains(region: &[Ring], p: P2) -> bool {
 }
 
 pub fn bbox(region: &[Ring]) -> Option<[f64; 4]> {
-    let mut b = [
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ];
-    let mut any = false;
-    for r in region {
-        for p in r {
-            any = true;
-            b[0] = b[0].min(p[0]);
-            b[1] = b[1].min(p[1]);
-            b[2] = b[2].max(p[0]);
-            b[3] = b[3].max(p[1]);
-        }
-    }
-    any.then_some(b)
+    bbox_of_pts(region.iter().flatten().copied())
 }
 
 /// Closest point on segment `ab` to `p`, with its parameter in `[0, 1]`.
@@ -295,16 +393,28 @@ fn meets_pixel(a: IP, b: IP, h: IP) -> bool {
     if a2[1].max(b2[1]) < cy - 1 || a2[1].min(b2[1]) > cy + 1 {
         return false;
     }
-    let s: Vec<i128> = [
+    let s = [
         [cx - 1, cy - 1],
         [cx + 1, cy - 1],
         [cx + 1, cy + 1],
         [cx - 1, cy + 1],
     ]
-    .iter()
-    .map(|&c| orient(a2, b2, c).signum())
-    .collect();
+    .map(|c| orient(a2, b2, c).signum());
     !(s.iter().all(|&v| v > 0) || s.iter().all(|&v| v < 0))
+}
+
+fn push_split_chain(out: &mut Vec<Edge>, e: Edge, via: impl IntoIterator<Item = IP>) {
+    let mut prev = e.a;
+    for p in via.into_iter().chain(std::iter::once(e.b)) {
+        if p != prev {
+            out.push(Edge {
+                a: prev,
+                b: p,
+                group: e.group,
+            });
+            prev = p;
+        }
+    }
 }
 
 /// Snap rounding (Hobby): every vertex and every rounded crossing is a hot pixel,
@@ -361,17 +471,7 @@ fn split_edges(edges: Vec<Edge>) -> Vec<Edge> {
             }
         }
         via.sort_unstable();
-        let mut prev = e.a;
-        for (_, p) in via.into_iter().chain(std::iter::once((0, e.b))) {
-            if p != prev {
-                out.push(Edge {
-                    a: prev,
-                    b: p,
-                    group: e.group,
-                });
-                prev = p;
-            }
-        }
+        push_split_chain(&mut out, *e, via.into_iter().map(|(_, p)| p));
     }
     // Exact splits at lattice points lying inside other edges (no rounding).
     for _round in 0..64 {
@@ -400,17 +500,7 @@ fn split_edges(edges: Vec<Edge>) -> Vec<Edge> {
             let d = [i128::from(e.b[0] - e.a[0]), i128::from(e.b[1] - e.a[1])];
             s.sort_by_key(|p| i128::from(p[0] - e.a[0]) * d[0] + i128::from(p[1] - e.a[1]) * d[1]);
             s.dedup();
-            let mut prev = e.a;
-            for &p in s.iter().chain(std::iter::once(&e.b)) {
-                if p != prev {
-                    next.push(Edge {
-                        a: prev,
-                        b: p,
-                        group: e.group,
-                    });
-                    prev = p;
-                }
-            }
+            push_split_chain(&mut next, *e, s.iter().copied());
         }
         out = next;
     }
@@ -528,8 +618,7 @@ pub fn boolean(a: &[Ring], b: &[Ring], op: BoolOp, fill: FillRule) -> Region {
 
 /// Directed boundary sub-edges of the boolean result (filled side on the left).
 fn classify(a: &[Ring], b: &[Ring], op: BoolOp, fill: FillRule) -> Option<(Frame, Vec<(IP, IP)>)> {
-    let all: Vec<Ring> = a.iter().chain(b.iter()).cloned().collect();
-    let bb = bbox(&all)?;
+    let bb = bbox_of_pts(a.iter().chain(b).flatten().copied())?;
     let frame = Frame::new(bb);
     let mut edges = Vec::new();
     snap_edges(&frame, a, 0, &mut edges);
@@ -845,6 +934,30 @@ fn rotate(v: P2, a: f64) -> P2 {
     [c * v[0] - s * v[1], s * v[0] + c * v[1]]
 }
 
+/// Circumscribed fan of `m` directions from `ua` (distance `da`) to `ub`
+/// (distance `db`). With `clamp_mitre`, each point stays inside both offset
+/// half-planes so it never reaches past the mitre.
+fn arc_fan(ua: P2, ub: P2, da: f64, db: f64, m: usize, clamp_mitre: bool) -> Vec<P2> {
+    let phi = cross(ua, ub).atan2(dot(ua, ub));
+    let c = (0.5 * phi / m as f64).cos();
+    (0..m)
+        .map(|i| {
+            let f = (i as f64 + 0.5) / m as f64;
+            let u = rotate(ua, phi * f);
+            let mut r = (da + (db - da) * f) / c;
+            if clamp_mitre {
+                for (n, d) in [(ua, da), (ub, db)] {
+                    let k = dot(u, n);
+                    if k > 1e-12 {
+                        r = r.min(d / k);
+                    }
+                }
+            }
+            scale(u, r)
+        })
+        .collect()
+}
+
 /// Join fan between offset directions `ua` (distance `da`) and `ub` (distance `db`),
 /// relative to the corner and excluding the two tangent points: circumscribed arc
 /// pieces of at most `step` radians (round) or one bevel at the bisector (square,
@@ -855,15 +968,7 @@ fn join_points(ua: P2, ub: P2, da: f64, db: f64, join: Join, step: f64) -> Vec<P
         Join::Round => ((phi.abs() / step).ceil() as usize).max(1),
         Join::Mitre | Join::Square => 2,
     };
-    let half = 0.5 * phi / m as f64;
-    let c = half.cos();
-    (0..m)
-        .map(|i| {
-            let f = (i as f64 + 0.5) / m as f64;
-            let r = (da + (db - da) * f) / c;
-            scale(rotate(ua, phi * f), r)
-        })
-        .collect()
+    arc_fan(ua, ub, da, db, m, false)
 }
 
 const NIL: usize = usize::MAX;
@@ -1521,22 +1626,12 @@ fn sweep_pieces(region: &[Ring], dists: &[Vec<f64>], outward: bool, step: f64) -
             let p = ring[j];
             let phi = cross(ua, ub).atan2(dot(ua, ub));
             let m = ((phi.abs() / step).ceil() as usize).max(1);
-            let c = (0.5 * phi / m as f64).cos();
-            // Radius blends from one distance to the other, kept inside both offset
-            // half-planes so the piece never reaches past the mitre.
             let mut piece = vec![p, add(p, scale(ua, da))];
-            piece.extend((0..m).map(|i| {
-                let f = (i as f64 + 0.5) / m as f64;
-                let u = rotate(ua, phi * f);
-                let mut r = (da + (db - da) * f) / c;
-                for (n, d) in [(ua, da), (ub, db)] {
-                    let k = dot(u, n);
-                    if k > 1e-12 {
-                        r = r.min(d / k);
-                    }
-                }
-                add(p, scale(u, r))
-            }));
+            piece.extend(
+                arc_fan(ua, ub, da, db, m, true)
+                    .into_iter()
+                    .map(|q| add(p, q)),
+            );
             piece.push(add(p, scale(ub, db)));
             pieces.push(ccw(piece));
         }
@@ -1578,9 +1673,8 @@ pub fn offset_region(
         let mut pts: Vec<P2> = ring.iter().map(|p| sub(*p, ctr)).collect();
         let mut ds = d.clone();
         if outward {
-            // Reversing the vertices maps edge i to edge n - 2 - i (mod n).
             pts.reverse();
-            ds = (0..n).map(|i| d[(2 * n - 2 - i) % n]).collect();
+            reverse_ring_edges(&mut ds);
         }
         let (pts, ds) = clean_chain(&pts, &ds, w.tol, true);
         let n = pts.len();
@@ -1812,7 +1906,7 @@ pub fn simplify_dp(pts: &[P2], tol: f64, closed: bool) -> Vec<P2> {
 
 /// Parameters `(t, u)` where the lines through `a -> b` and `c -> d` meet, or
 /// `None` when the segments are parallel.
-fn line_hit(a: P2, b: P2, c: P2, d: P2) -> Option<(f64, f64)> {
+pub(crate) fn line_hit(a: P2, b: P2, c: P2, d: P2) -> Option<(f64, f64)> {
     let (ab, cd, ca) = (sub(b, a), sub(d, c), sub(c, a));
     let den = cross(ab, cd);
     if den.abs() <= 1e-12 * norm(ab) * norm(cd) {
@@ -1832,9 +1926,7 @@ pub fn clip_open(path: &[P2], region: &[Ring], keep_inside: bool) -> Vec<Vec<P2>
             p.push(q);
         }
     }
-    let mut all = p.clone();
-    all.extend(region.iter().flatten());
-    let Some(b) = bbox(&[all]) else {
+    let Some(b) = bbox_of_pts(p.iter().copied().chain(region.iter().flatten().copied())) else {
         return Vec::new();
     };
     if p.len() < 2 {
@@ -2066,42 +2158,16 @@ pub fn snap_bench(z: f64, z0: f64, h: f64) -> i64 {
 /// Area of `region` inside the box `[x0, x1] x [y0, y1]` (Sutherland-Hodgman per
 /// ring; signed ring areas sum, so holes subtract).
 pub fn box_overlap_area(region: &[Ring], x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
-    let mut total = 0.0;
-    for ring in region {
-        let mut poly = ring.clone();
-        for (axis, bound, keep_le) in [(0, x0, false), (0, x1, true), (1, y0, false), (1, y1, true)]
-        {
-            if poly.is_empty() {
-                break;
-            }
-            let inside = |p: &P2| {
-                if keep_le {
-                    p[axis] <= bound
-                } else {
-                    p[axis] >= bound
-                }
-            };
-            let n = poly.len();
-            let mut next = Vec::with_capacity(n + 4);
-            for i in 0..n {
-                let a = poly[i];
-                let b = poly[(i + 1) % n];
-                let (ia, ib) = (inside(&a), inside(&b));
-                if ia {
-                    next.push(a);
-                }
-                if ia != ib {
-                    let t = (bound - a[axis]) / (b[axis] - a[axis]);
-                    let mut p = add(a, scale(sub(b, a), t));
-                    p[axis] = bound;
-                    next.push(p);
-                }
-            }
-            poly = next;
-        }
-        total += signed_area(&poly);
-    }
-    total
+    region
+        .iter()
+        .map(|ring| {
+            let poly = clip_linear(ring, |p| p[0] - x0);
+            let poly = clip_linear(&poly, |p| x1 - p[0]);
+            let poly = clip_linear(&poly, |p| p[1] - y0);
+            let poly = clip_linear(&poly, |p| y1 - p[1]);
+            signed_area(&poly)
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -2189,19 +2255,7 @@ mod tests {
             let l = norm(t);
             let m = [-t[1] / l, t[0] / l];
             let c = dot(m, a) + d;
-            let f = |p: P2| dot(m, p) - c;
-            let mut out = Vec::new();
-            for i in 0..poly.len() {
-                let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
-                let (fp, fq) = (f(p), f(q));
-                if fp >= 0.0 {
-                    out.push(p);
-                }
-                if (fp >= 0.0) != (fq >= 0.0) {
-                    out.push(add(p, scale(sub(q, p), fp / (fp - fq))));
-                }
-            }
-            poly = out;
+            poly = clip_linear(&poly, |p| dot(m, p) - c);
         }
         poly
     }

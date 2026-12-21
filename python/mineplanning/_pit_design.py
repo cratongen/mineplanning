@@ -13,14 +13,39 @@ from mineplanning._protocol import (
     Mesh,
     Polylines,
     Table,
+    _check_int,
+    _check_types,
     _economics_inputs,
+    _require_metres,
     codes,
     column,
+    evaluate_economics,
     read_model,
 )
 from mineplanning.errors import InvalidInput
 
 _QUANTITIES = ("tonnes", "ore_tonnes", "waste_tonnes", "contained_metal", "value")
+
+
+def _valuation_quantities(bv: _ext.BlockValuation) -> dict[str, np.ndarray]:
+    tonnes = np.asarray(bv.tonnes)
+    ore = np.asarray(bv.ore_tonnes)
+    return {
+        "tonnes": tonnes,
+        "ore_tonnes": ore,
+        "waste_tonnes": tonnes - ore,
+        "contained_metal": np.asarray(bv.contained_metal),
+        "value": np.asarray(bv.value),
+    }
+
+
+def _decode_topography(raw: Mapping[str, Any] | None) -> tuple[np.ndarray, np.ndarray] | None:
+    if raw is None:
+        return None
+    return (
+        np.asarray(raw["vertices"], dtype=np.float64),
+        np.asarray(raw["triangles"], dtype=np.int64),
+    )
 
 
 def _shell_mask(m: Any, shell: Any) -> np.ndarray:
@@ -296,14 +321,8 @@ class DesignedPit:
         return Mesh(np.asarray(d["coords"]), np.asarray(d["triangles"]), length_unit="m")
 
     def _topography_mesh(self) -> Mesh | None:
-        t = json.loads(self._core.recipe.to_json())["params"].get("topography")
-        if t is None:
-            return None
-        return Mesh(
-            np.asarray(t["vertices"], dtype=np.float64),
-            np.asarray(t["triangles"], dtype=np.int64),
-            length_unit="m",
-        )
+        topo = _decode_topography(json.loads(self._core.recipe.to_json())["params"].get("topography"))
+        return None if topo is None else Mesh(topo[0], topo[1], length_unit="m")
 
     def sector_osa(self, azimuths_deg: Sequence[float] = (0.0, 90.0, 180.0, 270.0)) -> Table:
         """Achieved overall slope angle on rays from the floor centroid.
@@ -420,7 +439,7 @@ class DesignedPit:
                 raise InvalidInput(
                     f"the design covers {len(self._core.fractions)} blocks; the model has {m.n}"
                 )
-            bv = _ext_eval(model, econ, density, grades, revenue_factor)
+            bv = evaluate_economics(model, econ, density, grades, revenue_factor=revenue_factor)
             shell = inp["shell"]
             item, bench, height, design, no_ramp = self._core.bench_shares(inp["grid"])
         weights = {
@@ -428,15 +447,7 @@ class DesignedPit:
             "no_ramp": height * no_ramp,
             "design": height * design,
         }
-        tonnes = np.asarray(bv.tonnes)
-        ore = np.asarray(bv.ore_tonnes)
-        per = {
-            "tonnes": tonnes,
-            "ore_tonnes": ore,
-            "waste_tonnes": tonnes - ore,
-            "contained_metal": np.asarray(bv.contained_metal),
-            "value": np.asarray(bv.value),
-        }
+        per = _valuation_quantities(bv)
         held = (weights["shell"] > 0) | (weights["design"] > 0) | (weights["no_ramp"] > 0)
         benches = np.unique(bench[held])
         pos = np.searchsorted(benches, bench[held])
@@ -489,11 +500,17 @@ class DesignedPit:
         """
         return self._core.ramp_slice_volumes()
 
-    def _rebuild(self, pins: list[Any], overrides: list[Any]) -> DesignedPit:
+    def _rebuild(self, *, pin: Any = None, override: Any = None) -> DesignedPit:
         if self._inputs is None:
             raise InvalidInput(
                 "this design was loaded from JSON without its inputs; rebuild it with replay_pit_design"
             )
+        pins = [*self._inputs["pins"], pin] if pin is not None else list(self._inputs["pins"])
+        overrides = (
+            [*self._inputs["overrides"], override]
+            if override is not None
+            else list(self._inputs["overrides"])
+        )
         inp = dict(self._inputs, pins=pins, overrides=overrides)
         return DesignedPit(_run(inp, anchors=self.recipe.ramp_anchors_rad), inp)
 
@@ -526,7 +543,7 @@ class DesignedPit:
             if not np.allclose(c[:, 2], z, rtol=0, atol=1e-6):
                 raise InvalidInput(f"pinned z must equal the {kind} elevation {z} of bench {bench}")
         pin = (int(bench), kind, idx, [(float(x), float(y)) for x, y in c[:, :2]])
-        return self._rebuild([*self._inputs["pins"], pin] if self._inputs else [], self._ov())
+        return self._rebuild(pin=pin)
 
     def with_segment_override(
         self,
@@ -544,10 +561,7 @@ class DesignedPit:
         if face_angle_deg is None and berm_width_m is None:
             raise InvalidInput("give face_angle_deg or berm_width_m")
         ov = (int(bench), int(segment), face_angle_deg, berm_width_m)
-        return self._rebuild(list(self._inputs["pins"]) if self._inputs else [], [*self._ov(), ov])
-
-    def _ov(self) -> list[Any]:
-        return list(self._inputs["overrides"]) if self._inputs else []
+        return self._rebuild(override=ov)
 
     def to_json(self) -> str:
         """Strings, ramp, sections, fractions, validation, and recipe (not the block model)."""
@@ -571,12 +585,6 @@ class DesignedPit:
             f"DesignedPit({self.n_benches} benches, floor {self.floor_elevation_m} m, "
             f"{len(self.ramp)} ramp stations, {errors} validation errors)"
         )
-
-
-def _ext_eval(model: Any, econ: Any, density: Any, grades: Any, revenue_factor: Any) -> Any:
-    from mineplanning._protocol import evaluate_economics
-
-    return evaluate_economics(model, econ, density, grades, revenue_factor=revenue_factor)
 
 
 def _strings_polylines(strings: Sequence[_ext.BenchString]) -> Polylines:
@@ -615,11 +623,9 @@ def _run(inp: dict[str, Any], anchors: Sequence[float] | None) -> Any:
 
 
 def _design_inputs(model: Any, slopes: Any, domain: Any, caller: str) -> tuple[Any, Any, np.ndarray]:
-    if not isinstance(slopes, _ext.SlopeSectorTable):
-        raise InvalidInput(f"slopes must be a SlopeSectorTable; got {type(slopes).__name__}")
+    _check_types(("slopes", slopes, _ext.SlopeSectorTable))
     m = read_model(model)
-    if m.length_unit not in (None, "m"):
-        raise InvalidInput(f"{caller} needs lengths in metres; the model's length_unit is {m.length_unit!r}")
+    _require_metres(m, caller)
     if any(r != 0.0 for r in m.grid[3]):
         raise InvalidInput(f"{caller} needs an unrotated block model")
     return m, m.grid, codes(column(m, domain, "domain"), "domain")
@@ -759,8 +765,7 @@ def replay_pit_design(
     DesignedPit
         A design whose edit methods and :meth:`DesignedPit.reconcile` work.
     """
-    if not isinstance(recipe, _ext.DesignRecipe):
-        raise InvalidInput(f"recipe must be a DesignRecipe; got {type(recipe).__name__}")
+    _check_types(("recipe", recipe, _ext.DesignRecipe))
     m, grid, dom = _design_inputs(model, slopes, domain, "replay_pit_design")
     core = _ext._replay_pit_design(recipe, grid, dom, slopes)
     r = json.loads(recipe.to_json())
@@ -780,12 +785,7 @@ def replay_pit_design(
         "overrides": [
             (o["bench"], o["segment"], o["face_angle_deg"], o["berm_width_m"]) for o in r["overrides"]
         ],
-        "topography": None
-        if p.get("topography") is None
-        else (
-            np.asarray(p["topography"]["vertices"], dtype=np.float64),
-            np.asarray(p["topography"]["triangles"], dtype=np.int64),
-        ),
+        "topography": _decode_topography(p.get("topography")),
     }
     return DesignedPit(core, inp)
 
@@ -867,16 +867,13 @@ def design_dump(
     angles = (
         [float(repose_angle_deg)] if np.ndim(repose_angle_deg) == 0 else [float(a) for a in repose_angle_deg]
     )  # type: ignore[union-attr]
-    if max_lifts is not None and (
-        isinstance(max_lifts, bool) or int(max_lifts) != max_lifts or max_lifts < 1
-    ):
-        raise InvalidInput(f"max_lifts must be a positive integer; got {max_lifts!r}")
+    lifts = None if max_lifts is None else _check_int(max_lifts, "max_lifts", min_val=1)
     return _ext._design_dump(
         t,
         angles,
         float(lift_height_m),
         float(berm_setback_m),
-        None if max_lifts is None else int(max_lifts),
+        lifts,
         None if target_elevation_m is None else float(target_elevation_m),
         None if target_volume_m3 is None else float(target_volume_m3),
         float(arc_step_deg),
@@ -928,16 +925,8 @@ def pit_panels(
             raise InvalidInput(f"designs[{i}] is not a DesignedPit")
         if len(d.block_fractions) != m.n:
             raise InvalidInput(f"designs[{i}] covers {len(d.block_fractions)} blocks; the model has {m.n}")
-    bv = _ext_eval(model, econ, density, grades, revenue_factor)
-    tonnes = np.asarray(bv.tonnes)
-    ore = np.asarray(bv.ore_tonnes)
-    per = {
-        "tonnes": tonnes,
-        "ore_tonnes": ore,
-        "waste_tonnes": tonnes - ore,
-        "contained_metal": np.asarray(bv.contained_metal),
-        "value": np.asarray(bv.value),
-    }
+    bv = evaluate_economics(model, econ, density, grades, revenue_factor=revenue_factor)
+    per = _valuation_quantities(bv)
     layer = _layer_of_block(m.grid, m.n)
     z0, dz = float(m.grid[0][2]), float(m.grid[1][2])
     done = np.zeros(m.n)

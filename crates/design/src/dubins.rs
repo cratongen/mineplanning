@@ -9,6 +9,8 @@ use std::f64::consts::{PI, TAU};
 use mineplanning_core::MineplanningError;
 use serde::{Deserialize, Serialize};
 
+use crate::util::{bisect, check_scalars, invalid};
+
 /// Kind of one centreline segment: left arc, straight, or right arc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Turn {
@@ -133,21 +135,15 @@ pub fn azimuth_of(psi: f64) -> f64 {
 /// State after `s` plan metres along `seg` from `(x, y, z, psi)`.
 pub fn advance(p: [f64; 3], psi: f64, seg: &Segment, s: f64) -> ([f64; 3], f64) {
     let z = p[2] + seg.gradient * s;
-    match seg.turn {
-        Turn::S => ([p[0] + s * psi.cos(), p[1] + s * psi.sin(), z], psi),
-        Turn::L => {
-            let r = seg.radius;
-            let (cx, cy) = (p[0] - r * psi.sin(), p[1] + r * psi.cos());
-            let q = psi + s / r;
-            ([cx + r * q.sin(), cy - r * q.cos(), z], q)
-        }
-        Turn::R => {
-            let r = seg.radius;
-            let (cx, cy) = (p[0] + r * psi.sin(), p[1] - r * psi.cos());
-            let q = psi - s / r;
-            ([cx - r * q.sin(), cy + r * q.cos(), z], q)
-        }
-    }
+    let dir = match seg.turn {
+        Turn::S => return ([p[0] + s * psi.cos(), p[1] + s * psi.sin(), z], psi),
+        Turn::L => 1.0,
+        Turn::R => -1.0,
+    };
+    let r = seg.radius;
+    let (cx, cy) = (p[0] - dir * r * psi.sin(), p[1] + dir * r * psi.cos());
+    let q = psi + dir * s / r;
+    ([cx + dir * r * q.sin(), cy - dir * r * q.cos(), z], q)
 }
 
 impl Centreline {
@@ -395,34 +391,20 @@ pub struct GradeOptions {
 
 impl GradeOptions {
     pub fn validate(&self) -> Result<(), MineplanningError> {
-        let bad = |m: String| Err(MineplanningError::InvalidInput(m));
-        if !(self.min_radius.is_finite() && self.min_radius > 0.0) {
-            return bad(format!(
-                "min_radius_m must be finite and > 0; got {}",
-                self.min_radius
-            ));
-        }
-        if !(self.max_gradient.is_finite() && self.max_gradient > 0.0) {
-            return bad(format!(
-                "max_gradient must be finite and > 0; got {}",
-                self.max_gradient
-            ));
-        }
-        if !(self.tunnel_width.is_finite() && self.tunnel_width >= 0.0) {
-            return bad(format!(
-                "tunnel_width_m must be finite and >= 0; got {}",
-                self.tunnel_width
-            ));
-        }
+        check_scalars(&[
+            ("min_radius_m", self.min_radius, true),
+            ("max_gradient", self.max_gradient, true),
+            ("tunnel_width_m", self.tunnel_width, false),
+        ])?;
         if !(0.5 * self.tunnel_width < self.min_radius) {
-            return bad(format!(
+            return Err(invalid(format!(
                 "tunnel_width_m / 2 = {} must be below min_radius_m = {}: the inside wall needs a positive radius",
                 0.5 * self.tunnel_width,
                 self.min_radius
-            ));
+            )));
         }
         if self.loop_turn == Some(Turn::S) {
-            return bad("loop_turn must be L or R".into());
+            return Err(invalid("loop_turn must be L or R"));
         }
         Ok(())
     }
@@ -458,7 +440,7 @@ fn check_pose(name: &str, pose: [f64; 4]) -> Result<(), MineplanningError> {
     if pose.iter().all(|v| v.is_finite()) {
         Ok(())
     } else {
-        Err(MineplanningError::InvalidInput(format!(
+        Err(invalid(format!(
             "{name} must hold four finite numbers (x, y, z, azimuth_deg); got {pose:?}"
         )))
     }
@@ -597,15 +579,7 @@ fn medium_detour(
                 let hi = TAU * m as f64 / n as f64;
                 let f_hi = eval(hi).0;
                 if f_lo <= 0.0 && f_hi >= 0.0 {
-                    let (mut a, mut b) = (lo, hi);
-                    for _ in 0..60 {
-                        let mid = 0.5 * (a + b);
-                        if eval(mid).0 <= 0.0 {
-                            a = mid;
-                        } else {
-                            b = mid;
-                        }
-                    }
+                    let (a, b) = bisect(lo, hi, 60, 0.0, |mid| eval(mid).0 > 0.0);
                     let (fa, wa) = eval(a);
                     let (fb, wb) = eval(b);
                     let (phi, f, w) = if fa.abs() <= fb.abs() {

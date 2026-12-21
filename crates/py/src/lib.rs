@@ -3,7 +3,10 @@ use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
+#[macro_use]
+mod macros;
 mod access;
+mod convert;
 mod design;
 mod economics;
 mod pit;
@@ -91,20 +94,11 @@ pub(crate) type SubArgs<'py> = (
 
 pub(crate) fn subblocks(grid: &BlockGrid, args: SubArgs) -> PyResult<SubBlocks> {
     let (parent, lo, hi) = args;
-    let corners = |a: &PyReadonlyArray2<f64>, what: &str| -> PyResult<Vec<[f64; 3]>> {
-        if a.as_array().ncols() != 3 {
-            return Err(invalid(format!("sub-block {what} must have shape (N, 3)")));
-        }
-        Ok(a.as_slice()?
-            .chunks_exact(3)
-            .map(|c| [c[0], c[1], c[2]])
-            .collect())
-    };
     SubBlocks::new(
         grid,
         parent.as_slice()?.to_vec(),
-        corners(&lo, "lo")?,
-        corners(&hi, "hi")?,
+        convert::read_pts_3d(&lo, "sub-block lo")?,
+        convert::read_pts_3d(&hi, "sub-block hi")?,
     )
     .map_err(to_py)
 }

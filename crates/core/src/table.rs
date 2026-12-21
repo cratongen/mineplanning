@@ -33,6 +33,40 @@ pub struct Column {
     pub values: ColumnValues,
 }
 
+impl Column {
+    pub fn f64(name: impl Into<String>, unit: Option<&str>, values: Vec<f64>) -> Self {
+        Self {
+            name: name.into(),
+            unit: unit.map(Into::into),
+            values: ColumnValues::F64(values),
+        }
+    }
+
+    pub fn i32(name: impl Into<String>, values: Vec<i32>) -> Self {
+        Self {
+            name: name.into(),
+            unit: None,
+            values: ColumnValues::I32(values),
+        }
+    }
+
+    pub fn i64(name: impl Into<String>, values: Vec<i64>) -> Self {
+        Self {
+            name: name.into(),
+            unit: None,
+            values: ColumnValues::I64(values),
+        }
+    }
+
+    pub fn bool(name: impl Into<String>, values: Vec<bool>) -> Self {
+        Self {
+            name: name.into(),
+            unit: None,
+            values: ColumnValues::Bool(values),
+        }
+    }
+}
+
 /// Owned reserve table. The Python binding exposes it as kind `table`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Table {
@@ -42,6 +76,14 @@ pub struct Table {
 }
 
 impl Table {
+    pub fn new(columns: Vec<Column>) -> Self {
+        Self {
+            columns,
+            crs: None,
+            length_unit: None,
+        }
+    }
+
     pub fn rows(&self) -> usize {
         self.columns.first().map(|c| c.values.len()).unwrap_or(0)
     }

@@ -11,27 +11,14 @@
 
 use mineplanning_core::MineplanningError;
 
-fn invalid(msg: impl Into<String>) -> MineplanningError {
-    MineplanningError::InvalidInput(msg.into())
-}
+use crate::util::{check_scalars, invalid};
 
 fn check_ramp(w_eff: f64, depth: f64, gradient: f64) -> Result<(), MineplanningError> {
-    if !(w_eff.is_finite() && w_eff > 0.0) {
-        return Err(invalid(format!(
-            "w_eff_m must be finite and > 0; got {w_eff}"
-        )));
-    }
-    if !(depth.is_finite() && depth >= 0.0) {
-        return Err(invalid(format!(
-            "depth_m must be finite and >= 0; got {depth}"
-        )));
-    }
-    if !(gradient.is_finite() && gradient > 0.0) {
-        return Err(invalid(format!(
-            "gradient must be finite and > 0; got {gradient}"
-        )));
-    }
-    Ok(())
+    check_scalars(&[
+        ("w_eff_m", w_eff, true),
+        ("depth_m", depth, false),
+        ("gradient", gradient, true),
+    ])
 }
 
 /// Straight-wall closed form `W_eff D^2 / (2 g)` for a ramp that descends a straight
@@ -54,11 +41,7 @@ pub fn constant_radius_ramp_volume(
     radius: f64,
 ) -> Result<f64, MineplanningError> {
     check_ramp(w_eff, depth, gradient)?;
-    if !(radius.is_finite() && radius > 0.0) {
-        return Err(invalid(format!(
-            "radius_m must be finite and > 0; got {radius}"
-        )));
-    }
+    check_scalars(&[("radius_m", radius, true)])?;
     Ok(w_eff * depth * depth / (2.0 * gradient) * (1.0 + w_eff / (2.0 * radius)))
 }
 

@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::error::{MineplanningError, ValidationReport};
+use crate::error::{MineplanningError, ValidationReport, from_json_str, to_json_string};
 
 /// How wall azimuth is turned into an inter-ramp angle between sector knots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,56 +49,34 @@ pub struct SlopeSectorRow {
     pub ramp_allowance_deg: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct StoredRow {
-    domain: i32,
-    azimuth_deg: f64,
-    face_angle_deg: f64,
-    bench_height_m: f64,
-    berm_width_m: f64,
-    min_berm_width_m: f64,
-    inter_ramp_deg: f64,
-    ramp_allowance_deg: Option<f64>,
-}
-
 /// Domain-by-azimuth slope table. Rows for one domain share a bench height.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SlopeSectorTable {
     interp: AzimuthInterp,
-    rows: Vec<StoredRow>,
+    rows: Vec<SlopeSectorRow>,
 }
 
 impl SlopeSectorTable {
     pub fn new(
-        rows: Vec<SlopeSectorRow>,
+        mut rows: Vec<SlopeSectorRow>,
         interp: AzimuthInterp,
     ) -> Result<Self, MineplanningError> {
         validate(&rows, interp).into_result()?;
-        let mut stored = Vec::with_capacity(rows.len());
-        for row in rows {
-            let beta = row.inter_ramp_deg.unwrap_or_else(|| {
-                bench_angle_deg(row.face_angle_deg, row.bench_height_m, row.berm_width_m)
-            });
-            stored.push(StoredRow {
-                domain: row.domain,
-                azimuth_deg: row.azimuth_deg,
-                face_angle_deg: row.face_angle_deg,
-                bench_height_m: row.bench_height_m,
-                berm_width_m: row.berm_width_m,
-                min_berm_width_m: row.min_berm_width_m,
-                inter_ramp_deg: beta,
-                ramp_allowance_deg: row.ramp_allowance_deg,
-            });
+        for row in &mut rows {
+            if row.inter_ramp_deg.is_none() {
+                row.inter_ramp_deg = Some(bench_angle_deg(
+                    row.face_angle_deg,
+                    row.bench_height_m,
+                    row.berm_width_m,
+                ));
+            }
         }
-        stored.sort_by(|a, b| {
+        rows.sort_by(|a, b| {
             a.domain
                 .cmp(&b.domain)
                 .then(a.azimuth_deg.total_cmp(&b.azimuth_deg))
         });
-        Ok(Self {
-            interp,
-            rows: stored,
-        })
+        Ok(Self { interp, rows })
     }
 
     pub fn validate(rows: &[SlopeSectorRow], interp: AzimuthInterp) -> ValidationReport {
@@ -108,19 +88,7 @@ impl SlopeSectorTable {
     }
 
     pub fn rows(&self) -> Vec<SlopeSectorRow> {
-        self.rows
-            .iter()
-            .map(|r| SlopeSectorRow {
-                domain: r.domain,
-                azimuth_deg: r.azimuth_deg,
-                face_angle_deg: r.face_angle_deg,
-                bench_height_m: r.bench_height_m,
-                berm_width_m: r.berm_width_m,
-                min_berm_width_m: r.min_berm_width_m,
-                inter_ramp_deg: Some(r.inter_ramp_deg),
-                ramp_allowance_deg: r.ramp_allowance_deg,
-            })
-            .collect()
+        self.rows.clone()
     }
 
     pub fn is_constant_angle(
@@ -136,28 +104,12 @@ impl SlopeSectorTable {
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let raw: Self = serde_json::from_str(text).map_err(|e| {
-            MineplanningError::InvalidInput(format!("not a SlopeSectorTable JSON: {e}"))
-        })?;
-        let inputs = raw
-            .rows
-            .iter()
-            .map(|r| SlopeSectorRow {
-                domain: r.domain,
-                azimuth_deg: r.azimuth_deg,
-                face_angle_deg: r.face_angle_deg,
-                bench_height_m: r.bench_height_m,
-                berm_width_m: r.berm_width_m,
-                min_berm_width_m: r.min_berm_width_m,
-                inter_ramp_deg: Some(r.inter_ramp_deg),
-                ramp_allowance_deg: r.ramp_allowance_deg,
-            })
-            .collect();
-        Self::new(inputs, raw.interp)
+        let raw: Self = from_json_str(text, "SlopeSectorTable")?;
+        Self::new(raw.rows, raw.interp)
     }
 
     pub fn has_domain(&self, domain: i32) -> bool {
@@ -178,12 +130,7 @@ impl SlopeSectorTable {
         wall_azimuth_deg: f64,
         use_ramp_allowance: bool,
     ) -> Result<f64, MineplanningError> {
-        if !wall_azimuth_deg.is_finite() {
-            return Err(MineplanningError::InvalidInput(
-                "wall azimuth is not finite".into(),
-            ));
-        }
-        let rows = self.domain_rows(domain)?;
+        let rows = self.domain_rows_for_azimuth(domain, wall_azimuth_deg)?;
         Ok(interpolate(
             rows,
             self.interp,
@@ -202,28 +149,19 @@ impl SlopeSectorTable {
         domain: i32,
         wall_azimuth_deg: f64,
     ) -> Result<(f64, f64, f64, bool), MineplanningError> {
-        if !wall_azimuth_deg.is_finite() {
-            return Err(MineplanningError::InvalidInput(
-                "wall azimuth is not finite".into(),
-            ));
-        }
-        let rows = self.domain_rows(domain)?;
+        let rows = self.domain_rows_for_azimuth(domain, wall_azimuth_deg)?;
         let (k, _, _) = bracket(rows, wall_azimuth_deg);
         let row = &rows[k];
         let beta = interpolate(rows, self.interp, wall_azimuth_deg, false);
-        let alpha = row.face_angle_deg.to_radians();
-        let beta_r = beta.to_radians();
-        let berm = row.bench_height_m * (1.0 / beta_r.tan() - 1.0 / alpha.tan());
-        if berm < row.min_berm_width_m {
-            Ok((
-                row.face_angle_deg,
-                row.bench_height_m,
-                row.min_berm_width_m,
-                true,
-            ))
-        } else {
-            Ok((row.face_angle_deg, row.bench_height_m, berm, false))
-        }
+        let berm = row.bench_height_m
+            * (1.0 / beta.to_radians().tan() - 1.0 / row.face_angle_deg.to_radians().tan());
+        let clamped = berm < row.min_berm_width_m;
+        Ok((
+            row.face_angle_deg,
+            row.bench_height_m,
+            if clamped { row.min_berm_width_m } else { berm },
+            clamped,
+        ))
     }
 
     /// Minimum berm width of the sector that contains the azimuth (stepped).
@@ -232,17 +170,25 @@ impl SlopeSectorTable {
         domain: i32,
         wall_azimuth_deg: f64,
     ) -> Result<f64, MineplanningError> {
+        let rows = self.domain_rows_for_azimuth(domain, wall_azimuth_deg)?;
+        let (k, _, _) = bracket(rows, wall_azimuth_deg);
+        Ok(rows[k].min_berm_width_m)
+    }
+
+    fn domain_rows_for_azimuth(
+        &self,
+        domain: i32,
+        wall_azimuth_deg: f64,
+    ) -> Result<&[SlopeSectorRow], MineplanningError> {
         if !wall_azimuth_deg.is_finite() {
             return Err(MineplanningError::InvalidInput(
                 "wall azimuth is not finite".into(),
             ));
         }
-        let rows = self.domain_rows(domain)?;
-        let (k, _, _) = bracket(rows, wall_azimuth_deg);
-        Ok(rows[k].min_berm_width_m)
+        self.domain_rows(domain)
     }
 
-    fn domain_rows(&self, domain: i32) -> Result<&[StoredRow], MineplanningError> {
+    fn domain_rows(&self, domain: i32) -> Result<&[SlopeSectorRow], MineplanningError> {
         let start = self
             .rows
             .iter()
@@ -281,17 +227,19 @@ fn validate(rows: &[SlopeSectorRow], _interp: AzimuthInterp) -> ValidationReport
         if !row.azimuth_deg.is_finite() || !(0.0..360.0).contains(&row.azimuth_deg) {
             report.push_error(format!("{tag} azimuth must be finite and in [0, 360)"));
         }
-        if !row.face_angle_deg.is_finite()
-            || !(row.face_angle_deg > 0.0 && row.face_angle_deg < 90.0)
-        {
+        let alpha_ok =
+            row.face_angle_deg.is_finite() && row.face_angle_deg > 0.0 && row.face_angle_deg < 90.0;
+        let height_ok = row.bench_height_m.is_finite() && row.bench_height_m > 0.0;
+        let berm_ok = row.berm_width_m.is_finite() && row.berm_width_m >= 0.0;
+        if !alpha_ok {
             report.push_error(format!(
                 "{tag} face angle must be finite and in (0, 90) degrees"
             ));
         }
-        if !row.bench_height_m.is_finite() || row.bench_height_m <= 0.0 {
+        if !height_ok {
             report.push_error(format!("{tag} bench height must be finite and > 0"));
         }
-        if !row.berm_width_m.is_finite() || row.berm_width_m < 0.0 {
+        if !berm_ok {
             report.push_error(format!("{tag} berm width must be finite and >= 0"));
         }
         if !row.min_berm_width_m.is_finite()
@@ -302,14 +250,7 @@ fn validate(rows: &[SlopeSectorRow], _interp: AzimuthInterp) -> ValidationReport
                 "{tag} minimum berm width must be finite and in [0, berm width]"
             ));
         }
-        let face_ok = row.face_angle_deg.is_finite()
-            && row.face_angle_deg > 0.0
-            && row.face_angle_deg < 90.0
-            && row.bench_height_m.is_finite()
-            && row.bench_height_m > 0.0
-            && row.berm_width_m.is_finite()
-            && row.berm_width_m >= 0.0;
-        if face_ok {
+        if alpha_ok && height_ok && berm_ok {
             let beta_bench =
                 bench_angle_deg(row.face_angle_deg, row.bench_height_m, row.berm_width_m);
             let beta = row.inter_ramp_deg.unwrap_or(beta_bench);
@@ -336,13 +277,9 @@ fn validate(rows: &[SlopeSectorRow], _interp: AzimuthInterp) -> ValidationReport
         }
     }
 
-    let mut grouped: Vec<(i32, Vec<usize>)> = Vec::new();
+    let mut grouped: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
     for (i, row) in rows.iter().enumerate() {
-        if let Some((_, idxs)) = grouped.iter_mut().find(|(d, _)| *d == row.domain) {
-            idxs.push(i);
-        } else {
-            grouped.push((row.domain, vec![i]));
-        }
+        grouped.entry(row.domain).or_default().push(i);
     }
     for (domain, idxs) in grouped {
         let height = rows[idxs[0]].bench_height_m;
@@ -372,14 +309,14 @@ fn validate(rows: &[SlopeSectorRow], _interp: AzimuthInterp) -> ValidationReport
     report
 }
 
-fn knot_beta(row: &StoredRow, use_ramp_allowance: bool) -> f64 {
+fn knot_beta(row: &SlopeSectorRow, use_ramp_allowance: bool) -> f64 {
     if use_ramp_allowance && let Some(allow) = row.ramp_allowance_deg {
         return allow;
     }
-    row.inter_ramp_deg
+    row.inter_ramp_deg.expect("table populates inter_ramp_deg")
 }
 
-fn bracket(rows: &[StoredRow], azimuth_deg: f64) -> (usize, usize, f64) {
+fn bracket(rows: &[SlopeSectorRow], azimuth_deg: f64) -> (usize, usize, f64) {
     let n = rows.len();
     if n == 1 {
         return (0, 0, 0.0);
@@ -414,7 +351,12 @@ fn weight(interp: AzimuthInterp, t: f64) -> f64 {
     }
 }
 
-fn interpolate(rows: &[StoredRow], interp: AzimuthInterp, azimuth_deg: f64, use_ramp: bool) -> f64 {
+fn interpolate(
+    rows: &[SlopeSectorRow],
+    interp: AzimuthInterp,
+    azimuth_deg: f64,
+    use_ramp: bool,
+) -> f64 {
     let (k, next, t) = bracket(rows, azimuth_deg);
     let beta_k = knot_beta(&rows[k], use_ramp);
     if rows.len() == 1 {

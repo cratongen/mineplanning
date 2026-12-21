@@ -6,747 +6,398 @@ use mineplanning_solver::{
 };
 use mineplanning_stope::reserves::exact_block_fractions;
 use mineplanning_stope::{
-    BlockAttributes, ConflictGraph, CvarMethod, CvarOptions, DesignAlternatives, DesignPartInput,
-    DesignPool, DesignSelectionResult, PillarMode, PillarRules, PrecomputedFractions,
-    RealisationStopes, Realisations, Recourse, StopeSelectionResult, build_pillar_conflicts,
-    cvar_frontier_and_evaluate, merge_stope_pools, select_and_evaluate, select_and_evaluate_cvar,
-    select_and_evaluate_designs, select_and_evaluate_designs_cvar, select_and_evaluate_subblocked,
-    solve_realisation_stopes, stope_risk_profile,
+    ConflictGraph, CvarMethod, DesignAlternatives, DesignPartInput, DesignPool,
+    DesignSelectionResult, PillarMode, PillarRules, PrecomputedFractions, RealisationStopes,
+    Recourse, StopeSelectionResult, build_pillar_conflicts, cvar_frontier_and_evaluate,
+    merge_stope_pools, select_and_evaluate, select_and_evaluate_cvar, select_and_evaluate_designs,
+    select_and_evaluate_designs_cvar, select_and_evaluate_subblocked, solve_realisation_stopes,
+    stope_risk_profile,
 };
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::PyTuple;
 
-use crate::economics::PyEconomicModel;
-use crate::stope::{
-    PyStopeCandidate, PyStopeCandidatePool, PyStopeFramework, PyStopeRules, core_table_to_py,
+use crate::convert::{
+    build_block_attrs, build_realisations, make_mesh, mip_or_default, opt_slice, parse_cvar_opts,
+    table_to_py,
 };
+use crate::economics::PyEconomicModel;
+use crate::stope::{PyStopeCandidate, PyStopeCandidatePool, PyStopeFramework, PyStopeRules};
 use crate::{GridArgs, SubArgs, frozen, grid, invalid, to_py};
 
-fn pairs<'py>(py: Python<'py>, p: &[(u32, u32)]) -> PyResult<Bound<'py, PyArray2<u32>>> {
-    let flat: Vec<u32> = p.iter().flat_map(|&(a, b)| [a, b]).collect();
-    let array = PyArray1::from_vec(py, flat).reshape([p.len(), 2])?;
-    array.getattr("flags")?.setattr("writeable", false)?;
-    Ok(array)
-}
-
-/// Pillar widths between stopes.
-///
-/// `rib_pillar_m` applies on one level, `sill_pillar_m` between levels, and `substope_pillar_m`
-/// between substopes of one column. `mode` is `"pillar"` or `"fill"`; in `"fill"` mode touching
-/// stopes stay compatible.
-#[pyclass(
-    module = "mineplanning",
-    name = "PillarRules",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
-#[derive(Clone, PartialEq)]
-pub struct PyPillarRules {
-    pub(crate) inner: PillarRules,
-}
-
-/// Minimum rock widths between mined stope envelopes (core plus dilution skins).
-#[pymethods]
-impl PyPillarRules {
-    /// Parameters
-    /// ----------
-    /// mode
-    ///     `"pillar"` (open stoping: touching stopes conflict) or `"fill"` (backfilled
-    ///     stopes: touching stopes are compatible, thinner rock slivers are not).
-    /// rib_pillar_m
-    ///     Minimum distance between stopes on one level, in metres.
-    /// sill_pillar_m
-    ///     Minimum distance between stopes on different levels (sill and crown pillars).
-    /// substope_pillar_m
-    ///     Minimum distance between substopes of one stope column: candidates on different
-    ///     levels with the same strike window `[u_start_idx, u_end_idx)`. Replaces
-    ///     `sill_pillar_m` for those pairs. Default 0, so substopes of one column only
-    ///     need not to overlap (and, in `"pillar"` mode, not to touch).
+py_wrapper! {
+    /// Pillar widths between stopes.
     ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     When a width is missing or not finite, when `rib_pillar_m` or
-    ///     `sill_pillar_m` is not positive in `"pillar"` mode or negative in `"fill"`
-    ///     mode, or when `substope_pillar_m` is negative.
-    ///
-    /// Examples
-    /// --------
-    /// >>> import mineplanning as mp
-    /// >>> mp.PillarRules(mode="fill", rib_pillar_m=4.0, sill_pillar_m=5.0, substope_pillar_m=1.0)
-    /// PillarRules(mode="fill", rib_pillar_m=4, sill_pillar_m=5, substope_pillar_m=1)
-    #[new]
-    #[pyo3(signature = (*, mode = "pillar", rib_pillar_m, sill_pillar_m, substope_pillar_m = 0.0))]
-    fn new(
-        mode: &str,
-        rib_pillar_m: f64,
-        sill_pillar_m: f64,
-        substope_pillar_m: f64,
-    ) -> PyResult<Self> {
-        let mode = PillarMode::parse(mode).map_err(to_py)?;
-        PillarRules::new(mode, rib_pillar_m, sill_pillar_m, substope_pillar_m)
-            .map(|inner| Self { inner })
-            .map_err(to_py)
-    }
-
-    #[getter]
-    fn mode(&self) -> &'static str {
-        self.inner.mode.as_str()
-    }
-
-    #[getter]
-    fn rib_pillar_m(&self) -> f64 {
-        self.inner.rib_pillar_m
-    }
-
-    #[getter]
-    fn sill_pillar_m(&self) -> f64 {
-        self.inner.sill_pillar_m
-    }
-
-    #[getter]
-    fn substope_pillar_m(&self) -> f64 {
-        self.inner.substope_pillar_m
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py)
-    }
-
-    #[staticmethod]
-    fn from_json(json_str: &str) -> PyResult<Self> {
-        PillarRules::from_json(json_str)
-            .map(|inner| Self { inner })
-            .map_err(to_py)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "PillarRules(mode={:?}, rib_pillar_m={}, sill_pillar_m={}, substope_pillar_m={})",
-            self.inner.mode.as_str(),
-            self.inner.rib_pillar_m,
-            self.inner.sill_pillar_m,
-            self.inner.substope_pillar_m
-        )
-    }
+    /// `rib_pillar_m` applies on one level, `sill_pillar_m` between levels, and `substope_pillar_m`
+    /// between substopes of one column. `mode` is `"pillar"` or `"fill"`; in `"fill"` mode touching
+    /// stopes stay compatible.
+    pub struct PyPillarRules(PillarRules) as "PillarRules";
 }
 
-/// Branch-and-bound settings.
-///
-/// They hold the relative and absolute gaps, the time limit, an optional node limit, the worker
-/// threads (0 uses every core) and a seed. The result does not depend on the thread count.
-#[pyclass(
-    module = "mineplanning",
-    name = "MipSettings",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
-#[derive(Clone, PartialEq)]
-pub struct PyMipSettings {
-    pub(crate) inner: MipSettings,
-}
-
-/// Stopping rules of the branch-and-bound solver.
-#[pymethods]
-impl PyMipSettings {
-    /// Parameters
-    /// ----------
-    /// rel_gap
-    ///     Stop when `gap_abs / max(1e-12, |bound|) <= rel_gap`.
-    /// abs_gap
-    ///     Stop when `gap_abs <= abs_gap`.
-    /// time_limit_s
-    ///     Wall-clock limit in seconds; the report then says `"time_limit"`.
-    /// node_limit
-    ///     Maximum number of LP-solved nodes, None for no limit.
-    /// threads
-    ///     Worker threads for node LPs; 0 uses every available core. The search tree and
-    ///     the result do not depend on this value.
-    /// seed
-    ///     Seed of the deterministic tie-breaking among equally scored branching
-    ///     candidates and heuristic moves.
-    ///
-    /// Raises
-    /// ------
-    /// InvalidInput
-    ///     On a negative or non-finite gap or a non-positive time limit.
-    #[new]
-    #[pyo3(signature = (*, rel_gap = 1e-4, abs_gap = 1e-6, time_limit_s = 600.0, node_limit = None, threads = 0, seed = 0))]
-    fn new(
-        rel_gap: f64,
-        abs_gap: f64,
-        time_limit_s: f64,
-        node_limit: Option<u64>,
-        threads: usize,
-        seed: u64,
-    ) -> PyResult<Self> {
-        let inner = MipSettings {
-            rel_gap,
-            abs_gap,
-            time_limit_s,
-            node_limit,
-            threads,
-            seed,
-            ..MipSettings::default()
-        };
-        inner.validate().map_err(to_py)?;
-        Ok(Self { inner })
-    }
-
-    #[getter]
-    fn rel_gap(&self) -> f64 {
-        self.inner.rel_gap
-    }
-
-    #[getter]
-    fn abs_gap(&self) -> f64 {
-        self.inner.abs_gap
-    }
-
-    #[getter]
-    fn time_limit_s(&self) -> f64 {
-        self.inner.time_limit_s
-    }
-
-    #[getter]
-    fn node_limit(&self) -> Option<u64> {
-        self.inner.node_limit
-    }
-
-    #[getter]
-    fn threads(&self) -> usize {
-        self.inner.threads
-    }
-
-    #[getter]
-    fn seed(&self) -> u64 {
-        self.inner.seed
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner).map_err(invalid)
-    }
-
-    #[staticmethod]
-    fn from_json(json_str: &str) -> PyResult<Self> {
-        let inner: MipSettings = serde_json::from_str(json_str)
-            .map_err(|e| invalid(format!("not a MipSettings JSON: {e}")))?;
-        inner.validate().map_err(to_py)?;
-        Ok(Self { inner })
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "MipSettings(rel_gap={}, abs_gap={}, time_limit_s={}, node_limit={:?}, threads={}, seed={})",
-            self.inner.rel_gap,
-            self.inner.abs_gap,
-            self.inner.time_limit_s,
-            self.inner.node_limit,
-            self.inner.threads,
-            self.inner.seed
-        )
-    }
-}
-
-/// What one MIP solve reports: status, incumbent, bound, gaps, nodes explored, LP iterations
-/// and solve time.
-#[pyclass(
-    module = "mineplanning",
-    name = "MipReport",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
-#[derive(Clone, PartialEq)]
-pub struct PyMipReport {
-    pub(crate) inner: MipReport,
-}
-
-/// Incumbent, proven bound, and gap of a MIP solve.
-#[pymethods]
-impl PyMipReport {
-    /// `"optimal"`, `"time_limit"`, `"node_limit"`, `"infeasible"` or `"unbounded"`.
-    #[getter]
-    fn status(&self) -> &'static str {
-        self.inner.status.as_str()
-    }
-
-    /// Objective of the best integer solution, None when there is none.
-    #[getter]
-    fn incumbent(&self) -> Option<f64> {
-        self.inner.incumbent
-    }
-
-    /// Proven bound on the optimum (above it for a maximization).
-    #[getter]
-    fn bound(&self) -> f64 {
-        self.inner.bound
-    }
-
-    #[getter]
-    fn gap_abs(&self) -> f64 {
-        self.inner.gap_abs
-    }
-
-    #[getter]
-    fn gap_rel(&self) -> f64 {
-        self.inner.gap_rel
-    }
-
-    #[getter]
-    fn nodes_explored(&self) -> u64 {
-        self.inner.nodes_explored
-    }
-
-    /// Explored nodes left unsolved for numerical reasons. Their bounds stay in `bound`, and
-    /// the status is `"node_limit"` unless the gap closes despite them.
-    #[getter]
-    fn nodes_failed(&self) -> u64 {
-        self.inner.nodes_failed
-    }
-
-    #[getter]
-    fn lp_iterations(&self) -> u64 {
-        self.inner.lp_iterations
-    }
-
-    #[getter]
-    fn solve_time_s(&self) -> f64 {
-        self.inner.solve_time_s
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner).map_err(invalid)
-    }
-
-    #[staticmethod]
-    fn from_json(json_str: &str) -> PyResult<Self> {
-        serde_json::from_str(json_str)
-            .map(|inner| Self { inner })
-            .map_err(|e| invalid(format!("not a MipReport JSON: {e}")))
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "MipReport(status={:?}, incumbent={:?}, bound={}, gap_rel={:.3e}, nodes={})",
-            self.inner.status.as_str(),
-            self.inner.incumbent,
-            self.inner.bound,
-            self.inner.gap_rel,
-            self.inner.nodes_explored
-        )
-    }
-}
-
-/// An LP solution: status, objective, primal values `x`, row activities, row duals, reduced
-/// costs and the iteration count.
-#[pyclass(
-    module = "mineplanning",
-    name = "LpResult",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
-#[derive(Clone, PartialEq)]
-pub struct PyLpResult {
-    pub(crate) inner: LpSolution,
-}
-
-/// Solution of a linear programme.
-#[pymethods]
-impl PyLpResult {
-    /// `"optimal"`, `"infeasible"`, `"unbounded"` or `"iteration_limit"`.
-    #[getter]
-    fn status(&self) -> &'static str {
-        self.inner.status.as_str()
-    }
-
-    #[getter]
-    fn objective(&self) -> f64 {
-        self.inner.objective
-    }
-
-    #[getter]
-    fn x<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.x.clone())
-    }
-
-    #[getter]
-    fn row_activity<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.row_activity.clone())
-    }
-
-    /// Derivative of the optimal objective with respect to each row's active bound.
-    #[getter]
-    fn row_duals<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.row_duals.clone())
-    }
-
-    /// `c - A^T row_duals`.
-    #[getter]
-    fn reduced_costs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.reduced_costs.clone())
-    }
-
-    #[getter]
-    fn iterations(&self) -> u64 {
-        self.inner.iterations as u64
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner).map_err(invalid)
-    }
-
-    #[staticmethod]
-    fn from_json(json_str: &str) -> PyResult<Self> {
-        serde_json::from_str(json_str)
-            .map(|inner| Self { inner })
-            .map_err(|e| invalid(format!("not an LpResult JSON: {e}")))
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "LpResult(status={:?}, objective={}, iterations={})",
-            self.inner.status.as_str(),
-            self.inner.objective,
-            self.inner.iterations
-        )
-    }
-}
-
-/// Pillar conflicts between viable stope candidates.
-///
-/// It holds one edge per conflicting pair, the touching pairs in `"fill"` mode, a clique cover
-/// of the edges, and the number of connected components.
-#[pyclass(
-    module = "mineplanning",
-    name = "ConflictGraph",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
-#[derive(Clone, PartialEq)]
-pub struct PyConflictGraph {
-    pub(crate) inner: ConflictGraph,
-}
-
-/// Pillar conflicts between the viable candidates of a pool and their clique cover.
-#[pymethods]
-impl PyConflictGraph {
-    #[getter]
-    fn pillars(&self) -> PyPillarRules {
-        PyPillarRules {
-            inner: self.inner.pillars,
+py_methods! {
+    /// Minimum rock widths between mined stope envelopes (core plus dilution skins).
+    impl PyPillarRules {
+        getters {
+            as_str mode,
+            rib_pillar_m: f64,
+            sill_pillar_m: f64,
+            substope_pillar_m: f64,
         }
-    }
-
-    #[getter]
-    fn candidate_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
-        frozen(py, self.inner.candidate_ids.clone())
-    }
-
-    /// Conflicting id pairs, shape `(E, 2)`, smaller id first, sorted.
-    #[getter]
-    fn edges<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
-        pairs(py, &self.inner.edges)
-    }
-
-    /// Compatible pairs whose envelopes touch (`"fill"` mode), shape `(T, 2)`.
-    #[getter]
-    fn touching<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
-        pairs(py, &self.inner.touching)
-    }
-
-    /// Clique cover: every edge lies in a clique, no clique lies inside another.
-    #[getter]
-    fn cliques<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items = self
-            .inner
-            .cliques
-            .iter()
-            .map(|k| frozen(py, k.clone()))
-            .collect::<PyResult<Vec<_>>>()?;
-        PyTuple::new(py, items)
-    }
-
-    #[getter]
-    fn n_components(&self) -> usize {
-        self.inner.n_components
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py)
-    }
-
-    #[staticmethod]
-    fn from_json(json_str: &str) -> PyResult<Self> {
-        ConflictGraph::from_json(json_str)
-            .map(|inner| Self { inner })
-            .map_err(to_py)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "ConflictGraph({} candidates, {} edges, {} cliques, {} components)",
-            self.inner.candidate_ids.len(),
-            self.inner.edges.len(),
-            self.inner.cliques.len(),
-            self.inner.n_components
-        )
-    }
-}
-
-/// The stopes `select_stopes` or `select_stopes_cvar` chose.
-///
-/// It holds the selected candidates and the opened levels, the MIP reports, the candidates each
-/// selection displaced, reserve tables by stope, level and domain, and the pairs a scheduler
-/// needs (`shared_faces`, `vertical_arcs`). `to_solids` returns the stope solids.
-#[pyclass(
-    module = "mineplanning",
-    name = "StopeSelectionResult",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
-#[derive(Clone, PartialEq)]
-pub struct PyStopeSelectionResult {
-    pub(crate) inner: StopeSelectionResult,
-}
-
-/// Selected stopes, the MIP report, exact reserve tables, and scheduling relations.
-#[pymethods]
-impl PyStopeSelectionResult {
-    #[getter]
-    fn selected_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
-        frozen(py, self.inner.selection.selected_ids.clone())
-    }
-
-    /// Levels whose opening cost the selection pays.
-    #[getter]
-    fn opened_levels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i32>>> {
-        frozen(py, self.inner.selection.opened_levels.clone())
-    }
-
-    /// Summed report: incumbents and bounds add over the independent components.
-    #[getter]
-    fn report(&self) -> PyMipReport {
-        PyMipReport {
-            inner: self.inner.selection.report,
-        }
-    }
-
-    /// One report per connected component, ordered by smallest member id.
-    #[getter]
-    fn component_reports<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items: Vec<PyMipReport> = self
-            .inner
-            .selection
-            .components
-            .iter()
-            .map(|c| PyMipReport { inner: c.report })
-            .collect();
-        PyTuple::new(py, items)
-    }
-
-    /// Member ids of each component, matching `component_reports`.
-    #[getter]
-    fn components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items = self
-            .inner
-            .selection
-            .components
-            .iter()
-            .map(|c| frozen(py, c.candidate_ids.clone()))
-            .collect::<PyResult<Vec<_>>>()?;
-        PyTuple::new(py, items)
-    }
-
-    #[getter]
-    fn by_stope<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        core_table_to_py(py, self.inner.by_stope_table())
-    }
-
-    #[getter]
-    fn by_level<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        core_table_to_py(py, self.inner.by_level_table())
-    }
-
-    #[getter]
-    fn by_domain<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        core_table_to_py(py, self.inner.by_domain_table())
-    }
-
-    /// Viable candidates left out, with the winner that displaced them (-1 for a level cost).
-    #[getter]
-    fn rejections<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        core_table_to_py(py, self.inner.rejections_table())
-    }
-
-    #[getter]
-    fn shared_faces<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
-        pairs(py, &self.inner.shared_faces)
-    }
-
-    #[getter]
-    fn vertical_arcs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
-        pairs(py, &self.inner.vertical_arcs)
-    }
-
-    /// Mean net value over the realisations (CVaR selection), or the objective from candidate
-    /// values net of level opening costs (deterministic selection).
-    #[getter]
-    fn expected_value(&self) -> f64 {
-        self.inner.expected_value
-    }
-
-    /// Lower-tail CVaR of the net value at `alpha`; None for a deterministic selection.
-    #[getter]
-    fn cvar(&self) -> Option<f64> {
-        self.inner.cvar
-    }
-
-    /// Tail fraction of `cvar`; None for a deterministic selection.
-    #[getter]
-    fn alpha(&self) -> Option<f64> {
-        self.inner.alpha
-    }
-
-    /// Net value of the selection in each realisation; empty for a deterministic selection.
-    #[getter]
-    fn scenario_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.scenario_values.clone())
-    }
-
-    /// Destination rule of a blasted stope in each realisation: `"always_mill"`,
-    /// `"cutoff_waste"` or `"best_destination"`. A deterministic selection mills every stope.
-    #[getter]
-    fn recourse(&self) -> &'static str {
-        self.inner.recourse.as_str()
-    }
-
-    /// Diluted tonnes of the selection milled in each realisation; empty for a deterministic
-    /// selection. With `scenario_waste_tonnes` it adds up to the tonnes blasted.
-    #[getter]
-    fn scenario_milled_tonnes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.scenario_milled_tonnes.clone())
-    }
-
-    /// Diluted tonnes of the selection sent to waste in each realisation.
-    #[getter]
-    fn scenario_waste_tonnes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.scenario_waste_tonnes.clone())
-    }
-
-    /// Diluted metal of the stopes milled in each realisation.
-    #[getter]
-    fn scenario_milled_metal<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.scenario_milled_metal.clone())
-    }
-
-    #[getter]
-    fn precomputed_fractions(&self) -> bool {
-        self.inner.precomputed_fractions
-    }
-
-    /// `(severity, message)` findings. In `"fill"` mode an odd cycle of touching stopes has
-    /// no alternating primary and secondary pattern; an `"error"` finding names the cycle,
-    /// and `is_primary` then marks two touching stopes of that cycle alike.
-    #[getter]
-    fn findings(&self) -> Vec<(&'static str, String)> {
-        self.inner
-            .validation
-            .findings
-            .iter()
-            .map(|f| (f.severity.as_str(), f.message.clone()))
-            .collect()
-    }
-
-    /// The `StopeRules` the stopes were generated and valued with.
-    #[getter]
-    fn rules(&self) -> PyStopeRules {
-        PyStopeRules {
-            inner: self.inner.rules.clone(),
-        }
-    }
-
-    #[getter]
-    fn selected<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items: Vec<PyStopeCandidate> = self
-            .inner
-            .selected
-            .iter()
-            .map(|c| PyStopeCandidate { inner: c.clone() })
-            .collect();
-        PyTuple::new(py, items)
-    }
-
-    /// Closed meshes, kind `mesh`, of the selected stopes in id order.
-    ///
-    /// Parameters
-    /// ----------
-    /// part
-    ///     `"diluted"` (core plus skins) or `"core"`.
-    ///
-    /// Returns
-    /// -------
-    /// tuple of dict
-    ///     One outward-wound triangle mesh per selected stope. On a planar framework it is
-    ///     one closed shell. On a model-derived framework the lattice map changes at every
-    ///     section, so the mesh holds one closed shell per section, each in its own frame;
-    ///     its enclosed volume is the sum of the section volumes the reserves integrate.
-    #[pyo3(signature = (*, part = "diluted"))]
-    fn to_solids<'py>(&self, py: Python<'py>, part: &str) -> PyResult<Bound<'py, PyTuple>> {
-        let diluted = match part {
-            "diluted" => true,
-            "core" => false,
-            other => {
-                return Err(invalid(format!(
-                    "part {other:?} is not \"core\" or \"diluted\""
-                )));
+        json: core(PillarRules);
+        methods {
+            /// Parameters
+            /// ----------
+            /// mode
+            ///     `"pillar"` (open stoping: touching stopes conflict) or `"fill"` (backfilled
+            ///     stopes: touching stopes are compatible, thinner rock slivers are not).
+            /// rib_pillar_m
+            ///     Minimum distance between stopes on one level, in metres.
+            /// sill_pillar_m
+            ///     Minimum distance between stopes on different levels (sill and crown pillars).
+            /// substope_pillar_m
+            ///     Minimum distance between substopes of one stope column: candidates on different
+            ///     levels with the same strike window `[u_start_idx, u_end_idx)`. Replaces
+            ///     `sill_pillar_m` for those pairs. Default 0, so substopes of one column only
+            ///     need not to overlap (and, in `"pillar"` mode, not to touch).
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     When a width is missing or not finite, when `rib_pillar_m` or
+            ///     `sill_pillar_m` is not positive in `"pillar"` mode or negative in `"fill"`
+            ///     mode, or when `substope_pillar_m` is negative.
+            ///
+            /// Examples
+            /// --------
+            /// >>> import mineplanning as mp
+            /// >>> mp.PillarRules(mode="fill", rib_pillar_m=4.0, sill_pillar_m=5.0, substope_pillar_m=1.0)
+            /// PillarRules(mode="fill", rib_pillar_m=4, sill_pillar_m=5, substope_pillar_m=1)
+            #[new]
+            #[pyo3(signature = (*, mode = "pillar", rib_pillar_m, sill_pillar_m, substope_pillar_m = 0.0))]
+            fn new(
+                mode: &str,
+                rib_pillar_m: f64,
+                sill_pillar_m: f64,
+                substope_pillar_m: f64,
+            ) -> PyResult<Self> {
+                let mode = PillarMode::parse(mode).map_err(to_py)?;
+                PillarRules::new(mode, rib_pillar_m, sill_pillar_m, substope_pillar_m)
+                    .map(Self::from)
+                    .map_err(to_py)
             }
-        };
-        let meshes = self.inner.solids(diluted).map_err(to_py)?;
-        let cls = py.import("mineplanning._protocol")?.getattr("Mesh")?;
-        let mut out = Vec::with_capacity(meshes.len());
-        for (_, m) in meshes {
-            let nv = m.coords.len();
-            let nf = m.triangles.len();
-            let coords = PyArray1::from_vec(py, m.coords.into_iter().flatten().collect())
-                .reshape([nv, 3])?;
-            let tris = PyArray1::from_vec(py, m.triangles.into_iter().flatten().collect())
-                .reshape([nf, 3])?;
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("crs", self.inner.framework.grid.crs.clone())?;
-            kwargs.set_item("length_unit", self.inner.framework.grid.length_unit.clone())?;
-            out.push(cls.call((coords, tris), Some(&kwargs))?);
+
+            fn __repr__(&self) -> String {
+                format!(
+                    "PillarRules(mode={:?}, rib_pillar_m={}, sill_pillar_m={}, substope_pillar_m={})",
+                    self.inner.mode.as_str(),
+                    self.inner.rib_pillar_m,
+                    self.inner.sill_pillar_m,
+                    self.inner.substope_pillar_m
+                )
+            }
         }
-        PyTuple::new(py, out)
     }
+}
 
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py)
+py_wrapper! {
+    /// Branch-and-bound settings.
+    ///
+    /// They hold the relative and absolute gaps, the time limit, an optional node limit, the worker
+    /// threads (0 uses every core) and a seed. The result does not depend on the thread count.
+    pub struct PyMipSettings(MipSettings) as "MipSettings";
+}
+
+py_methods! {
+    /// Stopping rules of the branch-and-bound solver.
+    impl PyMipSettings {
+        getters {
+            rel_gap: f64,
+            abs_gap: f64,
+            time_limit_s: f64,
+            node_limit: Option<u64>,
+            threads: usize,
+            seed: u64,
+        }
+        json: serde_validate(MipSettings, "a MipSettings");
+        methods {
+            /// Parameters
+            /// ----------
+            /// rel_gap
+            ///     Stop when `gap_abs / max(1e-12, |bound|) <= rel_gap`.
+            /// abs_gap
+            ///     Stop when `gap_abs <= abs_gap`.
+            /// time_limit_s
+            ///     Wall-clock limit in seconds; the report then says `"time_limit"`.
+            /// node_limit
+            ///     Maximum number of LP-solved nodes, None for no limit.
+            /// threads
+            ///     Worker threads for node LPs; 0 uses every available core. The search tree and
+            ///     the result do not depend on this value.
+            /// seed
+            ///     Seed of the deterministic tie-breaking among equally scored branching
+            ///     candidates and heuristic moves.
+            ///
+            /// Raises
+            /// ------
+            /// InvalidInput
+            ///     On a negative or non-finite gap or a non-positive time limit.
+            #[new]
+            #[pyo3(signature = (*, rel_gap = 1e-4, abs_gap = 1e-6, time_limit_s = 600.0, node_limit = None, threads = 0, seed = 0))]
+            fn new(
+                rel_gap: f64,
+                abs_gap: f64,
+                time_limit_s: f64,
+                node_limit: Option<u64>,
+                threads: usize,
+                seed: u64,
+            ) -> PyResult<Self> {
+                let inner = MipSettings {
+                    rel_gap,
+                    abs_gap,
+                    time_limit_s,
+                    node_limit,
+                    threads,
+                    seed,
+                    ..MipSettings::default()
+                };
+                inner.validate().map_err(to_py)?;
+                Ok(Self { inner })
+            }
+
+            fn __repr__(&self) -> String {
+                format!(
+                    "MipSettings(rel_gap={}, abs_gap={}, time_limit_s={}, node_limit={:?}, threads={}, seed={})",
+                    self.inner.rel_gap,
+                    self.inner.abs_gap,
+                    self.inner.time_limit_s,
+                    self.inner.node_limit,
+                    self.inner.threads,
+                    self.inner.seed
+                )
+            }
+        }
     }
+}
 
-    #[staticmethod]
-    fn from_json(json_str: &str) -> PyResult<Self> {
-        StopeSelectionResult::from_json(json_str)
-            .map(|inner| Self { inner })
-            .map_err(to_py)
+py_wrapper! {
+    /// What one MIP solve reports: status, incumbent, bound, gaps, nodes explored, LP iterations
+    /// and solve time.
+    pub struct PyMipReport(MipReport) as "MipReport";
+}
+
+py_methods! {
+    /// Incumbent, proven bound, and gap of a MIP solve.
+    impl PyMipReport {
+        getters {
+            /// `"optimal"`, `"time_limit"`, `"node_limit"`, `"infeasible"` or `"unbounded"`.
+            as_str status,
+            /// Objective of the best integer solution, None when there is none.
+            incumbent: Option<f64>,
+            /// Proven bound on the optimum (above it for a maximization).
+            bound: f64,
+            gap_abs: f64,
+            gap_rel: f64,
+            nodes_explored: u64,
+            /// Explored nodes left unsolved for numerical reasons. Their bounds stay in `bound`, and
+            /// the status is `"node_limit"` unless the gap closes despite them.
+            nodes_failed: u64,
+            lp_iterations: u64,
+            solve_time_s: f64,
+        }
+        json: serde(MipReport, "a MipReport");
+        methods {
+            fn __repr__(&self) -> String {
+                format!(
+                    "MipReport(status={:?}, incumbent={:?}, bound={}, gap_rel={:.3e}, nodes={})",
+                    self.inner.status.as_str(),
+                    self.inner.incumbent,
+                    self.inner.bound,
+                    self.inner.gap_rel,
+                    self.inner.nodes_explored
+                )
+            }
+        }
     }
+}
 
-    fn __repr__(&self) -> String {
-        let r = &self.inner.selection.report;
-        format!(
-            "StopeSelectionResult({} stopes, status={:?}, incumbent={:?}, bound={}, gap_rel={:.3e})",
-            self.inner.selection.selected_ids.len(),
-            r.status.as_str(),
-            r.incumbent,
-            r.bound,
-            r.gap_rel
-        )
+py_wrapper! {
+    /// An LP solution: status, objective, primal values `x`, row activities, row duals, reduced
+    /// costs and the iteration count.
+    pub struct PyLpResult(LpSolution) as "LpResult";
+}
+
+py_methods! {
+    /// Solution of a linear programme.
+    impl PyLpResult {
+        getters {
+            /// `"optimal"`, `"infeasible"`, `"unbounded"` or `"iteration_limit"`.
+            as_str status,
+            objective: f64,
+            frozen x: f64,
+            frozen row_activity: f64,
+            /// Derivative of the optimal objective with respect to each row's active bound.
+            frozen row_duals: f64,
+            /// `c - A^T row_duals`.
+            frozen reduced_costs: f64,
+            iterations: u64 => |s| s.iterations as u64,
+        }
+        json: serde(LpSolution, "an LpResult");
+        methods {
+            fn __repr__(&self) -> String {
+                format!(
+                    "LpResult(status={:?}, objective={}, iterations={})",
+                    self.inner.status.as_str(),
+                    self.inner.objective,
+                    self.inner.iterations
+                )
+            }
+        }
+    }
+}
+
+py_wrapper! {
+    /// Pillar conflicts between viable stope candidates.
+    ///
+    /// It holds one edge per conflicting pair, the touching pairs in `"fill"` mode, a clique cover
+    /// of the edges, and the number of connected components.
+    pub struct PyConflictGraph(ConflictGraph) as "ConflictGraph";
+}
+
+py_methods! {
+    /// Pillar conflicts between the viable candidates of a pool and their clique cover.
+    impl PyConflictGraph {
+        getters {
+            wrap pillars: PyPillarRules,
+            frozen candidate_ids: u32,
+            /// Conflicting id pairs, shape `(E, 2)`, smaller id first, sorted.
+            pairs edges,
+            /// Compatible pairs whose envelopes touch (`"fill"` mode), shape `(T, 2)`.
+            pairs touching,
+            /// Clique cover: every edge lies in a clique, no clique lies inside another.
+            tuple_frozen cliques => |s| s.cliques.iter().cloned(),
+            n_components: usize,
+        }
+        json: core(ConflictGraph);
+        methods {
+            fn __repr__(&self) -> String {
+                format!(
+                    "ConflictGraph({} candidates, {} edges, {} cliques, {} components)",
+                    self.inner.candidate_ids.len(),
+                    self.inner.edges.len(),
+                    self.inner.cliques.len(),
+                    self.inner.n_components
+                )
+            }
+        }
+    }
+}
+
+py_wrapper! {
+    /// The stopes `select_stopes` or `select_stopes_cvar` chose.
+    ///
+    /// It holds the selected candidates and the opened levels, the MIP reports, the candidates each
+    /// selection displaced, reserve tables by stope, level and domain, and the pairs a scheduler
+    /// needs (`shared_faces`, `vertical_arcs`). `to_solids` returns the stope solids.
+    pub struct PyStopeSelectionResult(StopeSelectionResult) as "StopeSelectionResult";
+}
+
+py_methods! {
+    /// Selected stopes, the MIP report, exact reserve tables, and scheduling relations.
+    impl PyStopeSelectionResult {
+        getters {
+            frozen selected_ids: u32 => |s| s.selection.selected_ids.clone(),
+            /// Levels whose opening cost the selection pays.
+            frozen opened_levels: i32 => |s| s.selection.opened_levels.clone(),
+            /// Summed report: incumbents and bounds add over the independent components.
+            wrap report: PyMipReport => |s| s.selection.report,
+            /// One report per connected component, ordered by smallest member id.
+            tuple_wrap component_reports: PyMipReport => |s| s.selection.components.iter().map(|c| c.report),
+            /// Member ids of each component, matching `component_reports`.
+            tuple_frozen components => |s| s.selection.components.iter().map(|c| c.candidate_ids.clone()),
+            table by_stope => |s| s.by_stope_table(),
+            table by_level => |s| s.by_level_table(),
+            table by_domain => |s| s.by_domain_table(),
+            /// Viable candidates left out, with the winner that displaced them (-1 for a level cost).
+            table rejections => |s| s.rejections_table(),
+            pairs shared_faces,
+            pairs vertical_arcs,
+            /// Mean net value over the realisations (CVaR selection), or the objective from candidate
+            /// values net of level opening costs (deterministic selection).
+            expected_value: f64,
+            /// Lower-tail CVaR of the net value at `alpha`; None for a deterministic selection.
+            cvar: Option<f64>,
+            /// Tail fraction of `cvar`; None for a deterministic selection.
+            alpha: Option<f64>,
+            /// Net value of the selection in each realisation; empty for a deterministic selection.
+            frozen scenario_values: f64,
+            /// Destination rule of a blasted stope in each realisation: `"always_mill"`,
+            /// `"cutoff_waste"` or `"best_destination"`. A deterministic selection mills every stope.
+            as_str recourse,
+            /// Diluted tonnes of the selection milled in each realisation; empty for a deterministic
+            /// selection. With `scenario_waste_tonnes` it adds up to the tonnes blasted.
+            frozen scenario_milled_tonnes: f64,
+            /// Diluted tonnes of the selection sent to waste in each realisation.
+            frozen scenario_waste_tonnes: f64,
+            /// Diluted metal of the stopes milled in each realisation.
+            frozen scenario_milled_metal: f64,
+            precomputed_fractions: bool,
+            /// `(severity, message)` findings. In `"fill"` mode an odd cycle of touching stopes has
+            /// no alternating primary and secondary pattern; an `"error"` finding names the cycle,
+            /// and `is_primary` then marks two touching stopes of that cycle alike.
+            findings findings => |s| &s.validation.findings,
+            /// The `StopeRules` the stopes were generated and valued with.
+            wrap rules: PyStopeRules,
+            tuple_wrap selected: PyStopeCandidate => |s| s.selected.iter().cloned(),
+        }
+        json: core(StopeSelectionResult);
+        methods {
+            /// Closed meshes, kind `mesh`, of the selected stopes in id order.
+            ///
+            /// Parameters
+            /// ----------
+            /// part
+            ///     `"diluted"` (core plus skins) or `"core"`.
+            ///
+            /// Returns
+            /// -------
+            /// tuple of dict
+            ///     One outward-wound triangle mesh per selected stope. On a planar framework it is
+            ///     one closed shell. On a model-derived framework the lattice map changes at every
+            ///     section, so the mesh holds one closed shell per section, each in its own frame;
+            ///     its enclosed volume is the sum of the section volumes the reserves integrate.
+            #[pyo3(signature = (*, part = "diluted"))]
+            fn to_solids<'py>(&self, py: Python<'py>, part: &str) -> PyResult<Bound<'py, PyTuple>> {
+                let diluted = match part {
+                    "diluted" => true,
+                    "core" => false,
+                    other => {
+                        return Err(invalid(format!(
+                            "part {other:?} is not \"core\" or \"diluted\""
+                        )));
+                    }
+                };
+                let meshes = self.inner.solids(diluted).map_err(to_py)?;
+                let crs = self.inner.framework.grid.crs.as_deref();
+                let unit = self.inner.framework.grid.length_unit.as_deref();
+                let out = meshes
+                    .into_iter()
+                    .map(|(_, m)| make_mesh(py, &m.coords, &m.triangles, crs, unit))
+                    .collect::<PyResult<Vec<_>>>()?;
+                PyTuple::new(py, out)
+            }
+
+            fn __repr__(&self) -> String {
+                let r = &self.inner.selection.report;
+                format!(
+                    "StopeSelectionResult({} stopes, status={:?}, incumbent={:?}, bound={}, gap_rel={:.3e})",
+                    self.inner.selection.selected_ids.len(),
+                    r.status.as_str(),
+                    r.incumbent,
+                    r.bound,
+                    r.gap_rel
+                )
+            }
+        }
     }
 }
 
@@ -760,7 +411,7 @@ fn _build_pillar_conflicts(
 ) -> PyResult<PyConflictGraph> {
     let (fw, rl, pl, pr) = (&framework.inner, &rules.inner, &pool.inner, &pillars.inner);
     py.detach(|| build_pillar_conflicts(fw, rl, pl, pr))
-        .map(|inner| PyConflictGraph { inner })
+        .map(PyConflictGraph::from)
         .map_err(to_py)
 }
 
@@ -782,7 +433,7 @@ fn _select_stopes(
     cure_lag_days: f64,
     subblocks: Option<(GridArgs, SubArgs)>,
 ) -> PyResult<PyStopeSelectionResult> {
-    let settings = mip.map(|m| m.inner).unwrap_or_default();
+    let settings = mip_or_default(mip);
     let owned = owned_fractions(&fractions)?;
     let subs = match subblocks {
         None => None,
@@ -806,14 +457,7 @@ fn _select_stopes(
             Some(crate::subblocks(&g, sub_args)?)
         }
     };
-    let blocks = BlockAttributes {
-        density: density.as_slice()?,
-        grade: grade.as_slice()?,
-        domain: match &domain {
-            Some(d) => Some(d.as_slice()?),
-            None => None,
-        },
-    };
+    let blocks = build_block_attrs(&density, &grade, &domain)?;
     let (fw, rl, pl, cg, ec) = (
         &framework.inner,
         &rules.inner,
@@ -847,23 +491,21 @@ fn _select_stopes(
             cure_lag_days,
         ),
     })
-    .map(|inner| PyStopeSelectionResult { inner })
+    .map(PyStopeSelectionResult::from)
     .map_err(to_py)
 }
 
 fn owned_fractions(
     fractions: &Option<BTreeMap<u32, (PyReadonlyArray1<f64>, PyReadonlyArray1<f64>)>>,
 ) -> PyResult<Option<PrecomputedFractions>> {
-    match fractions {
-        Some(map) => {
-            let mut out = BTreeMap::new();
-            for (&id, (c, d)) in map {
-                out.insert(id, (c.as_slice()?.to_vec(), d.as_slice()?.to_vec()));
-            }
-            Ok(Some(out))
-        }
-        None => Ok(None),
-    }
+    fractions
+        .as_ref()
+        .map(|map| {
+            map.iter()
+                .map(|(&id, (c, d))| Ok((id, (c.as_slice()?.to_vec(), d.as_slice()?.to_vec()))))
+                .collect()
+        })
+        .transpose()
 }
 
 #[pyfunction]
@@ -889,27 +531,10 @@ fn _select_stopes_cvar(
     method: &str,
     recourse: &str,
 ) -> PyResult<PyStopeSelectionResult> {
-    let method = CvarMethod::parse(method).map_err(to_py)?;
-    let recourse = Recourse::parse(recourse).map_err(to_py)?;
-    let settings = mip.map(|m| m.inner).unwrap_or_default();
+    let options = parse_cvar_opts(lambda_ev, alpha, probability_target, method, recourse)?;
+    let settings = mip_or_default(mip);
     let owned = owned_fractions(&fractions)?;
-    let real = Realisations {
-        density: density.as_slice()?,
-        grades: realisations.as_slice()?,
-        n_scenarios: realisations.as_array().ncols(),
-        domain: match &domain {
-            Some(d) => Some(d.as_slice()?),
-            None => None,
-        },
-        test_domains,
-    };
-    let options = CvarOptions {
-        lambda_ev,
-        alpha,
-        probability_target,
-        method,
-        recourse,
-    };
+    let real = build_realisations(&density, &realisations, &domain, test_domains)?;
     let (fw, rl, pl, cg, ec) = (
         &framework.inner,
         &rules.inner,
@@ -932,7 +557,7 @@ fn _select_stopes_cvar(
             cure_lag_days,
         )
     })
-    .map(|inner| PyStopeSelectionResult { inner })
+    .map(PyStopeSelectionResult::from)
     .map_err(to_py)
 }
 
@@ -961,18 +586,9 @@ fn _stope_cvar_frontier<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let method = CvarMethod::parse(method).map_err(to_py)?;
     let recourse = Recourse::parse(recourse).map_err(to_py)?;
-    let settings = mip.map(|m| m.inner).unwrap_or_default();
+    let settings = mip_or_default(mip);
     let owned = owned_fractions(&fractions)?;
-    let real = Realisations {
-        density: density.as_slice()?,
-        grades: realisations.as_slice()?,
-        n_scenarios: realisations.as_array().ncols(),
-        domain: match &domain {
-            Some(d) => Some(d.as_slice()?),
-            None => None,
-        },
-        test_domains,
-    };
+    let real = build_realisations(&density, &realisations, &domain, test_domains)?;
     let (fw, rl, pl, cg, ec) = (
         &framework.inner,
         &rules.inner,
@@ -1001,298 +617,123 @@ fn _stope_cvar_frontier<'py>(
             )
         })
         .map_err(to_py)?;
-    PyTuple::new(
-        py,
-        points
-            .into_iter()
-            .map(|inner| PyStopeSelectionResult { inner }),
-    )
+    PyTuple::new(py, points.into_iter().map(PyStopeSelectionResult::from))
 }
 
-/// Candidate pools of several frameworks merged under one id space, with the design
-/// alternative of every candidate and the pillar conflicts within and across the frameworks.
-///
-/// `merge_stope_pools` builds it. Part `k` holds the candidates of framework `k` under
-/// merged ids: the id in the source pool plus `offsets[k]`.
-#[pyclass(
-    module = "mineplanning",
-    name = "StopeDesignPool",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
-#[derive(Clone, PartialEq)]
-pub struct PyStopeDesignPool {
-    pub(crate) inner: DesignPool,
+py_wrapper! {
+    /// Candidate pools of several frameworks merged under one id space, with the design
+    /// alternative of every candidate and the pillar conflicts within and across the frameworks.
+    ///
+    /// `merge_stope_pools` builds it. Part `k` holds the candidates of framework `k` under
+    /// merged ids: the id in the source pool plus `offsets[k]`.
+    pub struct PyStopeDesignPool(DesignPool) as "StopeDesignPool";
 }
 
-/// Design-tagged candidates of several frameworks and their conflict graph.
-#[pymethods]
-impl PyStopeDesignPool {
-    #[getter]
-    fn frameworks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items = self.inner.parts.iter().map(|p| PyStopeFramework {
-            inner: p.framework.clone(),
-        });
-        PyTuple::new(py, items)
-    }
-
-    #[getter]
-    fn rules<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items = self.inner.parts.iter().map(|p| PyStopeRules {
-            inner: p.rules.clone(),
-        });
-        PyTuple::new(py, items)
-    }
-
-    /// The pool of each part, its candidates under merged ids.
-    #[getter]
-    fn pools<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items = self.inner.parts.iter().map(|p| PyStopeCandidatePool {
-            inner: p.pool.clone(),
-        });
-        PyTuple::new(py, items)
-    }
-
-    /// Merged id of candidate 0 of each part.
-    #[getter]
-    fn offsets<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
-        frozen(py, self.inner.parts.iter().map(|p| p.offset).collect())
-    }
-
-    /// `{level: design id}` of each part.
-    #[getter]
-    fn level_designs(&self) -> Vec<BTreeMap<i32, u32>> {
-        self.inner
-            .parts
-            .iter()
-            .map(|p| p.level_designs.clone())
-            .collect()
-    }
-
-    #[getter]
-    fn design_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
-        frozen(py, self.inner.designs.ids.clone())
-    }
-
-    /// Opening cost of each design, in the order of `design_ids`.
-    #[getter]
-    fn design_costs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.designs.costs.clone())
-    }
-
-    /// `{child: parent}`: a child design is selected only with its parent.
-    #[getter]
-    fn design_parents(&self) -> BTreeMap<u32, u32> {
-        self.inner.designs.parents.iter().copied().collect()
-    }
-
-    /// Sets of designs of which at most one is selected.
-    #[getter]
-    fn design_conflicts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items = self
-            .inner
-            .designs
-            .conflicts
-            .iter()
-            .map(|k| frozen(py, k.clone()))
-            .collect::<PyResult<Vec<_>>>()?;
-        PyTuple::new(py, items)
-    }
-
-    /// `(candidate id, design id)` of every viable candidate on a level with a design,
-    /// shape `(T, 2)`.
-    #[getter]
-    fn candidate_designs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
-        pairs(py, &self.inner.designs.candidates)
-    }
-
-    /// Conflicts over the merged ids: those of each part, and those across parts between
-    /// candidates whose designs can both be selected.
-    #[getter]
-    fn conflicts(&self) -> PyConflictGraph {
-        PyConflictGraph {
-            inner: self.inner.graph.clone(),
+py_methods! {
+    /// Design-tagged candidates of several frameworks and their conflict graph.
+    impl PyStopeDesignPool {
+        getters {
+            tuple_wrap frameworks: PyStopeFramework => |s| s.parts.iter().map(|p| p.framework.clone()),
+            tuple_wrap rules: PyStopeRules => |s| s.parts.iter().map(|p| p.rules.clone()),
+            /// The pool of each part, its candidates under merged ids.
+            tuple_wrap pools: PyStopeCandidatePool => |s| s.parts.iter().map(|p| p.pool.clone()),
+            /// Merged id of candidate 0 of each part.
+            frozen offsets: u32 => |s| s.parts.iter().map(|p| p.offset).collect(),
+            /// `{level: design id}` of each part.
+            level_designs: Vec<BTreeMap<i32, u32>> => |s| s.parts.iter().map(|p| p.level_designs.clone()).collect(),
+            frozen design_ids: u32 => |s| s.designs.ids.clone(),
+            /// Opening cost of each design, in the order of `design_ids`.
+            frozen design_costs: f64 => |s| s.designs.costs.clone(),
+            /// `{child: parent}`: a child design is selected only with its parent.
+            design_parents: BTreeMap<u32, u32> => |s| s.designs.parents.iter().copied().collect(),
+            /// Sets of designs of which at most one is selected.
+            tuple_frozen design_conflicts => |s| s.designs.conflicts.iter().cloned(),
+            /// `(candidate id, design id)` of every viable candidate on a level with a design,
+            /// shape `(T, 2)`.
+            pairs candidate_designs => |s| &s.designs.candidates,
+            /// Conflicts over the merged ids: those of each part, and those across parts between
+            /// candidates whose designs can both be selected.
+            wrap conflicts: PyConflictGraph => |s| s.graph.clone(),
+        }
+        json: core(DesignPool);
+        methods {
+            fn __repr__(&self) -> String {
+                format!(
+                    "StopeDesignPool({} parts, {} candidates, {} designs, {} edges)",
+                    self.inner.parts.len(),
+                    self.inner.graph.candidate_ids.len(),
+                    self.inner.designs.ids.len(),
+                    self.inner.graph.edges.len()
+                )
+            }
         }
     }
-
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py)
-    }
-
-    #[staticmethod]
-    fn from_json(json_str: &str) -> PyResult<Self> {
-        DesignPool::from_json(json_str)
-            .map(|inner| Self { inner })
-            .map_err(to_py)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "StopeDesignPool({} parts, {} candidates, {} designs, {} edges)",
-            self.inner.parts.len(),
-            self.inner.graph.candidate_ids.len(),
-            self.inner.designs.ids.len(),
-            self.inner.graph.edges.len()
-        )
-    }
 }
 
-/// The stopes and design alternatives `select_stope_designs` or
-/// `select_stope_designs_cvar` chose over a `StopeDesignPool`.
-///
-/// It holds the joint selection in merged ids with its MIP report, the selected designs, and
-/// one `StopeSelectionResult` per part with the reserves of that framework's stopes.
-#[pyclass(
-    module = "mineplanning",
-    name = "StopeDesignSelection",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
-#[derive(Clone, PartialEq)]
-pub struct PyStopeDesignSelection {
-    pub(crate) inner: DesignSelectionResult,
+py_wrapper! {
+    /// The stopes and design alternatives `select_stope_designs` or
+    /// `select_stope_designs_cvar` chose over a `StopeDesignPool`.
+    ///
+    /// It holds the joint selection in merged ids with its MIP report, the selected designs, and
+    /// one `StopeSelectionResult` per part with the reserves of that framework's stopes.
+    pub struct PyStopeDesignSelection(DesignSelectionResult) as "StopeDesignSelection";
 }
 
-/// Selected stopes and design alternatives, the MIP report, and reserves per framework.
-#[pymethods]
-impl PyStopeDesignSelection {
-    /// Selected candidates in merged ids, ascending.
-    #[getter]
-    fn selected_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
-        frozen(py, self.inner.selection.selected_ids.clone())
-    }
-
-    /// Design alternatives whose opening cost the selection pays, ascending.
-    #[getter]
-    fn selected_designs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
-        frozen(py, self.inner.selection.selected_designs.clone())
-    }
-
-    /// Joint report: incumbent, proven bound, and gap of the selection over every part. A
-    /// deterministic selection sums them over its independent components.
-    #[getter]
-    fn report(&self) -> PyMipReport {
-        PyMipReport {
-            inner: self.inner.selection.report,
+py_methods! {
+    /// Selected stopes and design alternatives, the MIP report, and reserves per framework.
+    impl PyStopeDesignSelection {
+        getters {
+            /// Selected candidates in merged ids, ascending.
+            frozen selected_ids: u32 => |s| s.selection.selected_ids.clone(),
+            /// Design alternatives whose opening cost the selection pays, ascending.
+            frozen selected_designs: u32 => |s| s.selection.selected_designs.clone(),
+            /// Joint report: incumbent, proven bound, and gap of the selection over every part. A
+            /// deterministic selection sums them over its independent components.
+            wrap report: PyMipReport => |s| s.selection.report,
+            /// One report per connected component, ordered by smallest member id.
+            tuple_wrap component_reports: PyMipReport => |s| s.selection.components.iter().map(|c| c.report),
+            /// Member ids of each component, matching `component_reports`.
+            tuple_frozen components => |s| s.selection.components.iter().map(|c| c.candidate_ids.clone()),
+            /// One `StopeSelectionResult` per part of the pool, in merged ids, with the reserve
+            /// tables and solids of that framework's selected stopes. Its `report` repeats the joint
+            /// report, and its `expected_value`, `cvar` and `scenario_values` count the part's
+            /// stopes alone, before design costs.
+            tuple_wrap parts: PyStopeSelectionResult => |s| s.parts.iter().cloned(),
+            /// One row per design alternative: `design`, `parent` (-1 for none), `opening_cost`,
+            /// `selected`, and the `n_stopes` and summed `value` of the selected stopes on it.
+            table by_design => |s| s.by_design_table(),
+            /// Selected pairs whose envelopes touch, within and across frameworks (`"fill"` mode),
+            /// shape `(F, 2)`.
+            pairs shared_faces,
+            /// Objective of a deterministic selection (candidate values less the opening costs of
+            /// the selected designs), or the mean net value over the realisations.
+            expected_value: f64,
+            /// Lower-tail CVaR of the net value at `alpha`; None for a deterministic selection.
+            cvar: Option<f64>,
+            /// Tail fraction of `cvar`; None for a deterministic selection.
+            alpha: Option<f64>,
+            /// Net value of the joint selection in each realisation, design costs subtracted; empty
+            /// for a deterministic selection.
+            frozen scenario_values: f64,
+            /// `(severity, message)` findings on the joint selection: an odd cycle of touching
+            /// `"fill"` stopes over the whole pool is an `"error"` finding.
+            findings findings => |s| &s.validation.findings,
         }
-    }
-
-    /// One report per connected component, ordered by smallest member id.
-    #[getter]
-    fn component_reports<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items: Vec<PyMipReport> = self
-            .inner
-            .selection
-            .components
-            .iter()
-            .map(|c| PyMipReport { inner: c.report })
-            .collect();
-        PyTuple::new(py, items)
-    }
-
-    /// Member ids of each component, matching `component_reports`.
-    #[getter]
-    fn components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items = self
-            .inner
-            .selection
-            .components
-            .iter()
-            .map(|c| frozen(py, c.candidate_ids.clone()))
-            .collect::<PyResult<Vec<_>>>()?;
-        PyTuple::new(py, items)
-    }
-
-    /// One `StopeSelectionResult` per part of the pool, in merged ids, with the reserve
-    /// tables and solids of that framework's selected stopes. Its `report` repeats the joint
-    /// report, and its `expected_value`, `cvar` and `scenario_values` count the part's
-    /// stopes alone, before design costs.
-    #[getter]
-    fn parts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items = self
-            .inner
-            .parts
-            .iter()
-            .map(|p| PyStopeSelectionResult { inner: p.clone() });
-        PyTuple::new(py, items)
-    }
-
-    /// One row per design alternative: `design`, `parent` (-1 for none), `opening_cost`,
-    /// `selected`, and the `n_stopes` and summed `value` of the selected stopes on it.
-    #[getter]
-    fn by_design<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        core_table_to_py(py, self.inner.by_design_table())
-    }
-
-    /// Selected pairs whose envelopes touch, within and across frameworks (`"fill"` mode),
-    /// shape `(F, 2)`.
-    #[getter]
-    fn shared_faces<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<u32>>> {
-        pairs(py, &self.inner.shared_faces)
-    }
-
-    /// Objective of a deterministic selection (candidate values less the opening costs of
-    /// the selected designs), or the mean net value over the realisations.
-    #[getter]
-    fn expected_value(&self) -> f64 {
-        self.inner.expected_value
-    }
-
-    /// Lower-tail CVaR of the net value at `alpha`; None for a deterministic selection.
-    #[getter]
-    fn cvar(&self) -> Option<f64> {
-        self.inner.cvar
-    }
-
-    /// Tail fraction of `cvar`; None for a deterministic selection.
-    #[getter]
-    fn alpha(&self) -> Option<f64> {
-        self.inner.alpha
-    }
-
-    /// Net value of the joint selection in each realisation, design costs subtracted; empty
-    /// for a deterministic selection.
-    #[getter]
-    fn scenario_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.scenario_values.clone())
-    }
-
-    /// `(severity, message)` findings on the joint selection: an odd cycle of touching
-    /// `"fill"` stopes over the whole pool is an `"error"` finding.
-    #[getter]
-    fn findings(&self) -> Vec<(&'static str, String)> {
-        self.inner
-            .validation
-            .findings
-            .iter()
-            .map(|f| (f.severity.as_str(), f.message.clone()))
-            .collect()
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py)
-    }
-
-    #[staticmethod]
-    fn from_json(json_str: &str) -> PyResult<Self> {
-        DesignSelectionResult::from_json(json_str)
-            .map(|inner| Self { inner })
-            .map_err(to_py)
-    }
-
-    fn __repr__(&self) -> String {
-        let r = &self.inner.selection.report;
-        format!(
-            "StopeDesignSelection({} stopes, designs={:?}, status={:?}, incumbent={:?}, bound={}, gap_rel={:.3e})",
-            self.inner.selection.selected_ids.len(),
-            self.inner.selection.selected_designs,
-            r.status.as_str(),
-            r.incumbent,
-            r.bound,
-            r.gap_rel
-        )
+        json: core(DesignSelectionResult);
+        methods {
+            fn __repr__(&self) -> String {
+                let r = &self.inner.selection.report;
+                format!(
+                    "StopeDesignSelection({} stopes, designs={:?}, status={:?}, incumbent={:?}, bound={}, gap_rel={:.3e})",
+                    self.inner.selection.selected_ids.len(),
+                    self.inner.selection.selected_designs,
+                    r.status.as_str(),
+                    r.incumbent,
+                    r.bound,
+                    r.gap_rel
+                )
+            }
+        }
     }
 }
 
@@ -1326,7 +767,7 @@ fn _merge_stope_pools(
         .collect();
     let pr = &pillars.inner;
     py.detach(|| merge_stope_pools(&input, pr, &designs))
-        .map(|inner| PyStopeDesignPool { inner })
+        .map(PyStopeDesignPool::from)
         .map_err(to_py)
 }
 
@@ -1341,18 +782,11 @@ fn _select_stope_designs(
     mip: Option<PyRef<PyMipSettings>>,
     cure_lag_days: f64,
 ) -> PyResult<PyStopeDesignSelection> {
-    let settings = mip.map(|m| m.inner).unwrap_or_default();
-    let blocks = BlockAttributes {
-        density: density.as_slice()?,
-        grade: grade.as_slice()?,
-        domain: match &domain {
-            Some(d) => Some(d.as_slice()?),
-            None => None,
-        },
-    };
+    let settings = mip_or_default(mip);
+    let blocks = build_block_attrs(&density, &grade, &domain)?;
     let (pool, ec) = (&design_pool.inner, &econ.inner);
     py.detach(|| select_and_evaluate_designs(pool, ec, &blocks, &settings, cure_lag_days))
-        .map(|inner| PyStopeDesignSelection { inner })
+        .map(PyStopeDesignSelection::from)
         .map_err(to_py)
 }
 
@@ -1374,130 +808,69 @@ fn _select_stope_designs_cvar(
     method: &str,
     recourse: &str,
 ) -> PyResult<PyStopeDesignSelection> {
-    let options = CvarOptions {
-        lambda_ev,
-        alpha,
-        probability_target,
-        method: CvarMethod::parse(method).map_err(to_py)?,
-        recourse: Recourse::parse(recourse).map_err(to_py)?,
-    };
-    let settings = mip.map(|m| m.inner).unwrap_or_default();
-    let real = Realisations {
-        density: density.as_slice()?,
-        grades: realisations.as_slice()?,
-        n_scenarios: realisations.as_array().ncols(),
-        domain: match &domain {
-            Some(d) => Some(d.as_slice()?),
-            None => None,
-        },
-        test_domains,
-    };
+    let options = parse_cvar_opts(lambda_ev, alpha, probability_target, method, recourse)?;
+    let settings = mip_or_default(mip);
+    let real = build_realisations(&density, &realisations, &domain, test_domains)?;
     let (pool, ec) = (&design_pool.inner, &econ.inner);
     py.detach(|| {
         select_and_evaluate_designs_cvar(pool, ec, &real, &options, &settings, cure_lag_days)
     })
-    .map(|inner| PyStopeDesignSelection { inner })
+    .map(PyStopeDesignSelection::from)
     .map_err(to_py)
 }
 
-/// One stope layout per grade realisation and the inclusion probability of each block.
-///
-/// `solve_realisation_stopes` builds it. `results[s]` is the selection on the candidates
-/// generated on realisation `s`, with its MIP report and its reserves on that realisation. The
-/// four tables give the tonnes, metal, grade and value of the layouts in every realisation and
-/// their spread, for the whole layout and for each level of the framework.
-#[pyclass(
-    module = "mineplanning",
-    name = "RealisationStopes",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
-#[derive(Clone, PartialEq)]
-pub struct PyRealisationStopes {
-    pub(crate) inner: RealisationStopes,
+py_wrapper! {
+    /// One stope layout per grade realisation and the inclusion probability of each block.
+    ///
+    /// `solve_realisation_stopes` builds it. `results[s]` is the selection on the candidates
+    /// generated on realisation `s`, with its MIP report and its reserves on that realisation. The
+    /// four tables give the tonnes, metal, grade and value of the layouts in every realisation and
+    /// their spread, for the whole layout and for each level of the framework.
+    pub struct PyRealisationStopes(RealisationStopes) as "RealisationStopes";
 }
 
-#[pymethods]
-impl PyRealisationStopes {
-    /// One `StopeSelectionResult` per realisation. Stope ids number the pool of that
-    /// realisation, so one id names different shapes in two results.
-    #[getter]
-    fn results<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let items = self
-            .inner
-            .results
-            .iter()
-            .map(|r| PyStopeSelectionResult { inner: r.clone() });
-        PyTuple::new(py, items)
-    }
-
-    /// Fraction of the realisations in which the diluted solids of the selected stopes hold
-    /// more than 1e-9 of each block's volume, one value per block.
-    #[getter]
-    fn inclusion_probability<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.inclusion_probability.clone())
-    }
-
-    /// Quantile levels of the summary tables.
-    #[getter]
-    fn quantiles<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.quantiles.clone())
-    }
-
-    /// One row: for each of `diluted_tonnes`, `diluted_metal`, `diluted_grade` and `value`
-    /// of the whole layout, the `_mean`, `_min`, `_max` and one `_p<percent>` per quantile
-    /// over the equally likely realisations. A quantile is the smallest total whose
-    /// cumulative frequency reaches its level. `diluted_grade_mean` is the mean of the
-    /// layouts' grades, not the grade of the mean tonnes.
-    #[getter]
-    fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        core_table_to_py(py, self.inner.total_tables().0)
-    }
-
-    /// One row per realisation: `realisation`, `n_stopes`, `diluted_tonnes`,
-    /// `diluted_metal`, `diluted_grade` and `value`. The value sums the stope values from
-    /// exact block fractions, net of the level opening costs.
-    #[getter]
-    fn by_realisation<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        core_table_to_py(py, self.inner.total_tables().1)
-    }
-
-    /// As `summary`, one row per level of the framework, keyed by `level`.
-    #[getter]
-    fn level_summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        core_table_to_py(py, self.inner.level_tables().0)
-    }
-
-    /// As `by_realisation`, one row per level and realisation, keyed by `level` and
-    /// `realisation`. A level without stopes in a realisation counts 0 there, a level's value
-    /// is net of its opening cost, and the levels add up to `by_realisation`.
-    #[getter]
-    fn level_by_realisation<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        core_table_to_py(py, self.inner.level_tables().1)
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py)
-    }
-
-    #[staticmethod]
-    fn from_json(json_str: &str) -> PyResult<Self> {
-        RealisationStopes::from_json(json_str)
-            .map(|inner| Self { inner })
-            .map_err(to_py)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "RealisationStopes({} realisations, {} blocks in at least one layout)",
-            self.inner.results.len(),
-            self.inner
-                .inclusion_probability
-                .iter()
-                .filter(|&&p| p > 0.0)
-                .count()
-        )
+py_methods! {
+    impl PyRealisationStopes {
+        getters {
+            /// One `StopeSelectionResult` per realisation. Stope ids number the pool of that
+            /// realisation, so one id names different shapes in two results.
+            tuple_wrap results: PyStopeSelectionResult => |s| s.results.iter().cloned(),
+            /// Fraction of the realisations in which the diluted solids of the selected stopes hold
+            /// more than 1e-9 of each block's volume, one value per block.
+            frozen inclusion_probability: f64,
+            /// Quantile levels of the summary tables.
+            frozen quantiles: f64,
+            /// One row: for each of `diluted_tonnes`, `diluted_metal`, `diluted_grade` and `value`
+            /// of the whole layout, the `_mean`, `_min`, `_max` and one `_p<percent>` per quantile
+            /// over the equally likely realisations. A quantile is the smallest total whose
+            /// cumulative frequency reaches its level. `diluted_grade_mean` is the mean of the
+            /// layouts' grades, not the grade of the mean tonnes.
+            table summary => |s| s.total_tables().0,
+            /// One row per realisation: `realisation`, `n_stopes`, `diluted_tonnes`,
+            /// `diluted_metal`, `diluted_grade` and `value`. The value sums the stope values from
+            /// exact block fractions, net of the level opening costs.
+            table by_realisation => |s| s.total_tables().1,
+            /// As `summary`, one row per level of the framework, keyed by `level`.
+            table level_summary => |s| s.level_tables().0,
+            /// As `by_realisation`, one row per level and realisation, keyed by `level` and
+            /// `realisation`. A level without stopes in a realisation counts 0 there, a level's value
+            /// is net of its opening cost, and the levels add up to `by_realisation`.
+            table level_by_realisation => |s| s.level_tables().1,
+        }
+        json: core(RealisationStopes);
+        methods {
+            fn __repr__(&self) -> String {
+                format!(
+                    "RealisationStopes({} realisations, {} blocks in at least one layout)",
+                    self.inner.results.len(),
+                    self.inner
+                        .inclusion_probability
+                        .iter()
+                        .filter(|&&p| p > 0.0)
+                        .count()
+                )
+            }
+        }
     }
 }
 
@@ -1518,21 +891,9 @@ fn _solve_realisation_stopes(
     quantiles: PyReadonlyArray1<f64>,
     test_domains: bool,
 ) -> PyResult<PyRealisationStopes> {
-    let settings = mip.map(|m| m.inner).unwrap_or_default();
-    let real = Realisations {
-        density: density.as_slice()?,
-        grades: realisations.as_slice()?,
-        n_scenarios: realisations.as_array().ncols(),
-        domain: match &domain {
-            Some(d) => Some(d.as_slice()?),
-            None => None,
-        },
-        test_domains,
-    };
-    let excl = match &exclusion {
-        Some(x) => Some(x.as_slice()?),
-        None => None,
-    };
+    let settings = mip_or_default(mip);
+    let real = build_realisations(&density, &realisations, &domain, test_domains)?;
+    let excl = opt_slice(&exclusion)?;
     let qs = quantiles.as_slice()?;
     let (fw, rl, pr, ec) = (&framework.inner, &rules.inner, &pillars.inner, &econ.inner);
     py.detach(|| {
@@ -1549,7 +910,7 @@ fn _solve_realisation_stopes(
             qs,
         )
     })
-    .map(|inner| PyRealisationStopes { inner })
+    .map(PyRealisationStopes::from)
     .map_err(to_py)
 }
 
@@ -1564,13 +925,7 @@ fn _stope_risk_profile<'py>(
     quantiles: PyReadonlyArray1<f64>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let recourse = Recourse::parse(recourse).map_err(to_py)?;
-    let real = Realisations {
-        density: density.as_slice()?,
-        grades: realisations.as_slice()?,
-        n_scenarios: realisations.as_array().ncols(),
-        domain: None,
-        test_domains: false,
-    };
+    let real = build_realisations(&density, &realisations, &None, false)?;
     let qs = quantiles.as_slice()?;
     let refs: Vec<&StopeSelectionResult> = layouts.iter().map(|l| &l.inner).collect();
     let ec = &econ.inner;
@@ -1589,7 +944,7 @@ fn _stope_risk_profile<'py>(
         py,
         tables
             .into_iter()
-            .map(|t| core_table_to_py(py, t))
+            .map(|t| table_to_py(py, t))
             .collect::<PyResult<Vec<_>>>()?,
     )
 }
@@ -1732,7 +1087,7 @@ fn solve_lp(
         sense, &c, &a, &row_lower, &row_upper, &col_lower, &col_upper,
     )?;
     py.detach(|| SimplexSolver::new(LpSettings::default()).solve(&lp))
-        .map(|inner| PyLpResult { inner })
+        .map(PyLpResult::from)
         .map_err(to_py)
 }
 
@@ -1777,14 +1132,11 @@ fn solve_mip<'py>(
         sense, &c, &a, &row_lower, &row_upper, &col_lower, &col_upper,
     )?;
     let model = MipModel::from_lp(lp, integer.as_slice()?.to_vec()).map_err(to_py)?;
-    let settings = mip.map(|m| m.inner).unwrap_or_default();
+    let settings = mip_or_default(mip);
     let sol = py
         .detach(|| BranchAndBoundSolver::new(settings).solve(&model))
         .map_err(to_py)?;
-    let x = match sol.x {
-        Some(x) => Some(frozen(py, x)?),
-        None => None,
-    };
+    let x = sol.x.map(|v| frozen(py, v)).transpose()?;
     Ok((PyMipReport { inner: sol.report }, x))
 }
 

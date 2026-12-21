@@ -22,16 +22,30 @@ use mineplanning_core::MineplanningError;
 
 use crate::cdt;
 use crate::geom2d::{
-    BoolOp, FillRule, P2, Region, Ring, add, boolean, closest_on_segment, contains, cross, dist,
-    dot, norm, region_area, scale, signed_area, sub, winding,
+    BoolOp, FillRule, P2, Region, Ring, add, angle_about, bbox_contains, bbox_of_pts, boolean,
+    closest_on_segment, contains, cross, dist, dot, line_hit, norm, region_area, scale,
+    signed_area, sub, winding,
 };
 use crate::pit_design::{PitDesign, RampStation, StringKind};
+use crate::util::{UnionFind, assign_holes_to_outers, invalid, solver_err, trace_boundary_loops};
 
-fn fail(message: String) -> MineplanningError {
-    MineplanningError::SolverError {
-        solver: "to_surface",
-        message,
+fn fail(message: impl Into<String>) -> MineplanningError {
+    solver_err("to_surface", message)
+}
+
+fn directed_edges(
+    tris: &[[u32; 3]],
+    repeat_msg: &str,
+) -> Result<HashSet<(u32, u32)>, MineplanningError> {
+    let mut edges: HashSet<(u32, u32)> = HashSet::with_capacity(3 * tris.len());
+    for t in tris {
+        for k in 0..3 {
+            if !edges.insert((t[k], t[(k + 1) % 3])) {
+                return Err(fail(repeat_msg));
+            }
+        }
     }
+    Ok(edges)
 }
 
 /// Uniform plan grid of segment ids.
@@ -127,13 +141,10 @@ impl Roads {
     }
 
     fn inside(&self, p: P2) -> bool {
-        self.rings.iter().zip(&self.boxes).any(|(r, b)| {
-            p[0] >= b[0]
-                && p[0] <= b[2]
-                && p[1] >= b[1]
-                && p[1] <= b[3]
-                && winding(p, std::slice::from_ref(r)) != 0
-        })
+        self.rings
+            .iter()
+            .zip(&self.boxes)
+            .any(|(r, b)| bbox_contains(b, p) && winding(p, std::slice::from_ref(r)) != 0)
     }
 
     /// Vertex of the road boundary at \`p\` (within \`pad\`): an existing one within
@@ -213,14 +224,8 @@ struct Edge {
 /// Point where segment `a`-`b` crosses segment `c`-`d`, as the parameter along
 /// `a`-`b`, when both parameters lie in [0, 1] and the segments are not parallel.
 fn crossing(a: P2, b: P2, c: P2, d: P2) -> Option<f64> {
-    let (r, s) = (sub(b, a), sub(d, c));
-    let den = cross(r, s);
-    if den.abs() <= 1e-12 * norm(r) * norm(s) {
-        return None;
-    }
-    let w = sub(c, a);
-    let (t, u) = (cross(w, s) / den, cross(w, r) / den);
-    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t)
+    line_hit(a, b, c, d)
+        .and_then(|(t, u)| ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t))
 }
 
 /// Road edge through the station points `edge` with its local loops cut out (the
@@ -418,13 +423,8 @@ impl Overlay {
             let mut ts: Vec<f64> = Vec::new();
             for &s in &cand {
                 let (p, q) = (self.roads.a[s as usize], self.roads.b[s as usize]);
-                let e = sub(q, p);
-                let le = norm(e);
-                let den = cross(d, e);
-                if le > 0.0 && den.abs() > 1e-14 * len * le {
-                    let w = sub(p, a);
-                    let t = cross(w, e) / den;
-                    let u = cross(w, d) / den;
+                if let Some((t, u)) = line_hit(a, b, p, q) {
+                    let le = dist(p, q);
                     let (et, eu) = (tol / len, tol / le);
                     if t > -et && t < 1.0 + et && u > -eu && u < 1.0 + eu {
                         ts.push(t.clamp(0.0, 1.0));
@@ -519,7 +519,7 @@ pub fn pit_surface(
                 .filter(|s| s.bench == k && s.kind == kind)
                 .collect();
             if of_kind.is_empty() {
-                return Err(MineplanningError::InvalidInput(format!(
+                return Err(invalid(format!(
                     "to_surface needs a {} string on bench {k}",
                     kind.as_str()
                 )));
@@ -548,27 +548,19 @@ pub fn pit_surface(
     }
     let top = levels.last().expect("a design has benches");
     let (top_region, z_top) = (top.0.clone(), top.1);
-    let mut bb = [
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ];
-    let mut grow = |p: P2| {
-        bb = [
-            bb[0].min(p[0]),
-            bb[1].min(p[1]),
-            bb[2].max(p[0]),
-            bb[3].max(p[1]),
-        ];
-    };
-    for (rings, _, _) in &levels {
-        rings.iter().flatten().for_each(|&p| grow(p));
-    }
-    for s in design.ramp.iter().filter(|s| !s.exit) {
-        grow(s.left);
-        grow(s.right);
-    }
+    let bb = bbox_of_pts(
+        levels
+            .iter()
+            .flat_map(|(rings, _, _)| rings.iter().flatten().copied())
+            .chain(
+                design
+                    .ramp
+                    .iter()
+                    .filter(|s| !s.exit)
+                    .flat_map(|s| [s.left, s.right]),
+            ),
+    )
+    .expect("a pit surface has vertices");
     let extent = (bb[2] - bb[0]).max(bb[3] - bb[1]).max(1.0);
     // Strings and road edges closer than this are taken to coincide (the boolean
     // kernel snaps strings to about 1e-8 of the extent).
@@ -631,20 +623,7 @@ pub fn pit_surface(
         }
         roads.loops.push((first, m));
         let r: Ring = er.pts.iter().chain(el.pts.iter().rev()).copied().collect();
-        let mut b = [
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ];
-        for p in &r {
-            b = [
-                b[0].min(p[0]),
-                b[1].min(p[1]),
-                b[2].max(p[0]),
-                b[3].max(p[1]),
-            ];
-        }
+        let b = bbox_of_pts(r.iter().copied()).expect("a road ring is non-empty");
         roads.rings.push(r);
         roads.boxes.push(b);
         sides.push((er, el));
@@ -725,10 +704,7 @@ pub fn pit_surface(
     let mut pos: HashMap<(u32, u32), usize> = HashMap::with_capacity(2 * edges.len());
     for u in 0..nv {
         let pu = plan(&coords, u as u32);
-        let ang = |v: &u32| {
-            let d = sub(plan(&coords, *v), pu);
-            d[1].atan2(d[0])
-        };
+        let ang = |v: &u32| angle_about(pu, plan(&coords, *v));
         let mut nb = std::mem::take(&mut adj[u]);
         nb.sort_by(|x, y| ang(x).total_cmp(&ang(y)).then(x.cmp(y)));
         for w in nb.windows(2) {
@@ -772,19 +748,9 @@ pub fn pit_surface(
         }
     }
     // Connected components (a hole belongs to a face of another component).
-    let mut parent: Vec<usize> = (0..nv).collect();
-    fn root(p: &mut [usize], mut x: usize) -> usize {
-        while p[x] != x {
-            p[x] = p[p[x]];
-            x = p[x];
-        }
-        x
-    }
+    let mut uf = UnionFind::new(nv);
     for &(u, v) in &edges {
-        let (ru, rv) = (root(&mut parent, u as usize), root(&mut parent, v as usize));
-        if ru != rv {
-            parent[ru.max(rv)] = ru.min(rv);
-        }
+        uf.union(u as usize, v as usize);
     }
     let ring_of = |c: &[u32]| -> Ring { c.iter().map(|&i| plan(&coords, i)).collect() };
     let mut outer: Vec<(usize, Ring, f64, bool)> = Vec::new();
@@ -805,19 +771,16 @@ pub fn pit_surface(
             )));
         }
     }
-    let comp: Vec<usize> = (0..nv).map(|v| root(&mut parent, v)).collect();
+    let comp: Vec<usize> = (0..nv).map(|v| uf.root(v)).collect();
+    let outer_info: Vec<(&Ring, f64)> = outer.iter().map(|(_, r, a, _)| (r, *a)).collect();
+    let hole_rings: Vec<&Ring> = holes.iter().map(|(_, r)| r).collect();
     let mut owned: Vec<Vec<usize>> = vec![Vec::new(); outer.len()];
-    for (hi, (ci, r)) in holes.iter().enumerate() {
-        let own = comp[cycles[*ci][0] as usize];
-        let p = r[0];
-        let host = outer
-            .iter()
-            .enumerate()
-            .filter(|(_, (oc, ring, _, _))| {
-                comp[cycles[*oc][0] as usize] != own && winding(p, std::slice::from_ref(ring)) != 0
-            })
-            .min_by(|x, y| x.1.2.total_cmp(&y.1.2))
-            .map(|x| x.0);
+    for (hi, host) in assign_holes_to_outers(&outer_info, &hole_rings, |oi, hi| {
+        comp[cycles[outer[oi].0][0] as usize] != comp[cycles[holes[hi].0][0] as usize]
+    })
+    .into_iter()
+    .enumerate()
+    {
         if let Some(o) = host {
             owned[o].push(hi);
         }
@@ -922,14 +885,7 @@ pub fn pit_surface(
         .filter(|t| !t.iter().all(|&i| at_top(i, &coords)))
         .map(|t| [t[0], t[2], t[1]])
         .collect();
-    let mut directed: HashSet<(u32, u32)> = HashSet::with_capacity(3 * tris.len());
-    for t in &tris {
-        for k in 0..3 {
-            if !directed.insert((t[k], t[(k + 1) % 3])) {
-                return Err(fail("the pit surface is not a manifold".into()));
-            }
-        }
-    }
+    let directed = directed_edges(&tris, "the pit surface is not a manifold")?;
     // Rim: the surface boundary, raised to the cap by vertical cut walls where the
     // road runs below it.
     let mut twin: HashMap<u32, u32> = HashMap::new();
@@ -966,29 +922,14 @@ pub fn pit_surface(
         }
     }
     starts.sort_unstable();
-    let mut used: HashSet<u32> = HashSet::new();
-    let mut cap_rings: Vec<(Vec<u32>, Ring)> = Vec::new();
-    for s in starts {
-        if used.contains(&s) {
-            continue;
-        }
-        let mut ids = Vec::new();
-        let mut v = s;
-        loop {
-            if !used.insert(v) {
-                return Err(fail(format!("the cap boundary revisits vertex {v}")));
-            }
-            ids.push(v);
-            v = *next
-                .get(&v)
-                .ok_or_else(|| fail(format!("the cap boundary breaks at vertex {v}")))?;
-            if v == s {
-                break;
-            }
-        }
-        let pts = ids.iter().map(|&i| plan(&coords, i)).collect();
-        cap_rings.push((ids, pts));
-    }
+    let cap_rings: Vec<(Vec<u32>, Ring)> = trace_boundary_loops(&starts, &next, true)
+        .map_err(|e| fail(format!("the cap {e}")))?
+        .into_iter()
+        .map(|ids| {
+            let pts = ids.iter().map(|&i| plan(&coords, i)).collect();
+            (ids, pts)
+        })
+        .collect();
     let cap = cdt::triangulate(&cap_rings).map_err(|e| fail(format!("cap: {e}")))?;
     let cap_area: f64 = cap.iter().map(|t| tri_area(&coords, t)).sum();
     let floor_area: f64 = -tris.iter().map(|t| tri_area(&coords, t)).sum::<f64>();
@@ -1000,14 +941,7 @@ pub fn pit_surface(
     tris.extend(walls);
     tris.extend(cap);
     // Every directed edge once, with its reverse: a closed oriented 2-manifold.
-    let mut all: HashSet<(u32, u32)> = HashSet::with_capacity(3 * tris.len());
-    for t in &tris {
-        for k in 0..3 {
-            if !all.insert((t[k], t[(k + 1) % 3])) {
-                return Err(fail("the pit solid repeats a directed edge".into()));
-            }
-        }
-    }
+    let all = directed_edges(&tris, "the pit solid repeats a directed edge")?;
     if let Some((a, b)) = all.iter().find(|(a, b)| !all.contains(&(*b, *a))) {
         return Err(fail(format!("the pit solid is open along edge {a} to {b}")));
     }

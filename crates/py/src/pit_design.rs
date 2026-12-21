@@ -3,16 +3,18 @@ use mineplanning_design::geom2d::{
     self, BoolOp, FillRule, Join, P2, Region, main_ring, normalize, offset_open, offset_region,
 };
 use mineplanning_design::pit_design::{
-    BenchString, DesignRecipe, PitDesign, PitDesignParams, RampRule, RampStation, SegmentOverride,
-    StringKind, VertexPin, bench_shares, design_pit, pit_surface, pit_void, replay_pit_design,
+    BenchString, DesignRecipe, PitDesign, PitDesignParams, RampRule, SegmentOverride, StringKind,
+    VertexPin, bench_shares, design_pit, pit_surface, pit_void, replay_pit_design,
 };
 use mineplanning_design::ramp_volume;
 use mineplanning_design::topo::Topography;
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
-use serde::{Deserialize, Serialize};
 
+use crate::convert::{
+    array_2d_u32, frozen_matrix, make_mesh, opt_slice, read_pts_2d_finite, read_pts_3d,
+};
 use crate::slope_table::PySlopeSectorTable;
 use crate::{GridArgs, SubArgs, frozen, grid, invalid, subblocks, to_py};
 
@@ -23,43 +25,12 @@ fn solver_err(message: String) -> PyErr {
     })
 }
 
-fn xy_array<'py>(py: Python<'py>, pts: &[P2]) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let n = pts.len();
-    let a = PyArray1::from_vec(py, pts.iter().flatten().copied().collect()).reshape([n, 2])?;
-    a.getattr("flags")?.setattr("writeable", false)?;
-    Ok(a)
-}
-
-fn xyz_array<'py>(py: Python<'py>, pts: &[[f64; 3]]) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let n = pts.len();
-    let a = PyArray1::from_vec(py, pts.iter().flatten().copied().collect()).reshape([n, 3])?;
-    a.getattr("flags")?.setattr("writeable", false)?;
-    Ok(a)
-}
-
-fn read_xy(coords: &PyReadonlyArray2<f64>, what: &str) -> PyResult<Vec<P2>> {
-    let a = coords.as_array();
-    if a.ncols() < 2 || a.ncols() > 3 {
-        return Err(invalid(format!("{what} must have shape (n, 2) or (n, 3)")));
-    }
-    let pts: Vec<P2> = a.rows().into_iter().map(|r| [r[0], r[1]]).collect();
-    if pts.iter().flatten().any(|v| !v.is_finite()) {
-        return Err(invalid(format!("{what} must be finite")));
-    }
-    Ok(pts)
-}
-
 fn region_tuple<'py>(py: Python<'py>, region: &Region) -> PyResult<Bound<'py, PyTuple>> {
     let rings: Vec<Bound<'py, PyArray2<f64>>> = region
         .iter()
-        .map(|r| xy_array(py, r))
+        .map(|r| frozen_matrix(py, r))
         .collect::<PyResult<_>>()?;
     PyTuple::new(py, rings)
-}
-
-fn tris_array<'py>(py: Python<'py>, tris: Vec<[u32; 3]>) -> PyResult<Bound<'py, PyArray2<u32>>> {
-    let nf = tris.len();
-    PyArray1::from_vec(py, tris.into_iter().flatten().collect()).reshape([nf, 3])
 }
 
 fn arc_of(arc_step_deg: f64) -> PyResult<f64> {
@@ -105,7 +76,7 @@ fn offset_polygon<'py>(
     join: &str,
     arc_step_deg: f64,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let mut ring = read_xy(&coords, "coords")?;
+    let mut ring = read_pts_2d_finite(&coords, "coords")?;
     if ring.len() < 3 {
         return Err(invalid("a polygon needs at least 3 vertices"));
     }
@@ -169,19 +140,19 @@ fn offset_polyline<'py>(
     coords: PyReadonlyArray2<'py, f64>,
     distance: f64,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let pts = read_xy(&coords, "coords")?;
+    let pts = read_pts_2d_finite(&coords, "coords")?;
     if pts.len() < 2 || !distance.is_finite() {
         return Err(invalid("a polyline needs 2 vertices and a finite distance"));
     }
     let out = offset_open(&pts, distance).map_err(solver_err)?;
-    xy_array(py, &out)
+    frozen_matrix(py, &out)
 }
 
 fn rings_of(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Region> {
     let mut out = Vec::new();
     for item in obj.try_iter()? {
         let arr: PyReadonlyArray2<f64> = item?.extract()?;
-        let r = read_xy(&arr, what)?;
+        let r = read_pts_2d_finite(&arr, what)?;
         if r.len() >= 3 {
             out.push(r);
         }
@@ -266,8 +237,8 @@ fn simplify_polyline<'py>(
     if !(tolerance >= 0.0 && tolerance.is_finite()) {
         return Err(invalid("tolerance must be >= 0"));
     }
-    let pts = read_xy(&coords, "coords")?;
-    xy_array(py, &geom2d::simplify_dp(&pts, tolerance, closed))
+    let pts = read_pts_2d_finite(&coords, "coords")?;
+    frozen_matrix(py, &geom2d::simplify_dp(&pts, tolerance, closed))
 }
 
 /// Clip an open polyline against a closed ring.
@@ -299,8 +270,8 @@ fn clip_polyline<'py>(
     ring: PyReadonlyArray2<'py, f64>,
     keep_inside: bool,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let pts = read_xy(&coords, "coords")?;
-    let ring = read_xy(&ring, "ring")?;
+    let pts = read_pts_2d_finite(&coords, "coords")?;
+    let ring = read_pts_2d_finite(&ring, "ring")?;
     if pts.len() < 2 || ring.len() < 3 {
         return Err(invalid(
             "clip_polyline needs a polyline of 2 or more vertices and a ring of 3 or more",
@@ -356,7 +327,6 @@ fn clip_polyline<'py>(
 ///     of the design validator runs again after smoothing).
 #[pyfunction]
 #[pyo3(signature = (coords, *, closed = false, merge_m = None, min_segment_m = 1.0, min_angle_deg = 15.0, tolerance_m = 0.1, smooth = None, smooth_steps = 4))]
-#[allow(clippy::too_many_arguments)]
 fn clean_string<'py>(
     py: Python<'py>,
     coords: PyReadonlyArray2<'py, f64>,
@@ -378,7 +348,7 @@ fn clean_string<'py>(
             "smooth_steps must be >= 1; got {smooth_steps}"
         )));
     };
-    let mut pts = read_xy(&coords, "coords")?;
+    let mut pts = read_pts_2d_finite(&coords, "coords")?;
     for (v, name) in [
         (min_segment_m, "min_segment_m"),
         (min_angle_deg, "min_angle_deg"),
@@ -420,7 +390,7 @@ fn clean_string<'py>(
             )));
         }
     }
-    xy_array(py, &pts)
+    frozen_matrix(py, &pts)
 }
 
 /// Bench index of an elevation, inclusive at the lower bench boundary.
@@ -526,7 +496,6 @@ fn ramp_volume_constant_radius(
 /// Pappus ramp-volume integral over stations; `ramp_volume_pappus` wraps it.
 #[pyfunction]
 #[pyo3(signature = (chainage, wall_height, curvature, w_eff, wall_angle_deg, switchback, bench = None, bench_slice_m3 = None))]
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn _ramp_volume_pappus<'py>(
     py: Python<'py>,
     chainage: PyReadonlyArray1<'py, f64>,
@@ -551,8 +520,8 @@ fn _ramp_volume_pappus<'py>(
         w_eff.as_slice()?,
         wall_angle_deg.as_slice()?,
         switchback.as_slice()?,
-        bench.as_ref().map(|b| b.as_slice()).transpose()?,
-        bench_slice_m3.as_ref().map(|b| b.as_slice()).transpose()?,
+        opt_slice(&bench)?,
+        opt_slice(&bench_slice_m3)?,
     )
     .map_err(to_py)?;
     Ok((
@@ -564,342 +533,189 @@ fn _ramp_volume_pappus<'py>(
     ))
 }
 
-/// Haul ramp rule for `design_pit`: one ramp from the pit floor to an exit.
-///
-/// A design may carry several rules; each ramp spirals up the walls, may
-/// reverse in switchbacks, and leaves the pit on its exit pose.
-///
-/// Parameters
-/// ----------
-/// exit_point : tuple of float
-///     Target `(x, y, z)` of the ramp top in metres. Without a topography the
-///     ramp leaves the top bench through a flat Dubins exit connector (radius
-///     `min_turn_radius_m`) that ends exactly on this point; with a topography
-///     the ramp stops where it meets the ground and an exit road on the ground
-///     (a planar Dubins path of the same radius) joins it to this point.
-/// exit_azimuth_deg : float
-///     Road azimuth at the exit (degrees clockwise from north). The exit
-///     road ends on this heading; the validator reports an error when the
-///     final heading misses it by more than 0.5 degrees.
-/// width_m : float
-///     Running width of the road in metres.
-/// max_gradient : float, optional
-///     Largest rise over plan run on both road edges and the centreline, in
-///     `(0, 1)`.
-/// clockwise : bool, optional
-///     Spiral direction seen from above while climbing.
-/// single_lane_width_m : float, optional
-///     Narrower width for the bottom `single_lane_benches` benches, tapering
-///     linearly to `width_m` over the next bench.
-/// single_lane_benches : int, optional
-///     Number of bottom benches at the single-lane width.
-/// min_turn_radius_m : float, optional
-///     Smallest centreline turning radius; must exceed `width_m / 2`.
-/// switchback_radius_m : float, optional
-///     Centreline radius of every switchback turn; must exceed `width_m / 2`
-///     and, when switchbacks are requested, be at least `min_turn_radius_m`.
-/// switchback_graded : bool, optional
-///     Whether the road keeps climbing through a switchback (at the gradient
-///     limit on the shorter road edge) instead of turning on a flat pad.
-/// switchback_azimuths_deg : sequence of float, optional
-///     Plan azimuths about the pit floor centroid, in climbing order. The ramp
-///     reverses with a Dubins U-turn at the end of the first bench leg whose
-///     sweep reaches the next azimuth; azimuths never reached are reported as
-///     validation warnings.
-///
-/// Raises
-/// ------
-/// InvalidInput
-///     On non-finite values, `width_m <= 0`, `max_gradient` outside `(0, 1)`,
-///     a single-lane width outside `(0, width_m]`, or a turning or switchback
-///     radius at most half the width.
-#[pyclass(
-    module = "mineplanning",
-    name = "RampRule",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
-#[derive(Clone, PartialEq)]
-pub struct PyRampRule {
-    pub inner: RampRule,
+py_wrapper! {
+    /// Haul ramp rule for `design_pit`: one ramp from the pit floor to an exit.
+    ///
+    /// A design may carry several rules; each ramp spirals up the walls, may
+    /// reverse in switchbacks, and leaves the pit on its exit pose.
+    ///
+    /// Parameters
+    /// ----------
+    /// exit_point : tuple of float
+    ///     Target `(x, y, z)` of the ramp top in metres. Without a topography the
+    ///     ramp leaves the top bench through a flat Dubins exit connector (radius
+    ///     `min_turn_radius_m`) that ends exactly on this point; with a topography
+    ///     the ramp stops where it meets the ground and an exit road on the ground
+    ///     (a planar Dubins path of the same radius) joins it to this point.
+    /// exit_azimuth_deg : float
+    ///     Road azimuth at the exit (degrees clockwise from north). The exit
+    ///     road ends on this heading; the validator reports an error when the
+    ///     final heading misses it by more than 0.5 degrees.
+    /// width_m : float
+    ///     Running width of the road in metres.
+    /// max_gradient : float, optional
+    ///     Largest rise over plan run on both road edges and the centreline, in
+    ///     `(0, 1)`.
+    /// clockwise : bool, optional
+    ///     Spiral direction seen from above while climbing.
+    /// single_lane_width_m : float, optional
+    ///     Narrower width for the bottom `single_lane_benches` benches, tapering
+    ///     linearly to `width_m` over the next bench.
+    /// single_lane_benches : int, optional
+    ///     Number of bottom benches at the single-lane width.
+    /// min_turn_radius_m : float, optional
+    ///     Smallest centreline turning radius; must exceed `width_m / 2`.
+    /// switchback_radius_m : float, optional
+    ///     Centreline radius of every switchback turn; must exceed `width_m / 2`
+    ///     and, when switchbacks are requested, be at least `min_turn_radius_m`.
+    /// switchback_graded : bool, optional
+    ///     Whether the road keeps climbing through a switchback (at the gradient
+    ///     limit on the shorter road edge) instead of turning on a flat pad.
+    /// switchback_azimuths_deg : sequence of float, optional
+    ///     Plan azimuths about the pit floor centroid, in climbing order. The ramp
+    ///     reverses with a Dubins U-turn at the end of the first bench leg whose
+    ///     sweep reaches the next azimuth; azimuths never reached are reported as
+    ///     validation warnings.
+    ///
+    /// Raises
+    /// ------
+    /// InvalidInput
+    ///     On non-finite values, `width_m <= 0`, `max_gradient` outside `(0, 1)`,
+    ///     a single-lane width outside `(0, width_m]`, or a turning or switchback
+    ///     radius at most half the width.
+    pub struct PyRampRule(RampRule) as "RampRule";
 }
 
-#[pymethods]
-impl PyRampRule {
-    #[new]
-    #[pyo3(signature = (*, exit_point, exit_azimuth_deg, width_m, max_gradient = 0.10, clockwise = true, single_lane_width_m = None, single_lane_benches = 0, min_turn_radius_m = 25.0, switchback_radius_m = 25.0, switchback_graded = false, switchback_azimuths_deg = Vec::new()))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        exit_point: (f64, f64, f64),
-        exit_azimuth_deg: f64,
-        width_m: f64,
-        max_gradient: f64,
-        clockwise: bool,
-        single_lane_width_m: Option<f64>,
-        single_lane_benches: u32,
-        min_turn_radius_m: f64,
-        switchback_radius_m: f64,
-        switchback_graded: bool,
-        switchback_azimuths_deg: Vec<f64>,
-    ) -> PyResult<Self> {
-        let inner = RampRule {
-            exit_point: [exit_point.0, exit_point.1, exit_point.2],
-            exit_azimuth_deg,
-            width_m,
-            max_gradient,
-            clockwise,
-            single_lane_width_m,
-            single_lane_benches,
-            min_turn_radius_m,
-            switchback_radius_m,
-            switchback_graded,
-            switchback_azimuths_deg,
-        };
-        inner.validate().map_err(to_py)?;
-        Ok(Self { inner })
-    }
+py_methods! {
+    impl PyRampRule {
+        getters {
+            exit_point: (f64, f64, f64) => |s| (s.exit_point[0], s.exit_point[1], s.exit_point[2]),
+            exit_azimuth_deg: f64,
+            width_m: f64,
+            max_gradient: f64,
+            clockwise: bool,
+            single_lane_width_m: Option<f64>,
+            single_lane_benches: u32,
+            min_turn_radius_m: f64,
+            switchback_radius_m: f64,
+            switchback_graded: bool,
+            clone switchback_azimuths_deg: Vec<f64>,
+        }
+        json: serde_validate(RampRule, "a RampRule");
+        methods {
+            #[new]
+            #[pyo3(signature = (*, exit_point, exit_azimuth_deg, width_m, max_gradient = 0.10, clockwise = true, single_lane_width_m = None, single_lane_benches = 0, min_turn_radius_m = 25.0, switchback_radius_m = 25.0, switchback_graded = false, switchback_azimuths_deg = Vec::new()))]
+            fn new(
+                exit_point: (f64, f64, f64),
+                exit_azimuth_deg: f64,
+                width_m: f64,
+                max_gradient: f64,
+                clockwise: bool,
+                single_lane_width_m: Option<f64>,
+                single_lane_benches: u32,
+                min_turn_radius_m: f64,
+                switchback_radius_m: f64,
+                switchback_graded: bool,
+                switchback_azimuths_deg: Vec<f64>,
+            ) -> PyResult<Self> {
+                let inner = RampRule {
+                    exit_point: [exit_point.0, exit_point.1, exit_point.2],
+                    exit_azimuth_deg,
+                    width_m,
+                    max_gradient,
+                    clockwise,
+                    single_lane_width_m,
+                    single_lane_benches,
+                    min_turn_radius_m,
+                    switchback_radius_m,
+                    switchback_graded,
+                    switchback_azimuths_deg,
+                };
+                inner.validate().map_err(to_py)?;
+                Ok(Self { inner })
+            }
 
-    #[getter]
-    fn exit_point(&self) -> (f64, f64, f64) {
-        let p = self.inner.exit_point;
-        (p[0], p[1], p[2])
-    }
-
-    #[getter]
-    fn exit_azimuth_deg(&self) -> f64 {
-        self.inner.exit_azimuth_deg
-    }
-
-    #[getter]
-    fn width_m(&self) -> f64 {
-        self.inner.width_m
-    }
-
-    #[getter]
-    fn max_gradient(&self) -> f64 {
-        self.inner.max_gradient
-    }
-
-    #[getter]
-    fn clockwise(&self) -> bool {
-        self.inner.clockwise
-    }
-
-    #[getter]
-    fn single_lane_width_m(&self) -> Option<f64> {
-        self.inner.single_lane_width_m
-    }
-
-    #[getter]
-    fn single_lane_benches(&self) -> u32 {
-        self.inner.single_lane_benches
-    }
-
-    #[getter]
-    fn min_turn_radius_m(&self) -> f64 {
-        self.inner.min_turn_radius_m
-    }
-
-    #[getter]
-    fn switchback_radius_m(&self) -> f64 {
-        self.inner.switchback_radius_m
-    }
-
-    #[getter]
-    fn switchback_graded(&self) -> bool {
-        self.inner.switchback_graded
-    }
-
-    #[getter]
-    fn switchback_azimuths_deg(&self) -> Vec<f64> {
-        self.inner.switchback_azimuths_deg.clone()
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner).map_err(|e| invalid(e.to_string()))
-    }
-
-    #[staticmethod]
-    fn from_json(json_str: &str) -> PyResult<Self> {
-        let inner: RampRule = serde_json::from_str(json_str)
-            .map_err(|e| invalid(format!("not a RampRule JSON: {e}")))?;
-        inner.validate().map_err(to_py)?;
-        Ok(Self { inner })
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "RampRule(width_m={}, max_gradient={}, clockwise={})",
-            self.inner.width_m, self.inner.max_gradient, self.inner.clockwise
-        )
-    }
-}
-
-/// One horizontal toe or crest string of a designed pit or dump.
-#[pyclass(
-    module = "mineplanning",
-    name = "BenchString",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
-#[derive(Clone, PartialEq)]
-pub struct PyBenchString {
-    pub(crate) inner: BenchString,
-}
-
-#[pymethods]
-impl PyBenchString {
-    #[getter]
-    fn bench(&self) -> u32 {
-        self.inner.bench
-    }
-
-    #[getter]
-    fn elevation_m(&self) -> f64 {
-        self.inner.elevation
-    }
-
-    #[getter]
-    fn kind(&self) -> &'static str {
-        self.inner.kind.as_str()
-    }
-
-    #[getter]
-    fn ring(&self) -> u32 {
-        self.inner.ring
-    }
-
-    #[getter]
-    fn coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let z = self.inner.elevation;
-        let pts: Vec<[f64; 3]> = self.inner.coords.iter().map(|p| [p[0], p[1], z]).collect();
-        xyz_array(py, &pts)
-    }
-
-    #[getter]
-    fn domain<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i32>>> {
-        frozen(py, self.inner.domain.clone())
-    }
-
-    #[getter]
-    fn azimuth_deg<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.azimuth_deg.clone())
-    }
-
-    #[getter]
-    fn offset_m<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.offset_m.clone())
-    }
-
-    #[getter]
-    fn pinned<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<bool>>> {
-        frozen(py, self.inner.pinned.clone())
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "BenchString(bench={}, kind={:?}, ring={}, {} vertices, elevation_m={})",
-            self.inner.bench,
-            self.inner.kind.as_str(),
-            self.inner.ring,
-            self.inner.coords.len(),
-            self.inner.elevation
-        )
-    }
-}
-
-/// Every design input except the block model and slope table, plus the
-/// resolved ramp anchor, for deterministic replay.
-#[pyclass(
-    module = "mineplanning",
-    name = "DesignRecipe",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
-#[derive(Clone, PartialEq)]
-pub struct PyDesignRecipe {
-    pub inner: DesignRecipe,
-}
-
-#[pymethods]
-impl PyDesignRecipe {
-    #[getter]
-    fn steps(&self) -> Vec<String> {
-        self.inner.steps.clone()
-    }
-
-    #[getter]
-    fn ramp_anchor_rad(&self) -> Option<f64> {
-        self.inner.ramp_anchor_rad
-    }
-
-    #[getter]
-    fn ramp_anchors_rad(&self) -> Vec<f64> {
-        if self.inner.ramp_anchors_rad.is_empty() {
-            self.inner.ramp_anchor_rad.into_iter().collect()
-        } else {
-            self.inner.ramp_anchors_rad.clone()
+            fn __repr__(&self) -> String {
+                format!(
+                    "RampRule(width_m={}, max_gradient={}, clockwise={})",
+                    self.inner.width_m, self.inner.max_gradient, self.inner.clockwise
+                )
+            }
         }
     }
+}
 
-    #[getter]
-    fn has_topography(&self) -> bool {
-        self.inner.params.topography.is_some()
-    }
+py_wrapper! {
+    /// One horizontal toe or crest string of a designed pit or dump.
+    pub struct PyBenchString(BenchString) as "BenchString";
+}
 
-    #[getter]
-    fn n_pins(&self) -> usize {
-        self.inner.pins.len()
-    }
+py_methods! {
+    impl PyBenchString {
+        getters {
+            bench: u32,
+            elevation_m: f64 => |s| s.elevation,
+            as_str kind,
+            ring: u32,
+            frozen domain: i32,
+            frozen azimuth_deg: f64,
+            frozen offset_m: f64,
+            frozen pinned: bool,
+        }
+        methods {
+            #[getter]
+            fn coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+                let z = self.inner.elevation;
+                let pts: Vec<[f64; 3]> = self.inner.coords.iter().map(|p| [p[0], p[1], z]).collect();
+                frozen_matrix(py, &pts)
+            }
 
-    #[getter]
-    fn n_overrides(&self) -> usize {
-        self.inner.overrides.len()
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner).map_err(|e| invalid(e.to_string()))
-    }
-
-    #[staticmethod]
-    fn from_json(json_str: &str) -> PyResult<Self> {
-        let inner: DesignRecipe = serde_json::from_str(json_str)
-            .map_err(|e| invalid(format!("not a DesignRecipe JSON: {e}")))?;
-        Ok(Self { inner })
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "DesignRecipe({} steps, {} pins, {} overrides)",
-            self.inner.steps.len(),
-            self.inner.pins.len(),
-            self.inner.overrides.len()
-        )
+            fn __repr__(&self) -> String {
+                format!(
+                    "BenchString(bench={}, kind={:?}, ring={}, {} vertices, elevation_m={})",
+                    self.inner.bench,
+                    self.inner.kind.as_str(),
+                    self.inner.ring,
+                    self.inner.coords.len(),
+                    self.inner.elevation
+                )
+            }
+        }
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct CoreJson {
-    floor_layer: u32,
-    bench_height: f64,
-    floor_elevation: f64,
-    n_benches: u32,
-    strings: Vec<BenchString>,
-    #[serde(default)]
-    clipped_strings: Vec<BenchString>,
-    ramp: Vec<RampStation>,
-    sections: Vec<Region>,
-    #[serde(default)]
-    sections_no_ramp: Vec<Region>,
-    fractions: Vec<f64>,
-    fractions_no_ramp: Vec<f64>,
-    bench_of_block: Vec<i32>,
-    validation: mineplanning_core::ValidationReport,
-    recipe: DesignRecipe,
-    ramp_passes: u32,
+py_wrapper! {
+    /// Every design input except the block model and slope table, plus the
+    /// resolved ramp anchor, for deterministic replay.
+    pub struct PyDesignRecipe(DesignRecipe) as "DesignRecipe";
+}
+
+py_methods! {
+    impl PyDesignRecipe {
+        getters {
+            clone steps: Vec<String>,
+            ramp_anchor_rad: Option<f64>,
+            ramp_anchors_rad: Vec<f64> => |s| if s.ramp_anchors_rad.is_empty() {
+                s.ramp_anchor_rad.into_iter().collect()
+            } else {
+                s.ramp_anchors_rad.clone()
+            },
+            has_topography: bool => |s| s.params.topography.is_some(),
+            n_pins: usize => |s| s.pins.len(),
+            n_overrides: usize => |s| s.overrides.len(),
+        }
+        json: serde(DesignRecipe, "a DesignRecipe");
+        methods {
+            fn __repr__(&self) -> String {
+                format!(
+                    "DesignRecipe({} steps, {} pins, {} overrides)",
+                    self.inner.steps.len(),
+                    self.inner.pins.len(),
+                    self.inner.overrides.len()
+                )
+            }
+        }
+    }
 }
 
 #[pyclass(
@@ -912,244 +728,120 @@ pub struct PyPitDesignCore {
     inner: PitDesign,
 }
 
-#[pymethods]
-impl PyPitDesignCore {
-    #[getter]
-    fn floor_layer(&self) -> u32 {
-        self.inner.floor_layer
-    }
-
-    /// Pieces of every block (or sub-block) on the bench slabs it crosses: item, bench,
-    /// height share, and plan shares inside the design and no-ramp sections.
-    #[allow(clippy::type_complexity)]
-    #[pyo3(signature = (grid_args, sub_args = None))]
-    fn bench_shares<'py>(
-        &self,
-        py: Python<'py>,
-        grid_args: GridArgs,
-        sub_args: Option<SubArgs>,
-    ) -> PyResult<(
-        Bound<'py, PyArray1<i64>>,
-        Bound<'py, PyArray1<i64>>,
-        Bound<'py, PyArray1<f64>>,
-        Bound<'py, PyArray1<f64>>,
-        Bound<'py, PyArray1<f64>>,
-    )> {
-        let g = grid(grid_args)?;
-        let subs = sub_args.map(|s| subblocks(&g, s)).transpose()?;
-        let shares = bench_shares(&self.inner, &g, subs.as_ref()).map_err(to_py)?;
-        Ok((
-            frozen(py, shares.iter().map(|s| s.item as i64).collect())?,
-            frozen(py, shares.iter().map(|s| s.bench).collect())?,
-            frozen(py, shares.iter().map(|s| s.height).collect())?,
-            frozen(py, shares.iter().map(|s| s.design).collect())?,
-            frozen(py, shares.iter().map(|s| s.no_ramp).collect())?,
-        ))
-    }
-
-    /// Per bench, the bench height times the section area less the no-ramp section area.
-    fn ramp_slice_volumes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.ramp_slice_volumes().map_err(to_py)?)
-    }
-
-    #[getter]
-    fn bench_height(&self) -> f64 {
-        self.inner.bench_height
-    }
-
-    #[getter]
-    fn floor_elevation(&self) -> f64 {
-        self.inner.floor_elevation
-    }
-
-    #[getter]
-    fn n_benches(&self) -> u32 {
-        self.inner.n_benches
-    }
-
-    #[getter]
-    fn ramp_passes(&self) -> u32 {
-        self.inner.ramp_passes
-    }
-
-    #[getter]
-    fn strings(&self) -> Vec<PyBenchString> {
-        self.inner
-            .strings
-            .iter()
-            .map(|s| PyBenchString { inner: s.clone() })
-            .collect()
-    }
-
-    #[getter]
-    fn recipe(&self) -> PyDesignRecipe {
-        PyDesignRecipe {
-            inner: self.inner.recipe.clone(),
+py_methods! {
+    impl PyPitDesignCore {
+        getters {
+            floor_layer: u32,
+            bench_height: f64,
+            floor_elevation: f64,
+            n_benches: u32,
+            ramp_passes: u32,
+            strings: Vec<PyBenchString> => |s| s.strings.iter().cloned().map(PyBenchString::from).collect(),
+            clipped_strings: Vec<PyBenchString> => |s| s.clipped_strings.iter().cloned().map(PyBenchString::from).collect(),
+            wrap recipe: PyDesignRecipe,
+            frozen fractions: f64,
+            frozen fractions_no_ramp: f64,
+            frozen bench_of_block: i32,
+            findings findings => |s| &s.validation.findings,
         }
-    }
+        json: serde(PitDesign, "a DesignedPit");
+        methods {
+            /// Pieces of every block (or sub-block) on the bench slabs it crosses: item, bench,
+            /// height share, and plan shares inside the design and no-ramp sections.
+            #[pyo3(signature = (grid_args, sub_args = None))]
+            fn bench_shares<'py>(
+                &self,
+                py: Python<'py>,
+                grid_args: GridArgs,
+                sub_args: Option<SubArgs>,
+            ) -> PyResult<(
+                Bound<'py, PyArray1<i64>>,
+                Bound<'py, PyArray1<i64>>,
+                Bound<'py, PyArray1<f64>>,
+                Bound<'py, PyArray1<f64>>,
+                Bound<'py, PyArray1<f64>>,
+            )> {
+                let g = grid(grid_args)?;
+                let subs = sub_args.map(|s| subblocks(&g, s)).transpose()?;
+                let shares = bench_shares(&self.inner, &g, subs.as_ref()).map_err(to_py)?;
+                Ok((
+                    frozen(py, shares.iter().map(|s| s.item as i64).collect())?,
+                    frozen(py, shares.iter().map(|s| s.bench).collect())?,
+                    frozen(py, shares.iter().map(|s| s.height).collect())?,
+                    frozen(py, shares.iter().map(|s| s.design).collect())?,
+                    frozen(py, shares.iter().map(|s| s.no_ramp).collect())?,
+                ))
+            }
 
-    #[getter]
-    fn fractions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.fractions.clone())
-    }
+            /// Per bench, the bench height times the section area less the no-ramp section area.
+            fn ramp_slice_volumes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+                frozen(py, self.inner.ramp_slice_volumes().map_err(to_py)?)
+            }
 
-    #[getter]
-    fn fractions_no_ramp<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.fractions_no_ramp.clone())
-    }
+            #[getter]
+            fn sections<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+                let items: Vec<Bound<'py, PyTuple>> = self
+                    .inner
+                    .sections
+                    .iter()
+                    .map(|r| region_tuple(py, r))
+                    .collect::<PyResult<_>>()?;
+                PyList::new(py, items)
+            }
 
-    #[getter]
-    fn bench_of_block<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i32>>> {
-        frozen(py, self.inner.bench_of_block.clone())
-    }
+            #[getter]
+            fn ramp_columns<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                Ok(frozen_cols!(py, &self.inner.ramp, s => {
+                    "bench" => s.level as i32,
+                    "chainage_m" => s.chainage,
+                    "x" => s.p[0],
+                    "y" => s.p[1],
+                    "z" => s.p[2],
+                    "width_m" => s.width,
+                    "radius_m" => s.radius,
+                    "left_x" => s.left[0],
+                    "left_y" => s.left[1],
+                    "right_x" => s.right[0],
+                    "right_y" => s.right[1],
+                    "centreline_gradient" => s.centre_gradient,
+                    "inside_gradient" => s.inside_gradient,
+                    "ramp" => s.ramp as i32,
+                    "switchback" => s.switchback,
+                    "exit" => s.exit,
+                }))
+            }
 
-    #[getter]
-    fn findings(&self) -> Vec<(&'static str, String)> {
-        self.inner
-            .validation
-            .findings
-            .iter()
-            .map(|f| (f.severity.as_str(), f.message.clone()))
-            .collect()
-    }
+            /// The design void below the topography (in-house clipper): coordinates,
+            /// triangles, and the daylight loops as `(n, 3)` arrays.
+            fn void<'py>(
+                &self,
+                py: Python<'py>,
+            ) -> PyResult<(
+                Bound<'py, PyArray2<f64>>,
+                Bound<'py, PyArray2<u32>>,
+                Vec<Bound<'py, PyArray2<f64>>>,
+            )> {
+                let v = pit_void(&self.inner).map_err(to_py)?;
+                let loops = v
+                    .daylight
+                    .iter()
+                    .map(|l| frozen_matrix(py, l))
+                    .collect::<PyResult<Vec<_>>>()?;
+                Ok((
+                    frozen_matrix(py, &v.coords)?,
+                    array_2d_u32(py, &v.triangles)?,
+                    loops,
+                ))
+            }
 
-    #[getter]
-    fn sections<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let items: Vec<Bound<'py, PyTuple>> = self
-            .inner
-            .sections
-            .iter()
-            .map(|r| region_tuple(py, r))
-            .collect::<PyResult<_>>()?;
-        PyList::new(py, items)
-    }
-
-    #[getter]
-    fn ramp_columns<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let st = &self.inner.ramp;
-        let d = PyDict::new(py);
-        let col = |f: fn(&RampStation) -> f64| st.iter().map(f).collect::<Vec<f64>>();
-        d.set_item(
-            "bench",
-            frozen(py, st.iter().map(|s| s.level as i32).collect::<Vec<i32>>())?,
-        )?;
-        d.set_item("chainage_m", frozen(py, col(|s| s.chainage))?)?;
-        d.set_item("x", frozen(py, col(|s| s.p[0]))?)?;
-        d.set_item("y", frozen(py, col(|s| s.p[1]))?)?;
-        d.set_item("z", frozen(py, col(|s| s.p[2]))?)?;
-        d.set_item("width_m", frozen(py, col(|s| s.width))?)?;
-        d.set_item("radius_m", frozen(py, col(|s| s.radius))?)?;
-        d.set_item("left_x", frozen(py, col(|s| s.left[0]))?)?;
-        d.set_item("left_y", frozen(py, col(|s| s.left[1]))?)?;
-        d.set_item("right_x", frozen(py, col(|s| s.right[0]))?)?;
-        d.set_item("right_y", frozen(py, col(|s| s.right[1]))?)?;
-        d.set_item(
-            "centreline_gradient",
-            frozen(py, col(|s| s.centre_gradient))?,
-        )?;
-        d.set_item("inside_gradient", frozen(py, col(|s| s.inside_gradient))?)?;
-        d.set_item(
-            "ramp",
-            frozen(py, st.iter().map(|s| s.ramp as i32).collect::<Vec<i32>>())?,
-        )?;
-        d.set_item(
-            "switchback",
-            frozen(py, st.iter().map(|s| s.switchback).collect::<Vec<bool>>())?,
-        )?;
-        d.set_item(
-            "exit",
-            frozen(py, st.iter().map(|s| s.exit).collect::<Vec<bool>>())?,
-        )?;
-        Ok(d)
-    }
-
-    #[getter]
-    fn clipped_strings(&self) -> Vec<PyBenchString> {
-        self.inner
-            .clipped_strings
-            .iter()
-            .map(|s| PyBenchString { inner: s.clone() })
-            .collect()
-    }
-
-    /// The design void below the topography (in-house clipper): coordinates,
-    /// triangles, and the daylight loops as `(n, 3)` arrays.
-    #[allow(clippy::type_complexity)]
-    fn void<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<(
-        Bound<'py, PyArray2<f64>>,
-        Bound<'py, PyArray2<u32>>,
-        Vec<Bound<'py, PyArray2<f64>>>,
-    )> {
-        let v = pit_void(&self.inner).map_err(to_py)?;
-        let loops = v
-            .daylight
-            .iter()
-            .map(|l| xyz_array(py, l))
-            .collect::<PyResult<Vec<_>>>()?;
-        Ok((
-            xyz_array(py, &v.coords)?,
-            tris_array(py, v.triangles)?,
-            loops,
-        ))
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn surface<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<u32>>)> {
-        let (coords, tris) = pit_surface(&self.inner).map_err(to_py)?;
-        Ok((xyz_array(py, &coords)?, tris_array(py, tris)?))
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        let p = &self.inner;
-        serde_json::to_string(&CoreJson {
-            floor_layer: p.floor_layer,
-            bench_height: p.bench_height,
-            floor_elevation: p.floor_elevation,
-            n_benches: p.n_benches,
-            strings: p.strings.clone(),
-            clipped_strings: p.clipped_strings.clone(),
-            ramp: p.ramp.clone(),
-            sections: p.sections.clone(),
-            sections_no_ramp: p.sections_no_ramp.clone(),
-            fractions: p.fractions.clone(),
-            fractions_no_ramp: p.fractions_no_ramp.clone(),
-            bench_of_block: p.bench_of_block.clone(),
-            validation: p.validation.clone(),
-            recipe: p.recipe.clone(),
-            ramp_passes: p.ramp_passes,
-        })
-        .map_err(|e| invalid(e.to_string()))
-    }
-
-    #[staticmethod]
-    fn from_json(json_str: &str) -> PyResult<Self> {
-        let c: CoreJson = serde_json::from_str(json_str)
-            .map_err(|e| invalid(format!("not a DesignedPit JSON: {e}")))?;
-        Ok(Self {
-            inner: PitDesign {
-                floor_layer: c.floor_layer,
-                bench_height: c.bench_height,
-                floor_elevation: c.floor_elevation,
-                n_benches: c.n_benches,
-                strings: c.strings,
-                clipped_strings: c.clipped_strings,
-                ramp: c.ramp,
-                sections: c.sections,
-                sections_no_ramp: c.sections_no_ramp,
-                fractions: c.fractions,
-                fractions_no_ramp: c.fractions_no_ramp,
-                bench_of_block: c.bench_of_block,
-                validation: c.validation,
-                recipe: c.recipe,
-                ramp_passes: c.ramp_passes,
-            },
-        })
+            fn surface<'py>(
+                &self,
+                py: Python<'py>,
+            ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<u32>>)> {
+                let (coords, tris) = pit_surface(&self.inner).map_err(to_py)?;
+                Ok((frozen_matrix(py, &coords)?, array_2d_u32(py, &tris)?))
+            }
+        }
     }
 }
 
@@ -1181,7 +873,6 @@ pub(crate) fn topography_of(
 
 #[pyfunction]
 #[pyo3(signature = (grid_args, domain, shell, slopes, *, min_floor_width_m, smoothing_radius_m, arc_step_deg, ramps, pins, overrides, anchors = None, topography = None))]
-#[allow(clippy::too_many_arguments)]
 fn _design_pit<'py>(
     py: Python<'py>,
     grid_args: GridArgs<'py>,
@@ -1265,17 +956,9 @@ fn _replay_pit_design<'py>(
     Ok(PyPitDesignCore { inner })
 }
 
-/// A waste dump or stockpile projected in lifts from its toe.
-#[pyclass(
-    module = "mineplanning",
-    name = "DesignedDump",
-    frozen,
-    eq,
-    skip_from_py_object
-)]
-#[derive(Clone, PartialEq)]
-pub struct PyDesignedDump {
-    inner: DumpDesign,
+py_wrapper! {
+    /// A waste dump or stockpile projected in lifts from its toe.
+    pub struct PyDesignedDump(DumpDesign) as "DesignedDump";
 }
 
 fn dump_strings(d: &DumpDesign) -> Vec<BenchString> {
@@ -1312,107 +995,64 @@ fn dump_strings(d: &DumpDesign) -> Vec<BenchString> {
     out
 }
 
-#[pymethods]
-impl PyDesignedDump {
-    #[getter]
-    fn strings(&self) -> Vec<PyBenchString> {
-        dump_strings(&self.inner)
-            .into_iter()
-            .map(|inner| PyBenchString { inner })
-            .collect()
-    }
+py_methods! {
+    impl PyDesignedDump {
+        getters {
+            strings: Vec<PyBenchString> => |s| dump_strings(s).into_iter().map(PyBenchString::from).collect(),
+            volume_m3: f64 => |s| s.volume,
+            lift_count: usize => |s| s.lifts.len(),
+            stop_reason: String => |s| s.stop.clone(),
+            draped: bool,
+            frozen toe_elevations: f64 => |s| s.toe_zs.clone(),
+        }
+        json: serde(DumpDesign, "a DesignedDump");
+        methods {
+            #[getter]
+            fn lift_columns<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                let l = &self.inner.lifts;
+                let d = frozen_cols!(py, l, x => {
+                    "base_z" => x.base_z,
+                    "top_z" => x.top_z,
+                    "base_area_m2" => x.base_area,
+                    "mid_area_m2" => x.mid_area,
+                    "top_area_m2" => x.top_area,
+                    "volume_m3" => x.volume,
+                });
+                d.set_item("lift", frozen(py, (0..l.len() as i32).collect())?)?;
+                Ok(d)
+            }
 
-    #[getter]
-    fn volume_m3(&self) -> f64 {
-        self.inner.volume
-    }
+            /// Closed triangulated solid of the dump as a protocol `mesh` in metres.
+            ///
+            /// Horizontal dumps are the stacked lift frustums with flat berms. A draped
+            /// dump is a height field between the ground and the dump top (the lower
+            /// repose-cone envelope, capped at the last lift top and lowered by the berm
+            /// setbacks) on slabs at every toe vertex and a plan grid of 1/256 of the toe
+            /// diagonal; its volume matches `volume_m3` to the grid resolution.
+            ///
+            /// Returns
+            /// -------
+            /// Mesh
+            ///     Outward-facing closed mesh.
+            fn to_surface<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                let (coords, tris) = dump_surface(&self.inner).map_err(to_py)?;
+                make_mesh(py, &coords, &tris, None, Some("m"))
+            }
 
-    #[getter]
-    fn lift_count(&self) -> usize {
-        self.inner.lifts.len()
-    }
-
-    #[getter]
-    fn stop_reason(&self) -> String {
-        self.inner.stop.clone()
-    }
-
-    #[getter]
-    fn draped(&self) -> bool {
-        self.inner.draped
-    }
-
-    #[getter]
-    fn toe_elevations<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        frozen(py, self.inner.toe_zs.clone())
-    }
-
-    #[getter]
-    fn lift_columns<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let l = &self.inner.lifts;
-        let d = PyDict::new(py);
-        let col = |f: fn(&mineplanning_design::dump_design::DumpLift) -> f64| {
-            l.iter().map(f).collect::<Vec<f64>>()
-        };
-        d.set_item(
-            "lift",
-            frozen(py, (0..l.len() as i32).collect::<Vec<i32>>())?,
-        )?;
-        d.set_item("base_z", frozen(py, col(|x| x.base_z))?)?;
-        d.set_item("top_z", frozen(py, col(|x| x.top_z))?)?;
-        d.set_item("base_area_m2", frozen(py, col(|x| x.base_area))?)?;
-        d.set_item("mid_area_m2", frozen(py, col(|x| x.mid_area))?)?;
-        d.set_item("top_area_m2", frozen(py, col(|x| x.top_area))?)?;
-        d.set_item("volume_m3", frozen(py, col(|x| x.volume))?)?;
-        Ok(d)
-    }
-
-    /// Closed triangulated solid of the dump as a protocol `mesh` in metres.
-    ///
-    /// Horizontal dumps are the stacked lift frustums with flat berms. A draped
-    /// dump is a height field between the ground and the dump top (the lower
-    /// repose-cone envelope, capped at the last lift top and lowered by the berm
-    /// setbacks) on slabs at every toe vertex and a plan grid of 1/256 of the toe
-    /// diagonal; its volume matches `volume_m3` to the grid resolution.
-    ///
-    /// Returns
-    /// -------
-    /// Mesh
-    ///     Outward-facing closed mesh.
-    fn to_surface<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let (coords, tris) = dump_surface(&self.inner).map_err(to_py)?;
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("length_unit", "m")?;
-        py.import("mineplanning._protocol")?.getattr("Mesh")?.call(
-            (xyz_array(py, &coords)?, tris_array(py, tris)?),
-            Some(&kwargs),
-        )
-    }
-
-    fn to_json(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner).map_err(|e| invalid(e.to_string()))
-    }
-
-    #[staticmethod]
-    fn from_json(json_str: &str) -> PyResult<Self> {
-        let inner: DumpDesign = serde_json::from_str(json_str)
-            .map_err(|e| invalid(format!("not a DesignedDump JSON: {e}")))?;
-        Ok(Self { inner })
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "DesignedDump({} lifts, volume_m3={:.1}, stop={:?})",
-            self.inner.lifts.len(),
-            self.inner.volume,
-            self.inner.stop
-        )
+            fn __repr__(&self) -> String {
+                format!(
+                    "DesignedDump({} lifts, volume_m3={:.1}, stop={:?})",
+                    self.inner.lifts.len(),
+                    self.inner.volume,
+                    self.inner.stop
+                )
+            }
+        }
     }
 }
 
 #[pyfunction]
 #[pyo3(signature = (toe, repose_angle_deg, lift_height_m, berm_setback_m, max_lifts, target_elevation_m, target_volume_m3, arc_step_deg, topography = None))]
-#[allow(clippy::too_many_arguments)]
 fn _design_dump<'py>(
     py: Python<'py>,
     toe: PyReadonlyArray2<'py, f64>,
@@ -1425,11 +1065,7 @@ fn _design_dump<'py>(
     arc_step_deg: f64,
     topography: Option<(PyReadonlyArray2<'py, f64>, PyReadonlyArray2<'py, i64>)>,
 ) -> PyResult<PyDesignedDump> {
-    let a = toe.as_array();
-    if a.ncols() != 3 {
-        return Err(invalid("toe must have shape (n, 3)"));
-    }
-    let pts: Vec<[f64; 3]> = a.rows().into_iter().map(|r| [r[0], r[1], r[2]]).collect();
+    let pts = read_pts_3d(&toe, "toe")?;
     let params = DumpParams {
         repose_angle_deg,
         lift_height_m,

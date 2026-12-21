@@ -1,4 +1,4 @@
-use mineplanning_core::MineplanningError;
+use mineplanning_core::{MineplanningError, from_json_str, to_json_string};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,12 +214,11 @@ impl StopeRules {
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let parsed: Self = serde_json::from_str(text)
-            .map_err(|e| MineplanningError::InvalidInput(format!("not a StopeRules JSON: {e}")))?;
+        let parsed: Self = from_json_str(text, "StopeRules")?;
         Self::new(
             parsed.length_m,
             parsed.true_width_m,

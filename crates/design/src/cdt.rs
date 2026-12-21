@@ -9,13 +9,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::geom2d::{P2, cross, signed_area, sub};
+use crate::geom2d::{P2, Ring, bbox_contains, cross, signed_area, sub};
+use crate::util::assign_holes_to_outers;
 
 #[derive(Clone, Copy, Debug)]
 struct Node {
     i: usize,
-    x: f64,
-    y: f64,
+    p: P2,
     prev: usize,
     next: usize,
 }
@@ -26,17 +26,17 @@ struct List {
 
 /// Earcut's orientation measure: negative for a counter-clockwise (convex) turn.
 fn area(p: &Node, q: &Node, r: &Node) -> f64 {
-    (q.y - p.y) * (r.x - q.x) - (q.x - p.x) * (r.y - q.y)
+    cross(sub(r.p, q.p), sub(q.p, p.p))
 }
 
 fn equals(p: &Node, q: &Node) -> bool {
-    p.x == q.x && p.y == q.y
+    p.p == q.p
 }
 
-fn point_in_triangle(a: (f64, f64), b: (f64, f64), c: (f64, f64), p: (f64, f64)) -> bool {
-    (c.0 - p.0) * (a.1 - p.1) >= (a.0 - p.0) * (c.1 - p.1)
-        && (a.0 - p.0) * (b.1 - p.1) >= (b.0 - p.0) * (a.1 - p.1)
-        && (b.0 - p.0) * (c.1 - p.1) >= (c.0 - p.0) * (b.1 - p.1)
+fn point_in_triangle(a: P2, b: P2, c: P2, p: P2) -> bool {
+    cross(sub(c, p), sub(a, p)) >= 0.0
+        && cross(sub(a, p), sub(b, p)) >= 0.0
+        && cross(sub(b, p), sub(c, p)) >= 0.0
 }
 
 fn sign(v: f64) -> i32 {
@@ -50,7 +50,15 @@ fn sign(v: f64) -> i32 {
 }
 
 fn on_segment(p: &Node, q: &Node, r: &Node) -> bool {
-    q.x <= p.x.max(r.x) && q.x >= p.x.min(r.x) && q.y <= p.y.max(r.y) && q.y >= p.y.min(r.y)
+    bbox_contains(
+        &[
+            p.p[0].min(r.p[0]),
+            p.p[1].min(r.p[1]),
+            p.p[0].max(r.p[0]),
+            p.p[1].max(r.p[1]),
+        ],
+        q.p,
+    )
 }
 
 fn intersects(p1: &Node, q1: &Node, p2: &Node, q2: &Node) -> bool {
@@ -70,8 +78,7 @@ impl List {
         let k = self.n.len();
         let mut node = Node {
             i,
-            x: p[0],
-            y: p[1],
+            p,
             prev: k,
             next: k,
         };
@@ -149,19 +156,18 @@ impl List {
             return false;
         }
         let (na, nb, nc) = (self.n[a], self.n[b], self.n[c]);
-        let x0 = na.x.min(nb.x).min(nc.x);
-        let y0 = na.y.min(nb.y).min(nc.y);
-        let x1 = na.x.max(nb.x).max(nc.x);
-        let y1 = na.y.max(nb.y).max(nc.y);
+        let bb = [
+            na.p[0].min(nb.p[0]).min(nc.p[0]),
+            na.p[1].min(nb.p[1]).min(nc.p[1]),
+            na.p[0].max(nb.p[0]).max(nc.p[0]),
+            na.p[1].max(nb.p[1]).max(nc.p[1]),
+        ];
         let mut p = nc.next;
         while p != a {
             let np = self.n[p];
-            if np.x >= x0
-                && np.x <= x1
-                && np.y >= y0
-                && np.y <= y1
+            if bbox_contains(&bb, np.p)
                 && !(equals(&np, &na) || equals(&np, &nb) || equals(&np, &nc))
-                && point_in_triangle((na.x, na.y), (nb.x, nb.y), (nc.x, nc.y), (np.x, np.y))
+                && point_in_triangle(na.p, nb.p, nc.p, np.p)
                 && self.a(np.prev, p, np.next) >= 0.0
             {
                 return false;
@@ -182,16 +188,16 @@ impl List {
 
     fn middle_inside(&self, a: usize, b: usize) -> bool {
         let (px, py) = (
-            0.5 * (self.n[a].x + self.n[b].x),
-            0.5 * (self.n[a].y + self.n[b].y),
+            0.5 * (self.n[a].p[0] + self.n[b].p[0]),
+            0.5 * (self.n[a].p[1] + self.n[b].p[1]),
         );
         let mut p = a;
         let mut inside = false;
         loop {
             let (np, nn) = (self.n[p], self.n[self.n[p].next]);
-            if (np.y > py) != (nn.y > py)
-                && nn.y != np.y
-                && px < (nn.x - np.x) * (py - np.y) / (nn.y - np.y) + np.x
+            if (np.p[1] > py) != (nn.p[1] > py)
+                && nn.p[1] != np.p[1]
+                && px < (nn.p[0] - np.p[0]) * (py - np.p[1]) / (nn.p[1] - np.p[1]) + np.p[0]
             {
                 inside = !inside;
             }
@@ -327,8 +333,6 @@ impl List {
             while b != self.n[a].prev {
                 if self.n[a].i != self.n[b].i && self.valid_diagonal(a, b) {
                     let c = self.split(a, b);
-                    let an = self.n[a].next;
-                    let _ = an;
                     let a1 = self.filter(a);
                     let c1 = self.filter(c);
                     return self.earcut(a1, out, 0) && self.earcut(c1, out, 0);
@@ -347,7 +351,7 @@ impl List {
         let mut best = start;
         loop {
             let (np, nb) = (self.n[p], self.n[best]);
-            if np.x < nb.x || (np.x == nb.x && np.y < nb.y) {
+            if np.p[0] < nb.p[0] || (np.p[0] == nb.p[0] && np.p[1] < nb.p[1]) {
                 best = p;
             }
             p = np.next;
@@ -363,17 +367,17 @@ impl List {
     }
 
     fn hole_bridge(&self, hole: usize, outer: usize) -> Option<usize> {
-        let (hx, hy) = (self.n[hole].x, self.n[hole].y);
+        let [hx, hy] = self.n[hole].p;
         let mut qx = f64::NEG_INFINITY;
         let mut m: Option<usize> = None;
         let mut p = outer;
         loop {
             let (np, nn) = (self.n[p], self.n[self.n[p].next]);
-            if hy <= np.y && hy >= nn.y && nn.y != np.y {
-                let x = np.x + (hy - np.y) * (nn.x - np.x) / (nn.y - np.y);
+            if hy <= np.p[1] && hy >= nn.p[1] && nn.p[1] != np.p[1] {
+                let x = np.p[0] + (hy - np.p[1]) * (nn.p[0] - np.p[0]) / (nn.p[1] - np.p[1]);
                 if x <= hx && x > qx {
                     qx = x;
-                    m = Some(if np.x < nn.x { p } else { np.next });
+                    m = Some(if np.p[0] < nn.p[0] { p } else { np.next });
                     if x == hx {
                         return m;
                     }
@@ -386,23 +390,24 @@ impl List {
         }
         let mut m = m?;
         let stop = m;
-        let (mx, my) = (self.n[m].x, self.n[m].y);
+        let [mx, my] = self.n[m].p;
         let mut tan_min = f64::INFINITY;
         let mut p = m;
         loop {
             let np = self.n[p];
             let (ax, cx) = if hy < my { (hx, qx) } else { (qx, hx) };
-            if hx >= np.x
-                && np.x >= mx
-                && hx != np.x
-                && point_in_triangle((ax, hy), (mx, my), (cx, hy), (np.x, np.y))
+            if hx >= np.p[0]
+                && np.p[0] >= mx
+                && hx != np.p[0]
+                && point_in_triangle([ax, hy], [mx, my], [cx, hy], np.p)
             {
-                let tan = (hy - np.y).abs() / (hx - np.x);
+                let tan = (hy - np.p[1]).abs() / (hx - np.p[0]);
                 if self.locally_inside(p, hole)
                     && (tan < tan_min
                         || (tan == tan_min
-                            && (np.x > self.n[m].x
-                                || (np.x == self.n[m].x && self.sector_contains_sector(m, p)))))
+                            && (np.p[0] > self.n[m].p[0]
+                                || (np.p[0] == self.n[m].p[0]
+                                    && self.sector_contains_sector(m, p)))))
                 {
                     m = p;
                     tan_min = tan;
@@ -431,10 +436,9 @@ fn earcut_polygon(
         }
     }
     queue.sort_by(|&a, &b| {
-        l.n[a]
-            .x
-            .total_cmp(&l.n[b].x)
-            .then(l.n[a].y.total_cmp(&l.n[b].y))
+        l.n[a].p[0]
+            .total_cmp(&l.n[b].p[0])
+            .then(l.n[a].p[1].total_cmp(&l.n[b].p[1]))
     });
     for h in queue {
         let bridge = l.hole_bridge(h, start)?;
@@ -450,16 +454,25 @@ fn earcut_polygon(
     }
 }
 
-/// Puts back ring vertices that ear clipping dropped as collinear: each run of
-/// them lies on one triangle edge, which is split into a fan from the opposite
-/// vertex. Fails when a ring edge is still missing.
-fn reinsert(tris: &mut Vec<[usize; 3]>, ranges: &[(usize, usize)]) -> Result<(), String> {
-    let mut owner: HashMap<(usize, usize), usize> = HashMap::with_capacity(3 * tris.len());
+fn edge_owners(tris: &[[usize; 3]]) -> HashMap<(usize, usize), usize> {
+    let mut owner = HashMap::with_capacity(3 * tris.len());
     for (t, tr) in tris.iter().enumerate() {
         for k in 0..3 {
             owner.insert((tr[k], tr[(k + 1) % 3]), t);
         }
     }
+    owner
+}
+
+fn folded(pts: &[P2], t: &[usize; 3]) -> bool {
+    cross(sub(pts[t[1]], pts[t[0]]), sub(pts[t[2]], pts[t[0]])) <= 0.0
+}
+
+/// Puts back ring vertices that ear clipping dropped as collinear: each run of
+/// them lies on one triangle edge, which is split into a fan from the opposite
+/// vertex. Fails when a ring edge is still missing.
+fn reinsert(tris: &mut Vec<[usize; 3]>, ranges: &[(usize, usize)]) -> Result<(), String> {
+    let mut owner = edge_owners(tris);
     for &(s, e) in ranges {
         let m = e - s;
         let at = |i: usize| s + i % m;
@@ -527,12 +540,7 @@ fn incircle(a: P2, b: P2, c: P2, d: P2) -> (f64, f64) {
 
 /// Lawson flips of every non-constraint edge until all are locally Delaunay.
 fn delaunay_flips(pts: &[P2], tris: &mut [[usize; 3]], constraints: &HashSet<(usize, usize)>) {
-    let mut owner: HashMap<(usize, usize), usize> = HashMap::with_capacity(3 * tris.len());
-    for (t, tr) in tris.iter().enumerate() {
-        for k in 0..3 {
-            owner.insert((tr[k], tr[(k + 1) % 3]), t);
-        }
-    }
+    let mut owner = edge_owners(tris);
     let key = |a: usize, b: usize| (a.min(b), a.max(b));
     let mut stack: Vec<(usize, usize)> = Vec::new();
     for tr in tris.iter() {
@@ -623,16 +631,20 @@ pub fn triangulate(rings: &[(Vec<u32>, Vec<P2>)]) -> Result<Vec<[u32; 3]>, Strin
             holes.push(k);
         }
     }
+    let outer_info: Vec<(&Ring, f64)> = outers
+        .iter()
+        .map(|&o| (&rings[o].1, signed_area(&rings[o].1)))
+        .collect();
+    let hole_rings: Vec<&Ring> = holes.iter().map(|&h| &rings[h].1).collect();
     let mut owned: Vec<Vec<usize>> = vec![Vec::new(); rings.len()];
-    for &h in &holes {
-        let p = rings[h].1[0];
-        let host = outers
-            .iter()
-            .copied()
-            .filter(|&o| crate::geom2d::winding(p, std::slice::from_ref(&rings[o].1)) != 0)
-            .min_by(|&x, &y| signed_area(&rings[x].1).total_cmp(&signed_area(&rings[y].1)));
+    for (&h, host) in holes
+        .iter()
+        .zip(assign_holes_to_outers(&outer_info, &hole_rings, |_, _| {
+            true
+        }))
+    {
         match host {
-            Some(o) => owned[o].push(h),
+            Some(oi) => owned[outers[oi]].push(h),
             None => return Err(format!("hole ring {h} lies in no outer ring")),
         }
     }
@@ -656,10 +668,7 @@ pub fn triangulate(rings: &[(Vec<u32>, Vec<P2>)]) -> Result<Vec<[u32; 3]>, Strin
         let mut tris = earcut_polygon((&pts[s0..e0], &local[s0..e0]), &hole_refs)
             .ok_or_else(|| format!("ear clipping failed on outer ring {o}"))?;
         reinsert(&mut tris, &ranges)?;
-        if let Some(t) = tris
-            .iter()
-            .find(|t| cross(sub(pts[t[1]], pts[t[0]]), sub(pts[t[2]], pts[t[0]])) <= 0.0)
-        {
+        if let Some(t) = tris.iter().find(|t| folded(&pts, t)) {
             return Err(format!(
                 "a triangle {t:?} of outer ring {o} is flat or folded"
             ));
@@ -681,10 +690,7 @@ pub fn triangulate(rings: &[(Vec<u32>, Vec<P2>)]) -> Result<Vec<[u32; 3]>, Strin
             }
         }
         delaunay_flips(&pts, &mut tris, &constraints);
-        if tris
-            .iter()
-            .any(|t| cross(sub(pts[t[1]], pts[t[0]]), sub(pts[t[2]], pts[t[0]])) <= 0.0)
-        {
+        if tris.iter().any(|t| folded(&pts, t)) {
             return Err(format!("edge flips folded a triangle of outer ring {o}"));
         }
         out.extend(tris.iter().map(|t| [gid[t[0]], gid[t[1]], gid[t[2]]]));

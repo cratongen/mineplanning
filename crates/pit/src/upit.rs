@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 
 use mineplanning_core::{
-    BlockGrid, BlockValuation, Column, ColumnValues, EconomicModel, MineplanningError, NeumaierSum,
-    ScenarioAttributes, Table, evaluate_economics, evaluate_expected_economics,
+    BlockGrid, BlockValuation, Column, EconomicModel, MineplanningError, NeumaierSum,
+    ScenarioAttributes, Table, evaluate_economics, evaluate_expected_economics, from_json_str,
+    to_json_string,
 };
-use mineplanning_solver::{PrecedenceGraph, SelectionRule, SolveRecord, solve_max_closure};
+use mineplanning_solver::{
+    PrecedenceGraph, PseudoflowWorkspace, SelectionRule, SolveRecord, pseudoflow::run_workspace,
+    solve_max_closure,
+};
 use serde::{Deserialize, Serialize};
 
 /// Ultimate pit or single nested shell result at one revenue factor.
@@ -23,57 +27,21 @@ pub struct PitResult {
 
 impl PitResult {
     pub fn to_table(&self) -> Table {
-        let blocks = self.mask.iter().filter(|&&b| b).count() as i64;
-        Table {
-            columns: vec![
-                Column {
-                    name: "revenue_factor".into(),
-                    unit: None,
-                    values: ColumnValues::F64(vec![self.revenue_factor]),
-                },
-                Column {
-                    name: "blocks".into(),
-                    unit: None,
-                    values: ColumnValues::I64(vec![blocks]),
-                },
-                Column {
-                    name: "total_tonnes".into(),
-                    unit: Some("t".into()),
-                    values: ColumnValues::F64(vec![self.total_tonnes]),
-                },
-                Column {
-                    name: "ore_tonnes".into(),
-                    unit: Some("t".into()),
-                    values: ColumnValues::F64(vec![self.ore_tonnes]),
-                },
-                Column {
-                    name: "waste_tonnes".into(),
-                    unit: Some("t".into()),
-                    values: ColumnValues::F64(vec![self.waste_tonnes]),
-                },
-                Column {
-                    name: "strip_ratio".into(),
-                    unit: None,
-                    values: ColumnValues::F64(vec![self.strip_ratio]),
-                },
-                Column {
-                    name: "total_value".into(),
-                    unit: Some("currency".into()),
-                    values: ColumnValues::F64(vec![self.total_value]),
-                },
-            ],
-            crs: None,
-            length_unit: None,
-        }
+        let mut columns = vec![Column::f64(
+            "revenue_factor",
+            None,
+            vec![self.revenue_factor],
+        )];
+        columns.extend(pit_summary_columns(std::iter::once(self), true));
+        Table::new(columns)
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| MineplanningError::InvalidInput(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let res: Self = serde_json::from_str(text)
-            .map_err(|e| MineplanningError::InvalidInput(format!("not a PitResult JSON: {e}")))?;
+        let res: Self = from_json_str(text, "PitResult")?;
         if !(res.revenue_factor.is_finite() && res.revenue_factor > 0.0) {
             return Err(MineplanningError::InvalidInput(
                 "revenue_factor must be finite and > 0".into(),
@@ -86,6 +54,60 @@ impl PitResult {
         }
         Ok(res)
     }
+}
+
+pub(crate) fn pit_summary_columns<'a>(
+    pits: impl Iterator<Item = &'a PitResult>,
+    include_total_value: bool,
+) -> Vec<Column> {
+    let mut blocks = Vec::new();
+    let mut total_tonnes = Vec::new();
+    let mut ore_tonnes = Vec::new();
+    let mut waste_tonnes = Vec::new();
+    let mut strip_ratio = Vec::new();
+    let mut total_value = Vec::new();
+    for p in pits {
+        blocks.push(p.mask.iter().filter(|&&b| b).count() as i64);
+        total_tonnes.push(p.total_tonnes);
+        ore_tonnes.push(p.ore_tonnes);
+        waste_tonnes.push(p.waste_tonnes);
+        strip_ratio.push(p.strip_ratio);
+        if include_total_value {
+            total_value.push(p.total_value);
+        }
+    }
+    let mut columns = vec![
+        Column::i64("blocks", blocks),
+        Column::f64("total_tonnes", Some("t"), total_tonnes),
+        Column::f64("ore_tonnes", Some("t"), ore_tonnes),
+        Column::f64("waste_tonnes", Some("t"), waste_tonnes),
+        Column::f64("strip_ratio", None, strip_ratio),
+    ];
+    if include_total_value {
+        columns.push(Column::f64("total_value", Some("currency"), total_value));
+    }
+    columns
+}
+
+pub(crate) fn solve_closure_step(
+    workspace: &mut Option<PseudoflowWorkspace>,
+    graph: &PrecedenceGraph,
+    weights: &[f64],
+    rule: SelectionRule,
+    warm_start: bool,
+) -> Result<(Vec<bool>, SolveRecord), MineplanningError> {
+    if let Some(ws) = workspace.as_mut() {
+        ws.warm_update(graph, weights)?;
+        let record = run_workspace(graph, ws, rule, true)?;
+        return Ok((ws.closure_mask(graph), record));
+    }
+    let mut ws = PseudoflowWorkspace::new(graph, weights)?;
+    let record = run_workspace(graph, &mut ws, rule, false)?;
+    let mask = ws.closure_mask(graph);
+    if warm_start {
+        *workspace = Some(ws);
+    }
+    Ok((mask, record))
 }
 
 /// Assemble a [`PitResult`] from a closure `mask`, `val`, and `record`.

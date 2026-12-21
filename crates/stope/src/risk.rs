@@ -4,20 +4,21 @@
 
 use std::collections::BTreeMap;
 
-use mineplanning_core::{Column, EconomicModel, MineplanningError, Table};
+use mineplanning_core::{
+    Column, EconomicModel, MineplanningError, Table, from_json_str, to_json_string,
+};
 use mineplanning_solver::MipSettings;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::conflict::{ConflictGraph, PillarRules, build_pillar_conflicts};
+use crate::conflict::{PillarRules, build_pillar_conflicts};
 use crate::framework::{GridSpec, StopeFramework};
 use crate::reserves::{
     BlockAttributes, BlockFractions, Realisations, Recourse, StopeSelectionResult,
-    exact_block_fractions, f64_col, i32_col, pick, scenario_inputs, scenario_mass,
-    select_and_evaluate,
+    exact_block_fractions, pick, route_scenario_mass, scenario_inputs, select_and_evaluate,
 };
 use crate::rules::StopeRules;
-use crate::section_dp::{StopeCandidatePool, generate_stope_candidates};
+use crate::section_dp::{StopeCandidate, generate_stope_candidates};
 
 /// A block counts as inside a stope when the diluted solid holds more than this fraction of
 /// its volume, which leaves out the slivers that clipping a dipping solid can leave on a
@@ -194,15 +195,15 @@ impl Rows {
         let mut summary: Vec<Column> = Vec::new();
         let mut by_realisation: Vec<Column> = Vec::new();
         for (name, key) in self.names.iter().zip(&self.keys) {
-            summary.push(i32_col(name, key.clone()));
-            by_realisation.push(i32_col(
-                name,
+            summary.push(Column::i32(*name, key.clone()));
+            by_realisation.push(Column::i32(
+                *name,
                 key.iter()
                     .flat_map(|&k| std::iter::repeat_n(k, s))
                     .collect(),
             ));
         }
-        by_realisation.push(i32_col(
+        by_realisation.push(Column::i32(
             "realisation",
             self.data.iter().flat_map(|_| 0..s as i32).collect(),
         ));
@@ -213,14 +214,14 @@ impl Rows {
                 .map(|row| spread(&row[t], quantiles))
                 .collect();
             for (j, stat) in stats.iter().enumerate() {
-                summary.push(f64_col(
-                    &format!("{name}_{stat}"),
+                summary.push(Column::f64(
+                    format!("{name}_{stat}"),
                     *unit,
                     spreads.iter().map(|v| v[j]).collect(),
                 ));
             }
-            by_realisation.push(f64_col(
-                name,
+            by_realisation.push(Column::f64(
+                *name,
                 *unit,
                 self.data
                     .iter()
@@ -228,10 +229,11 @@ impl Rows {
                     .collect(),
             ));
         }
-        let table = |columns| Table {
-            columns,
-            crs: grid.crs.clone(),
-            length_unit: grid.length_unit.clone(),
+        let table = |columns| {
+            let mut t = Table::new(columns);
+            t.crs = grid.crs.clone();
+            t.length_unit = grid.length_unit.clone();
+            t
         };
         (table(summary), table(by_realisation))
     }
@@ -289,7 +291,7 @@ impl RealisationStopes {
         let at = rows.names.len() + 1;
         by_realisation
             .columns
-            .insert(at, i32_col("n_stopes", counts));
+            .insert(at, Column::i32("n_stopes", counts));
         (summary, by_realisation)
     }
 
@@ -310,12 +312,11 @@ impl RealisationStopes {
     }
 
     pub fn to_json(&self) -> Result<String, MineplanningError> {
-        serde_json::to_string(self).map_err(|e| invalid(e.to_string()))
+        to_json_string(self)
     }
 
     pub fn from_json(text: &str) -> Result<Self, MineplanningError> {
-        let res: Self = serde_json::from_str(text)
-            .map_err(|e| invalid(format!("not a RealisationStopes JSON: {e}")))?;
+        let res: Self = from_json_str(text, "RealisationStopes")?;
         check_quantiles(&res.quantiles)?;
         let Some(first) = res.results.first() else {
             return Err(invalid("RealisationStopes needs one result".into()));
@@ -378,31 +379,7 @@ pub fn solve_realisation_stopes(
     check_quantiles(quantiles)?;
     let n = framework.grid.to_block_grid()?.n_blocks();
     let s = real.n_scenarios;
-    if s == 0 {
-        return Err(invalid(
-            "grade realisations need at least one realisation".into(),
-        ));
-    }
-    if real.grades.len() != n * s {
-        return Err(invalid(format!(
-            "the grade realisations need {n} x {s} entries; got {}",
-            real.grades.len()
-        )));
-    }
-    for (what, len) in [
-        ("density", Some(real.density.len())),
-        ("domain", real.domain.map(<[i32]>::len)),
-    ] {
-        if let Some(len) = len
-            && len != n
-            && len != n * s
-        {
-            return Err(invalid(format!(
-                "{what} must have one entry per block ({n}) or one per block and realisation ({}); got {len}",
-                n * s
-            )));
-        }
-    }
+    real.validate_lengths(n)?;
     let mut included = vec![0u32; n];
     let mut results = Vec::with_capacity(s);
     for k in 0..s {
@@ -509,30 +486,12 @@ pub fn stope_risk_profile(
                  not keep; select it without fractions"
             )));
         }
-        let pool = StopeCandidatePool {
-            candidates: layout.selected.clone(),
-        };
-        let mut candidate_ids: Vec<u32> = pool.candidates.iter().map(|c| c.id).collect();
-        candidate_ids.sort_unstable();
-        // scenario_inputs reads the candidates of a graph; here, the stopes of the layout.
-        let graph = ConflictGraph {
-            pillars: PillarRules {
-                mode: layout.mode,
-                rib_pillar_m: 0.0,
-                sill_pillar_m: 0.0,
-                substope_pillar_m: 0.0,
-            },
-            candidate_ids,
-            edges: Vec::new(),
-            touching: Vec::new(),
-            cliques: Vec::new(),
-            n_components: 0,
-        };
+        let mut cands: Vec<&StopeCandidate> = layout.selected.iter().collect();
+        cands.sort_by_key(|c| c.id);
         let inputs = scenario_inputs(
             &layout.framework,
             &layout.rules,
-            &pool,
-            &graph,
+            &cands,
             econ,
             real,
             0.0,
@@ -552,25 +511,22 @@ pub fn stope_risk_profile(
             })
             .collect();
         for (i, id) in inputs.ids.iter().enumerate() {
-            let (tonnes, metal) = scenario_mass(&inputs.fracs[id], real, n, cell);
-            let mut stope = Totals {
+            let routed = route_scenario_mass(
+                &inputs.fracs[id],
+                real,
+                n,
+                cell,
+                recourse,
+                layout.rules.cutoff_grade,
+                &inputs.econ_params,
+            );
+            let stope = Totals {
+                tonnes: routed.tonnes,
+                metal: routed.metal,
+                milled_tonnes: routed.milled_tonnes,
+                milled_metal: routed.milled_metal,
                 value: inputs.values[i * s..(i + 1) * s].to_vec(),
-                ..Totals::zero(s)
             };
-            for j in 0..s {
-                let (milled, _) = recourse.route(
-                    tonnes[j],
-                    metal[j],
-                    layout.rules.cutoff_grade,
-                    &inputs.econ_params,
-                );
-                if milled {
-                    stope.milled_tonnes[j] = tonnes[j];
-                    stope.milled_metal[j] = metal[j];
-                }
-            }
-            stope.tonnes = tonnes;
-            stope.metal = metal;
             let level = inputs.levels[i];
             let (count, total) = by_level
                 .entry(level)

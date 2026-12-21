@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::gle::{Method, Section, Slices, solve_method};
 use crate::search::{SlopeCheckParams, Window, search_section};
-use crate::strength::StrengthModel;
+use crate::strength::{StrengthModel, check_into_result, invalid};
 
 /// Normal or lognormal marginals of one Mohr-Coulomb domain's `(c', phi')`,
 /// joined by a Gaussian copula with correlation `rho_c_phi`.
@@ -32,20 +32,19 @@ impl StrengthUncertainty {
         friction_sd_deg: f64,
         rho_c_phi: f64,
     ) -> Result<Self, MineplanningError> {
-        let u = Self {
-            domain,
-            cohesion_lognormal,
-            cohesion_mean,
-            cohesion_sd,
-            friction_lognormal,
-            friction_mean_deg,
-            friction_sd_deg,
-            rho_c_phi,
-        };
-        let mut report = ValidationReport::default();
-        u.check(&mut report);
-        report.into_result()?;
-        Ok(u)
+        check_into_result(
+            Self {
+                domain,
+                cohesion_lognormal,
+                cohesion_mean,
+                cohesion_sd,
+                friction_lognormal,
+                friction_mean_deg,
+                friction_sd_deg,
+                rho_c_phi,
+            },
+            Self::check,
+        )
     }
 
     /// Appends every input error of this row to `report` instead of stopping
@@ -144,8 +143,8 @@ pub fn run_monte_carlo(
         (false, _) => None,
         (true, Some(w)) => Some(w),
         (true, None) => {
-            return Err(MineplanningError::InvalidInput(
-                "research re-searches the slip surface, so it needs a search window; a single given surface has none".into(),
+            return Err(invalid(
+                "research re-searches the slip surface, so it needs a search window; a single given surface has none",
             ));
         }
     };
@@ -154,7 +153,7 @@ pub fn run_monte_carlo(
         for (mi, m) in sec.materials.iter().enumerate() {
             if m.domain == u.domain {
                 if !matches!(m.model, StrengthModel::MohrCoulomb { .. }) {
-                    return Err(MineplanningError::InvalidInput(format!(
+                    return Err(invalid(format!(
                         "domain {}: strength uncertainty applies to Mohr-Coulomb domains only",
                         u.domain
                     )));
@@ -210,11 +209,12 @@ pub fn run_monte_carlo(
     };
     let mut values: Vec<Option<f64>> = Vec::new();
     let mut n = p.mc_n0;
+    let mut k = 0usize;
     loop {
         let start = values.len() as u64;
         let batch: Vec<Option<f64>> = (start..n as u64).into_par_iter().map(trial).collect();
+        k += batch.iter().filter(|v| v.is_none_or(|f| f < 1.0)).count();
         values.extend(batch);
-        let k = values.iter().filter(|v| v.is_none_or(|f| f < 1.0)).count();
         let ph = k as f64 / n as f64;
         let converged = k > 0 && ((1.0 - ph) / (n as f64 * ph)).sqrt() <= p.mc_cov_target;
         if converged || n >= p.mc_n_max {
@@ -223,7 +223,6 @@ pub fn run_monte_carlo(
         n = (2 * n).min(p.mc_n_max);
     }
     let n = values.len();
-    let k = values.iter().filter(|v| v.is_none_or(|f| f < 1.0)).count();
     let solved: Vec<f64> = values.iter().filter_map(|v| *v).collect();
     // Equal F in every trial has no spread; the rounding of the mean must not
     // turn that into a huge reliability index.

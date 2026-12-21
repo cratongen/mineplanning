@@ -4,8 +4,9 @@ use mineplanning_design::topo::Topography;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::gle::SectionGrid;
+use crate::gle::{SectionGrid, interp};
 use crate::search::Window;
+use crate::strength::invalid;
 
 /// One vertical section cut normal to a designed wall.
 ///
@@ -34,7 +35,7 @@ fn sector_of(slopes: &SlopeSectorTable, domain: i32, az: f64) -> Result<i32, Min
         .filter(|&i| rows[i].domain == domain)
         .collect();
     if idx.is_empty() {
-        return Err(MineplanningError::InvalidInput(format!(
+        return Err(invalid(format!(
             "domain {domain} is not in the slope table"
         )));
     }
@@ -112,11 +113,11 @@ impl Ground {
         Self { facets }
     }
 
-    /// Ground `(s, z)` points, ascending in `s`, along `p + s d` for
+    /// Ground `[s, z]` points, ascending in `s`, along `p + s d` for
     /// `s` in `[s_a, s_b]`: the ends and every crossing of a triangle edge, so
     /// the ground is linear between consecutive points. `Err` where the line
     /// leaves the topography.
-    fn profile(&self, p: [f64; 2], d: [f64; 2], s_a: f64, s_b: f64) -> Result<Vec<(f64, f64)>, ()> {
+    fn profile(&self, p: [f64; 2], d: [f64; 2], s_a: f64, s_b: f64) -> Result<Vec<[f64; 2]>, ()> {
         let a = [p[0] + s_a * d[0], p[1] + s_a * d[1]];
         let b = [p[0] + s_b * d[0], p[1] + s_b * d[1]];
         let ab = sub(b, a);
@@ -164,8 +165,7 @@ impl Ground {
             return Err(());
         }
         let mut ts: Vec<f64> = spans.iter().flat_map(|s| [s.0, s.1]).collect();
-        ts.sort_by(f64::total_cmp);
-        ts.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+        sort_dedup(&mut ts, 1e-12, false);
         let height = |f: usize, q: [f64; 2]| {
             let (tri, z, _) = &self.facets[f];
             let w = [
@@ -182,7 +182,7 @@ impl Ground {
                 .find(|s| s.0 <= t + 1e-9 && t <= s.1 + 1e-9)
                 .map_or(spans[0].2, |s| s.2);
             let q = [a[0] + t * ab[0], a[1] + t * ab[1]];
-            out.push((s_a + t * (s_b - s_a), height(f, q)));
+            out.push([s_a + t * (s_b - s_a), height(f, q)]);
         }
         Ok(out)
     }
@@ -199,7 +199,7 @@ pub fn project_surface(surface: &Ground, cut: &SectionCut) -> Option<Vec<[f64; 2
         .profile(cut.origin, cut.direction, b - x1, b - x0)
         .ok()?;
     let mut line: Vec<[f64; 2]> = Vec::with_capacity(trace.len());
-    for &(s, z) in trace.iter().rev() {
+    for &[s, z] in trace.iter().rev() {
         let x = b - s;
         if line.last().is_none_or(|q| x > q[0]) {
             line.push([x, z]);
@@ -212,20 +212,13 @@ fn sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     [a[0] - b[0], a[1] - b[1]]
 }
 
-/// Linear interpolation on `(s, z)` points ascending in `s`, flat past the ends.
-fn interp(pts: &[(f64, f64)], s: f64) -> f64 {
-    let i = pts.partition_point(|q| q.0 <= s);
-    if i == 0 {
-        return pts[0].1;
+fn sort_dedup(xs: &mut Vec<f64>, tol: f64, descending: bool) {
+    if descending {
+        xs.sort_by(|a, b| b.total_cmp(a));
+    } else {
+        xs.sort_by(f64::total_cmp);
     }
-    if i == pts.len() {
-        return pts[i - 1].1;
-    }
-    let (a, b) = (pts[i - 1], pts[i]);
-    if b.0 - a.0 <= 0.0 {
-        return b.1;
-    }
-    a.1 + (s - a.0) / (b.0 - a.0) * (b.1 - a.1)
+    xs.dedup_by(|a, b| (*a - *b).abs() <= tol);
 }
 
 struct Cut {
@@ -315,15 +308,15 @@ fn cut_profile(
         .filter(|&s| s < toe_s[0] - 1e-6)
         .max_by(f64::total_cmp)
         .map(|s| toe_s[0] - s);
-    // Design surface (s, z) ascending in s, from the floor toe to the top crest.
-    let mut des: Vec<(f64, f64)> = Vec::with_capacity(2 * nb);
+    // Design surface [s, z] ascending in s, from the floor toe to the top crest.
+    let mut des: Vec<[f64; 2]> = Vec::with_capacity(2 * nb);
     for k in 0..nb {
-        for q in [(toe_s[k], toe_z[k]), (crest_s[k], crest_z[k])] {
+        for q in [[toe_s[k], toe_z[k]], [crest_s[k], crest_z[k]]] {
             if let Some(last) = des.last() {
-                if (q.0 - last.0).abs() <= TOL && (q.1 - last.1).abs() <= TOL {
+                if (q[0] - last[0]).abs() <= TOL && (q[1] - last[1]).abs() <= TOL {
                     continue;
                 }
-                if !(q.0 - last.0 > TOL) {
+                if !(q[0] - last[0] > TOL) {
                     return Err(format!("{where_} crosses a vertical or overhanging face"));
                 }
             }
@@ -333,21 +326,20 @@ fn cut_profile(
     // H never exceeds the design height, so this span holds the whole section.
     let s_lo = toe_s[0] - h_design;
     let s_hi = s0 + 1.5 * h_design;
-    let gnd: Vec<(f64, f64)> = match ground {
+    let gnd: Vec<[f64; 2]> = match ground {
         Some(g) => g
             .profile(p, d, s_lo, s_hi)
             .map_err(|()| format!("{where_} leaves the topography"))?,
-        None => vec![(s_lo, ztop), (s_hi, ztop)],
+        None => vec![[s_lo, ztop], [s_hi, ztop]],
     };
     let dz = |s: f64| interp(&des, s) - interp(&gnd, s);
     if dz(s0) < -TOL {
         return Err(format!("{where_} has its top crest below the ground"));
     }
     // Breakpoints of the wall from the top crest down to the floor toe.
-    let mut wall: Vec<f64> = des.iter().map(|q| q.0).collect();
-    wall.extend(gnd.iter().map(|q| q.0).filter(|&s| s > toe_s[0] && s < s0));
-    wall.sort_by(|a, b| b.total_cmp(a));
-    wall.dedup_by(|a, b| (*a - *b).abs() <= TOL);
+    let mut wall: Vec<f64> = des.iter().map(|q| q[0]).collect();
+    wall.extend(gnd.iter().map(|q| q[0]).filter(|&s| s > toe_s[0] && s < s0));
+    sort_dedup(&mut wall, TOL, true);
     // Daylight: the first point below the top crest where the design meets the ground.
     let mut day = None;
     for w in wall.windows(2) {
@@ -374,14 +366,13 @@ fn cut_profile(
     };
     let mut ss: Vec<f64> = des
         .iter()
-        .map(|q| q.0)
+        .map(|q| q[0])
         .filter(|&s| s <= s_d + TOL)
-        .chain(gnd.iter().map(|q| q.0))
+        .chain(gnd.iter().map(|q| q[0]))
         .chain([s_end, s_d, back])
         .filter(|&s| s >= s_end - TOL && s <= back + TOL)
         .collect();
-    ss.sort_by(f64::total_cmp);
-    ss.dedup_by(|a, b| (*a - *b).abs() <= TOL);
+    sort_dedup(&mut ss, TOL, false);
     // Below the daylight the ground can still dip under the design (a valley
     // across the wall): add the crossings so the surface stays exact.
     let mut extra = Vec::new();
@@ -395,8 +386,7 @@ fn cut_profile(
         }
     }
     ss.extend(extra);
-    ss.sort_by(|a, b| b.total_cmp(a));
-    ss.dedup_by(|a, b| (*a - *b).abs() <= TOL);
+    sort_dedup(&mut ss, TOL, true);
     let profile: Vec<[f64; 2]> = ss.iter().map(|&s| [back - s, surf(s)]).collect();
     let below = (0..nb).filter(|&k| toe_s[k] <= s_d + TOL).count();
     Ok(Cut {
@@ -487,16 +477,14 @@ pub fn cut_slope_sections(
     topography: Option<&Topography>,
 ) -> Result<(Vec<SectionCut>, Vec<String>), MineplanningError> {
     if !(spacing > 0.0 && spacing.is_finite()) {
-        return Err(MineplanningError::InvalidInput(
-            "section spacing must be positive".into(),
-        ));
+        return Err(invalid("section spacing must be positive"));
     }
     let top = strings
         .iter()
         .filter(|s| s.kind == StringKind::Crest)
         .map(|s| s.bench)
         .max()
-        .ok_or_else(|| MineplanningError::InvalidInput("the design has no crest strings".into()))?;
+        .ok_or_else(|| invalid("the design has no crest strings"))?;
     let ground = topography.map(Ground::new);
     let step = 2.0_f64.min(0.25 * spacing);
     let mut cuts = Vec::new();
@@ -659,7 +647,7 @@ pub fn block_section_grid(
     fallback: i32,
 ) -> Result<(SectionGrid, Vec<i32>), MineplanningError> {
     if domain.len() != grid.n_blocks() {
-        return Err(MineplanningError::InvalidInput(format!(
+        return Err(invalid(format!(
             "domain has {} codes for {} blocks",
             domain.len(),
             grid.n_blocks()
@@ -689,22 +677,10 @@ pub fn block_section_grid(
             }
         }
     }
-    xb.sort_by(f64::total_cmp);
-    xb.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    sort_dedup(&mut xb, 1e-9, false);
     let zb: Vec<f64> = (0..=grid.nz())
         .map(|k| grid.origin[2] + f64::from(k) * grid.size[2])
         .collect();
-    let ground = |x: f64| {
-        let mut lo = 0;
-        while lo + 1 < prof.len() && prof[lo + 1][0] <= x {
-            lo += 1;
-        }
-        if lo + 1 >= prof.len() {
-            return prof[prof.len() - 1][1];
-        }
-        let (p, q) = (prof[lo], prof[lo + 1]);
-        p[1] + (x - p[0]) / (q[0] - p[0]) * (q[1] - p[1])
-    };
     let mut raw = Vec::with_capacity((xb.len() + 1) * (zb.len() + 1));
     let mut edges = vec![f64::NEG_INFINITY];
     edges.extend(xb.iter().copied());
@@ -716,7 +692,7 @@ pub fn block_section_grid(
             .iter()
             .filter(|p| p[0] > a && p[0] < b)
             .map(|p| p[1])
-            .fold(ground(a).max(ground(b)), f64::max);
+            .fold(interp(prof, a).max(interp(prof, b)), f64::max);
         let pt = plan(mid);
         let ix = ((pt[0] - grid.origin[0]) / grid.size[0]).floor();
         let iy = ((pt[1] - grid.origin[1]) / grid.size[1]).floor();
@@ -823,7 +799,7 @@ mod tests {
         let g = Ground::new(&tilted(25.0, 0.1));
         let pts = g.profile([0.0, 0.0], [0.6, 0.8], -100.0, 100.0).unwrap();
         assert!(pts.len() >= 3); // the ends and the shared diagonal
-        for (s, z) in pts {
+        for [s, z] in pts {
             assert!((z - (25.0 + 0.1 * 0.6 * s)).abs() < 1e-12);
         }
         assert!(g.profile([0.0, 0.0], [1.0, 0.0], 0.0, 600.0).is_err());
