@@ -4,7 +4,7 @@ use mineplanning_design::topo::Topography;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::gle::{SectionGrid, interp};
+use crate::gle::{SectionGrid, interp, interp_cursor};
 use crate::search::Window;
 use crate::strength::invalid;
 
@@ -52,26 +52,24 @@ fn cross(a: [f64; 2], b: [f64; 2]) -> f64 {
     a[0] * b[1] - a[1] * b[0]
 }
 
-/// Line parameters `s` where `p + s d` crosses the closed ring.
-fn crossings(ring: &[[f64; 2]], p: [f64; 2], d: [f64; 2]) -> Vec<f64> {
+/// Appends line parameters `s` where `p + s d` crosses the closed ring.
+fn crossings_into(ring: &[[f64; 2]], p: [f64; 2], d: [f64; 2], out: &mut Vec<f64>) {
     let n = ring.len();
-    let mut out = Vec::new();
     for i in 0..n {
         let a = ring[i];
         let b = ring[(i + 1) % n];
         let e = [b[0] - a[0], b[1] - a[1]];
         let den = cross(d, e);
-        if den.abs() < 1e-14 * (e[0].hypot(e[1]) + 1e-300) {
+        if den.abs() < 1e-14 * ((e[0] * e[0] + e[1] * e[1]).sqrt() + 1e-300) {
             continue;
         }
         let ap = [a[0] - p[0], a[1] - p[1]];
-        let s = cross(ap, e) / den;
-        let t = cross(ap, d) / den;
+        let inv_den = 1.0 / den;
+        let t = cross(ap, d) * inv_den;
         if (0.0..1.0).contains(&t) {
-            out.push(s);
+            out.push(cross(ap, e) * inv_den);
         }
     }
-    out
 }
 
 fn signed_area(r: &[[f64; 2]]) -> f64 {
@@ -79,10 +77,212 @@ fn signed_area(r: &[[f64; 2]]) -> f64 {
     (0..n).map(|i| cross(r[i], r[(i + 1) % n])).sum::<f64>() * 0.5
 }
 
-/// Topography triangles in plan (counter-clockwise) with their vertex
-/// elevations, for ground profiles along section lines.
+struct Facet {
+    tri: [[f64; 2]; 3],
+    z0: f64,
+    gx: f64,
+    gy: f64,
+    bb: [f64; 4],
+}
+
+impl Facet {
+    #[inline]
+    fn height(&self, q: [f64; 2]) -> f64 {
+        self.z0 + self.gx * (q[0] - self.tri[0][0]) + self.gy * (q[1] - self.tri[0][1])
+    }
+}
+
+struct GroundGrid {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    dx: f64,
+    dy: f64,
+    inv_dx: f64,
+    inv_dy: f64,
+    nx: usize,
+    ny: usize,
+    offsets: Vec<u32>,
+    items: Vec<u32>,
+    large_facets: Vec<u32>,
+}
+
+impl GroundGrid {
+    fn build(facets: &[Facet]) -> Self {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for f in facets {
+            min_x = min_x.min(f.bb[0]);
+            min_y = min_y.min(f.bb[1]);
+            max_x = max_x.max(f.bb[2]);
+            max_y = max_y.max(f.bb[3]);
+        }
+        let span_x = (max_x - min_x).max(1e-9);
+        let span_y = (max_y - min_y).max(1e-9);
+        let target = (facets.len() as f64).max(1.0);
+        let aspect = (span_x / span_y).clamp(1.0 / 64.0, 64.0);
+        let nx = ((target * aspect).sqrt().round() as usize).clamp(1, 256);
+        let ny = ((target / aspect).sqrt().round() as usize).clamp(1, 256);
+        let dx = span_x / nx as f64;
+        let dy = span_y / ny as f64;
+        let inv_dx = nx as f64 / span_x;
+        let inv_dy = ny as f64 / span_y;
+        let n_cells = nx * ny;
+        let mut counts = vec![0u32; n_cells];
+        let mut large_facets = Vec::new();
+
+        let cell_range = |bb: [f64; 4]| {
+            let ix0 = (((bb[0] - min_x) * inv_dx - 1e-9).floor() as isize).clamp(0, nx as isize - 1)
+                as usize;
+            let ix1 = (((bb[2] - min_x) * inv_dx + 1e-9).floor() as isize).clamp(0, nx as isize - 1)
+                as usize;
+            let iy0 = (((bb[1] - min_y) * inv_dy - 1e-9).floor() as isize).clamp(0, ny as isize - 1)
+                as usize;
+            let iy1 = (((bb[3] - min_y) * inv_dy + 1e-9).floor() as isize).clamp(0, ny as isize - 1)
+                as usize;
+            (ix0, ix1, iy0, iy1)
+        };
+
+        for (fi, f) in facets.iter().enumerate() {
+            let (ix0, ix1, iy0, iy1) = cell_range(f.bb);
+            if (ix1 - ix0 + 1) * (iy1 - iy0 + 1) > 256 {
+                large_facets.push(fi as u32);
+                continue;
+            }
+            for iy in iy0..=iy1 {
+                let row = iy * nx;
+                for ix in ix0..=ix1 {
+                    counts[row + ix] += 1;
+                }
+            }
+        }
+
+        let mut offsets = vec![0u32; n_cells + 1];
+        for c in 0..n_cells {
+            offsets[c + 1] = offsets[c] + counts[c];
+        }
+        let mut items = vec![0u32; offsets[n_cells] as usize];
+        let mut write = offsets[..n_cells].to_vec();
+        for (fi, f) in facets.iter().enumerate() {
+            let (ix0, ix1, iy0, iy1) = cell_range(f.bb);
+            if (ix1 - ix0 + 1) * (iy1 - iy0 + 1) > 256 {
+                continue;
+            }
+            for iy in iy0..=iy1 {
+                let row = iy * nx;
+                for ix in ix0..=ix1 {
+                    let cell = row + ix;
+                    let pos = write[cell] as usize;
+                    items[pos] = fi as u32;
+                    write[cell] += 1;
+                }
+            }
+        }
+
+        Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            dx,
+            dy,
+            inv_dx,
+            inv_dy,
+            nx,
+            ny,
+            offsets,
+            items,
+            large_facets,
+        }
+    }
+
+    /// Collects candidate facet indices along segment `a -> b` via 2D DDA.
+    /// Returns `false` if the segment lies completely outside the grid bbox.
+    fn collect_candidates(&self, a: [f64; 2], ab: [f64; 2], out: &mut Vec<u32>) -> bool {
+        let eps_x = 1e-9 * (self.max_x - self.min_x).max(1.0);
+        let eps_y = 1e-9 * (self.max_y - self.min_y).max(1.0);
+        let mut t0 = 0.0_f64;
+        let mut t1 = 1.0_f64;
+        for (orig, dir, lo, hi) in [
+            (a[0], ab[0], self.min_x - eps_x, self.max_x + eps_x),
+            (a[1], ab[1], self.min_y - eps_y, self.max_y + eps_y),
+        ] {
+            if dir.abs() < 1e-30 {
+                if orig < lo || orig > hi {
+                    return false;
+                }
+            } else {
+                let inv = 1.0 / dir;
+                let mut ta = (lo - orig) * inv;
+                let mut tb = (hi - orig) * inv;
+                if ta > tb {
+                    std::mem::swap(&mut ta, &mut tb);
+                }
+                t0 = t0.max(ta);
+                t1 = t1.min(tb);
+                if t0 > t1 {
+                    return false;
+                }
+            }
+        }
+        let p0 = [a[0] + t0 * ab[0], a[1] + t0 * ab[1]];
+        let p1 = [a[0] + t1 * ab[0], a[1] + t1 * ab[1]];
+        let mut ix =
+            (((p0[0] - self.min_x) * self.inv_dx).floor() as isize).clamp(0, self.nx as isize - 1);
+        let mut iy =
+            (((p0[1] - self.min_y) * self.inv_dy).floor() as isize).clamp(0, self.ny as isize - 1);
+        let end_ix =
+            (((p1[0] - self.min_x) * self.inv_dx).floor() as isize).clamp(0, self.nx as isize - 1);
+        let end_iy =
+            (((p1[1] - self.min_y) * self.inv_dy).floor() as isize).clamp(0, self.ny as isize - 1);
+
+        let step_x: isize = if end_ix >= ix { 1 } else { -1 };
+        let step_y: isize = if end_iy >= iy { 1 } else { -1 };
+        let (mut t_max_x, t_delta_x) = if ab[0].abs() > 1e-30 {
+            let next_x = self.min_x + (if step_x > 0 { ix + 1 } else { ix }) as f64 * self.dx;
+            ((next_x - a[0]) / ab[0], (self.dx / ab[0]).abs())
+        } else {
+            (f64::INFINITY, f64::INFINITY)
+        };
+        let (mut t_max_y, t_delta_y) = if ab[1].abs() > 1e-30 {
+            let next_y = self.min_y + (if step_y > 0 { iy + 1 } else { iy }) as f64 * self.dy;
+            ((next_y - a[1]) / ab[1], (self.dy / ab[1]).abs())
+        } else {
+            (f64::INFINITY, f64::INFINITY)
+        };
+
+        out.clear();
+        loop {
+            let cell = (iy as usize) * self.nx + (ix as usize);
+            let s = self.offsets[cell] as usize;
+            let e = self.offsets[cell + 1] as usize;
+            out.extend_from_slice(&self.items[s..e]);
+            if ix == end_ix && iy == end_iy {
+                break;
+            }
+            if (t_max_x < t_max_y && ix != end_ix) || iy == end_iy {
+                ix += step_x;
+                t_max_x += t_delta_x;
+            } else {
+                iy += step_y;
+                t_max_y += t_delta_y;
+            }
+        }
+        out.extend_from_slice(&self.large_facets);
+        out.sort_unstable();
+        out.dedup();
+        true
+    }
+}
+
+/// Topography triangles in plan (counter-clockwise) with their precomputed
+/// plane equations and 2D spatial grid, for ground profiles along section lines.
 pub struct Ground {
-    facets: Vec<([[f64; 2]; 3], [f64; 3], [f64; 4])>,
+    facets: Vec<Facet>,
+    grid: Option<GroundGrid>,
 }
 
 impl Ground {
@@ -92,25 +292,64 @@ impl Ground {
             let v = t.map(|i| topo.vertices[i as usize]);
             let mut p = v.map(|q| [q[0], q[1]]);
             let mut z = v.map(|q| q[2]);
-            let a2 = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+            let mut a2 = cross(sub(p[1], p[0]), sub(p[2], p[0]));
             if a2 == 0.0 {
                 continue;
             }
             if a2 < 0.0 {
                 p.swap(1, 2);
                 z.swap(1, 2);
+                a2 = -a2;
             }
-            let xs = [p[0][0], p[1][0], p[2][0]];
-            let ys = [p[0][1], p[1][1], p[2][1]];
+            let e1 = sub(p[1], p[0]);
+            let e2 = sub(p[2], p[0]);
+            let dz1 = z[1] - z[0];
+            let dz2 = z[2] - z[0];
+            let inv_a2 = 1.0 / a2;
+            let gx = (dz1 * e2[1] - dz2 * e1[1]) * inv_a2;
+            let gy = (dz2 * e1[0] - dz1 * e2[0]) * inv_a2;
             let bb = [
-                xs.iter().copied().fold(f64::INFINITY, f64::min),
-                ys.iter().copied().fold(f64::INFINITY, f64::min),
-                xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                p[0][0].min(p[1][0]).min(p[2][0]),
+                p[0][1].min(p[1][1]).min(p[2][1]),
+                p[0][0].max(p[1][0]).max(p[2][0]),
+                p[0][1].max(p[1][1]).max(p[2][1]),
             ];
-            facets.push((p, z, bb));
+            facets.push(Facet {
+                tri: p,
+                z0: z[0],
+                gx,
+                gy,
+                bb,
+            });
         }
-        Self { facets }
+        let grid = (facets.len() > 32).then(|| GroundGrid::build(&facets));
+        Self { facets, grid }
+    }
+
+    #[inline]
+    fn clip_facet(facet: &Facet, a: [f64; 2], ab: [f64; 2], bb: [f64; 4]) -> Option<(f64, f64)> {
+        let fb = facet.bb;
+        if fb[0] > bb[2] || fb[2] < bb[0] || fb[1] > bb[3] || fb[3] < bb[1] {
+            return None;
+        }
+        let tri = &facet.tri;
+        let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+        for i in 0..3 {
+            let e = sub(tri[(i + 1) % 3], tri[i]);
+            // inside where c0 + t c1 >= 0
+            let c0 = cross(e, sub(a, tri[i]));
+            let c1 = cross(e, ab);
+            if c1.abs() < 1e-300 {
+                if c0 < 0.0 {
+                    return None;
+                }
+            } else if c1 > 0.0 {
+                t0 = t0.max(-c0 / c1);
+            } else {
+                t1 = t1.min(-c0 / c1);
+            }
+        }
+        (t1 > t0).then_some((t0, t1))
     }
 
     /// Ground `[s, z]` points, ascending in `s`, along `p + s d` for
@@ -129,28 +368,22 @@ impl Ground {
         ];
         // (t0, t1, facet) where the segment runs inside a triangle
         let mut spans: Vec<(f64, f64, usize)> = Vec::new();
-        for (f, (tri, _, fb)) in self.facets.iter().enumerate() {
-            if fb[0] > bb[2] || fb[2] < bb[0] || fb[1] > bb[3] || fb[3] < bb[1] {
-                continue;
+        if let Some(grid) = &self.grid {
+            let mut candidates = Vec::new();
+            if !grid.collect_candidates(a, ab, &mut candidates) {
+                return Err(());
             }
-            let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
-            for i in 0..3 {
-                let e = sub(tri[(i + 1) % 3], tri[i]);
-                // inside where c0 + t c1 >= 0
-                let c0 = cross(e, sub(a, tri[i]));
-                let c1 = cross(e, ab);
-                if c1.abs() < 1e-300 {
-                    if c0 < 0.0 {
-                        t1 = -1.0;
-                    }
-                } else if c1 > 0.0 {
-                    t0 = t0.max(-c0 / c1);
-                } else {
-                    t1 = t1.min(-c0 / c1);
+            for fi in candidates {
+                let f = fi as usize;
+                if let Some((t0, t1)) = Self::clip_facet(&self.facets[f], a, ab, bb) {
+                    spans.push((t0, t1, f));
                 }
             }
-            if t1 > t0 {
-                spans.push((t0, t1, f));
+        } else {
+            for (f, facet) in self.facets.iter().enumerate() {
+                if let Some((t0, t1)) = Self::clip_facet(facet, a, ab, bb) {
+                    spans.push((t0, t1, f));
+                }
             }
         }
         spans.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.total_cmp(&y.1)));
@@ -166,23 +399,25 @@ impl Ground {
         }
         let mut ts: Vec<f64> = spans.iter().flat_map(|s| [s.0, s.1]).collect();
         sort_dedup(&mut ts, 1e-12, false);
-        let height = |f: usize, q: [f64; 2]| {
-            let (tri, z, _) = &self.facets[f];
-            let w = [
-                cross(sub(tri[2], tri[1]), sub(q, tri[1])),
-                cross(sub(tri[0], tri[2]), sub(q, tri[2])),
-                cross(sub(tri[1], tri[0]), sub(q, tri[0])),
-            ];
-            (w[0] * z[0] + w[1] * z[1] + w[2] * z[2]) / (w[0] + w[1] + w[2])
-        };
         let mut out = Vec::with_capacity(ts.len());
+        let mut sp = 0usize;
+        let ds = s_b - s_a;
         for &t in &ts {
-            let f = spans
-                .iter()
-                .find(|s| s.0 <= t + 1e-9 && t <= s.1 + 1e-9)
-                .map_or(spans[0].2, |s| s.2);
+            while sp < spans.len() && spans[sp].1 + 1e-9 < t {
+                sp += 1;
+            }
+            let mut idx = sp;
+            let f = loop {
+                if idx >= spans.len() || spans[idx].0 > t + 1e-9 {
+                    break spans[0].2;
+                }
+                if spans[idx].1 + 1e-9 >= t {
+                    break spans[idx].2;
+                }
+                idx += 1;
+            };
             let q = [a[0] + t * ab[0], a[1] + t * ab[1]];
-            out.push([s_a + t * (s_b - s_a), height(f, q)]);
+            out.push([s_a + t * ds, self.facets[f].height(q)]);
         }
         Ok(out)
     }
@@ -237,31 +472,61 @@ struct Cut {
 
 const TOL: f64 = 1e-9;
 
+struct StringIndex<'a> {
+    crest: Vec<Vec<&'a BenchString>>,
+    toe: Vec<Vec<&'a BenchString>>,
+}
+
+impl<'a> StringIndex<'a> {
+    fn build(strings: &'a [BenchString], top: u32) -> Self {
+        let nb = top as usize + 1;
+        let mut crest = vec![Vec::new(); nb];
+        let mut toe = vec![Vec::new(); nb];
+        for st in strings {
+            let b = st.bench as usize;
+            if b >= nb {
+                continue;
+            }
+            match st.kind {
+                StringKind::Crest => crest[b].push(st),
+                StringKind::Toe => toe[b].push(st),
+            }
+        }
+        Self { crest, toe }
+    }
+
+    #[inline]
+    fn group(&self, bench: u32, kind: StringKind) -> &[&'a BenchString] {
+        match kind {
+            StringKind::Crest => &self.crest[bench as usize],
+            StringKind::Toe => &self.toe[bench as usize],
+        }
+    }
+}
+
 fn cut_profile(
-    strings: &[BenchString],
+    index: &StringIndex<'_>,
     top: u32,
     p: [f64; 2],
     d: [f64; 2],
     ground: Option<&Ground>,
 ) -> Result<Cut, String> {
-    let at = |bench: u32, kind: StringKind| -> (Vec<f64>, f64) {
-        let mut s = Vec::new();
+    let mut s_buf: Vec<f64> = Vec::with_capacity(8);
+    let fill_crossings = |bench: u32, kind: StringKind, buf: &mut Vec<f64>| -> f64 {
+        buf.clear();
         let mut z = f64::NAN;
-        for st in strings
-            .iter()
-            .filter(|st| st.bench == bench && st.kind == kind)
-        {
-            s.extend(crossings(&st.coords, p, d));
+        for st in index.group(bench, kind) {
+            crossings_into(&st.coords, p, d, buf);
             z = st.elevation;
         }
-        (s, z)
+        z
     };
     let where_ = format!("section at ({:.1}, {:.1})", p[0], p[1]);
     let nb = top as usize + 1;
     let (mut crest_s, mut toe_s) = (vec![f64::NAN; nb], vec![f64::NAN; nb]);
     let (mut crest_z, mut toe_z) = (vec![f64::NAN; nb], vec![f64::NAN; nb]);
-    let (c0, z0) = at(top, StringKind::Crest);
-    let s0 = c0
+    let z0 = fill_crossings(top, StringKind::Crest, &mut s_buf);
+    let s0 = s_buf
         .iter()
         .copied()
         .min_by(|a, b| a.abs().total_cmp(&b.abs()))
@@ -269,16 +534,18 @@ fn cut_profile(
     crest_s[top as usize] = s0;
     crest_z[top as usize] = z0;
     let mut prev = s0;
+    let mut floor_w = None;
     for k in (0..=top).rev() {
         for kind in [StringKind::Crest, StringKind::Toe] {
             if k == top && kind == StringKind::Crest {
                 continue;
             }
-            let (c, z) = at(k, kind);
+            let z = fill_crossings(k, kind, &mut s_buf);
             // Every bench string ring encloses the floor toe ring, so a line that
             // reaches the floor crosses each ring below the one above it.
-            let s = c
-                .into_iter()
+            let s = s_buf
+                .iter()
+                .copied()
                 .filter(|&s| s <= prev + TOL)
                 .max_by(f64::total_cmp)
                 .ok_or_else(|| {
@@ -294,6 +561,14 @@ fn cut_profile(
             } else {
                 toe_s[k as usize] = s;
                 toe_z[k as usize] = z;
+                if k == 0 {
+                    floor_w = s_buf
+                        .iter()
+                        .copied()
+                        .filter(|&c| c < s - 1e-6)
+                        .max_by(f64::total_cmp)
+                        .map(|c| s - c);
+                }
             }
         }
     }
@@ -302,12 +577,6 @@ fn cut_profile(
     if !(h_design > 0.0) {
         return Err(format!("{where_} has no wall height"));
     }
-    let (opp, _) = at(0, StringKind::Toe);
-    let floor_w = opp
-        .into_iter()
-        .filter(|&s| s < toe_s[0] - 1e-6)
-        .max_by(f64::total_cmp)
-        .map(|s| toe_s[0] - s);
     // Design surface [s, z] ascending in s, from the floor toe to the top crest.
     let mut des: Vec<[f64; 2]> = Vec::with_capacity(2 * nb);
     for k in 0..nb {
@@ -485,14 +754,12 @@ pub fn cut_slope_sections(
         .map(|s| s.bench)
         .max()
         .ok_or_else(|| invalid("the design has no crest strings"))?;
+    let index = StringIndex::build(strings, top);
     let ground = topography.map(Ground::new);
     let step = 2.0_f64.min(0.25 * spacing);
     let mut cuts = Vec::new();
     let mut warnings = Vec::new();
-    for ring in strings
-        .iter()
-        .filter(|s| s.bench == top && s.kind == StringKind::Crest)
-    {
+    for ring in index.group(top, StringKind::Crest) {
         let r = &ring.coords;
         let n = r.len();
         if n < 3 {
@@ -556,7 +823,7 @@ pub fn cut_slope_sections(
                         geo
                     };
                     let p = [a[0] + t * e[0], a[1] + t * e[1]];
-                    cut_profile(strings, top, p, dir, ground.as_ref()).map(|c| (c, p, dir))
+                    cut_profile(&index, top, p, dir, ground.as_ref()).map(|c| (c, p, dir))
                 })
                 .collect();
             let ok: Vec<usize> = (0..samples.len()).filter(|&j| tried[j].is_ok()).collect();
@@ -694,20 +961,31 @@ pub fn block_section_grid(
         .map(|k| grid.origin[2] + f64::from(k) * grid.size[2])
         .collect();
     let mut raw = Vec::with_capacity((xb.len() + 1) * (zb.len() + 1));
-    let mut edges = vec![f64::NEG_INFINITY];
+    let mut edges = Vec::with_capacity(xb.len() + 2);
+    edges.push(f64::NEG_INFINITY);
     edges.extend(xb.iter().copied());
     edges.push(f64::INFINITY);
+    let mut p_cur = 0usize;
+    let mut p_seg = 1usize;
+    let mut ya = prof[0][1];
+    let inv_sx = 1.0 / grid.size[0];
+    let inv_sy = 1.0 / grid.size[1];
     for w in edges.windows(2) {
         let (a, b) = (w[0].max(x0), w[1].min(x1));
         let mid = 0.5 * (a + b);
-        let top = prof
-            .iter()
-            .filter(|p| p[0] > a && p[0] < b)
-            .map(|p| p[1])
-            .fold(interp(prof, a).max(interp(prof, b)), f64::max);
-        let pt = to_local(plan(mid));
-        let ix = (pt[0] / grid.size[0]).floor();
-        let iy = (pt[1] / grid.size[1]).floor();
+        let yb = interp_cursor(prof, b, &mut p_seg);
+        let mut top = ya.max(yb);
+        while p_cur < prof.len() && prof[p_cur][0] <= a {
+            p_cur += 1;
+        }
+        while p_cur < prof.len() && prof[p_cur][0] < b {
+            top = top.max(prof[p_cur][1]);
+            p_cur += 1;
+        }
+        ya = yb;
+        let pt = [a_loc[0] + mid * d_loc[0], a_loc[1] + mid * d_loc[1]];
+        let ix = (pt[0] * inv_sx).floor();
+        let iy = (pt[1] * inv_sy).floor();
         for band in 0..=zb.len() {
             let code = if band == 0 || band == zb.len() || zb[band - 1] >= top {
                 fallback
@@ -866,5 +1144,67 @@ mod tests {
             .fold(f64::NEG_INFINITY, f64::max);
         assert!((top - c.wall_height_m).abs() < 1e-9);
         assert!(all.iter().any(|s| s.wall_height_m < c.wall_height_m - 5.0));
+    }
+
+    #[test]
+    fn ground_grid_dda_matches_bruteforce_on_dense_mesh() {
+        let nx = 20usize;
+        let ny = 20usize;
+        let mut verts = Vec::with_capacity((nx + 1) * (ny + 1));
+        for j in 0..=ny {
+            for i in 0..=nx {
+                let x = -200.0 + 20.0 * i as f64;
+                let y = -200.0 + 20.0 * j as f64;
+                let z = 100.0 + 0.05 * x - 0.03 * y + 4.0 * (0.02 * x).sin() * (0.02 * y).cos();
+                verts.push([x, y, z]);
+            }
+        }
+        let mut tris = Vec::with_capacity(2 * nx * ny);
+        for j in 0..ny {
+            for i in 0..nx {
+                let a = (j * (nx + 1) + i) as u32;
+                let b = a + 1;
+                let c = a + (nx + 1) as u32;
+                let d = c + 1;
+                tris.push([a, b, d]);
+                tris.push([a, d, c]);
+            }
+        }
+        let topo = Topography::new(verts, tris).unwrap();
+        let g_dda = Ground::new(&topo);
+        assert!(g_dda.grid.is_some());
+        let g_brute = Ground {
+            facets: Ground::new(&topo).facets,
+            grid: None,
+        };
+        let rays = [
+            ([0.0, 0.0], [1.0, 0.0], -180.0, 180.0),
+            ([0.0, 0.0], [0.0, 1.0], -180.0, 180.0),
+            ([0.0, 0.0], [-1.0, 0.0], -180.0, 180.0),
+            ([0.0, 0.0], [0.6, 0.8], -150.0, 150.0),
+            ([10.0, -30.0], [-0.8, 0.6], -140.0, 140.0),
+            (
+                [-40.0, 40.0],
+                [
+                    std::f64::consts::FRAC_1_SQRT_2,
+                    -std::f64::consts::FRAC_1_SQRT_2,
+                ],
+                -120.0,
+                120.0,
+            ),
+            ([0.0, 0.0], [1.0, 0.0], -100.0, 250.0), // exits mesh -> Err
+        ];
+        for (p, d, sa, sb) in rays {
+            let r_dda = g_dda.profile(p, d, sa, sb);
+            let r_ref = g_brute.profile(p, d, sa, sb);
+            assert_eq!(r_dda.is_ok(), r_ref.is_ok());
+            if let (Ok(a), Ok(b)) = (r_dda, r_ref) {
+                assert_eq!(a.len(), b.len());
+                for (pa, pb) in a.iter().zip(&b) {
+                    assert!((pa[0] - pb[0]).abs() < 1e-11);
+                    assert!((pa[1] - pb[1]).abs() < 1e-11);
+                }
+            }
+        }
     }
 }

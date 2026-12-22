@@ -223,6 +223,50 @@ pub(crate) fn check_polyline(line: &[[f64; 2]], what: &str) -> Result<(), Minepl
     Ok(())
 }
 
+/// Precomputed per-material strength parameters for fast slice evaluation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PreparedModel {
+    MohrCoulomb { c: f64, tphi: f64 },
+    HoekBrown(HoekBrown),
+    Bedding { apparent_dip_deg: f64 },
+}
+
+impl PreparedModel {
+    pub(crate) fn new(m: &DomainStrength, sliding_azimuth_deg: f64) -> Self {
+        match &m.model {
+            StrengthModel::MohrCoulomb {
+                cohesion_kpa,
+                friction_deg,
+            } => Self::MohrCoulomb {
+                c: *cohesion_kpa,
+                tphi: friction_deg.to_radians().tan(),
+            },
+            StrengthModel::HoekBrown {
+                sigma_ci_kpa,
+                gsi,
+                mi,
+                disturbance,
+            } => Self::HoekBrown(HoekBrown::new(*sigma_ci_kpa, *gsi, *mi, *disturbance)),
+            StrengthModel::Bedding { .. } => Self::Bedding {
+                apparent_dip_deg: m.apparent_dip_deg(sliding_azimuth_deg),
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn c_tphi(&self, m: &DomainStrength, sigma_n: f64, alpha_rad: f64) -> (f64, f64) {
+        match *self {
+            Self::MohrCoulomb { c, tphi } => (c, tphi),
+            Self::HoekBrown(hb) => hb.tangent_c_tphi(sigma_n),
+            Self::Bedding { apparent_dip_deg } => {
+                let delta = (alpha_rad.to_degrees() - apparent_dip_deg).abs().min(90.0);
+                let (c, phi) = m.instantaneous(sigma_n, delta);
+                (c, phi.tan())
+            }
+        }
+    }
+}
+
 /// Generalized Hoek-Brown constants (Hoek, Carranza-Torres, and Corkum, 2002).
 #[derive(Clone, Copy, Debug)]
 pub struct HoekBrown {
@@ -243,19 +287,96 @@ impl HoekBrown {
     }
 
     /// Balmer's Mohr-circle tangent point `(sigma_n, tau, k)` at `sigma_3`.
+    #[inline]
     pub fn point(&self, s3: f64) -> (f64, f64, f64) {
         let w = (self.mb * s3 / self.sigma_ci + self.s).max(1e-300);
-        let d = self.sigma_ci * w.powf(self.a);
-        let k = 1.0 + self.a * self.mb * w.powf(self.a - 1.0);
-        (s3 + d / (k + 1.0), d * k.sqrt() / (k + 1.0), k)
+        let w_a = w.powf(self.a);
+        let d = self.sigma_ci * w_a;
+        let k = 1.0 + self.a * self.mb * (w_a / w);
+        let inv_kp1 = 1.0 / (k + 1.0);
+        (s3 + d * inv_kp1, d * k.sqrt() * inv_kp1, k)
+    }
+
+    /// Inverts `sigma_n(sigma_3) = sigma_n` with safeguarded Newton-Raphson
+    /// and returns `(sigma_n, tau, k)` at the converged `sigma_3`.
+    #[inline]
+    fn solve_point(&self, sigma_n: f64) -> (f64, f64, f64) {
+        let mut lo = (-self.s * self.sigma_ci / self.mb).next_up();
+        let lo_pt = self.point(lo);
+        if sigma_n <= lo_pt.0 {
+            return lo_pt;
+        }
+        let mut hi = sigma_n.max(0.0) + 1.0;
+        while self.point(hi).0 < sigma_n {
+            hi = 2.0 * hi + 1.0;
+        }
+        let mut s3 = 0.5 * (lo + hi);
+        let tol_sn = 1e-14 * (sigma_n.abs() + 1.0);
+        for _ in 0..100 {
+            let pt = self.point(s3);
+            let err = pt.0 - sigma_n;
+            if err < 0.0 {
+                lo = s3;
+            } else {
+                hi = s3;
+            }
+            if err.abs() <= tol_sn || (hi - lo) <= 1e-14 * (lo.abs() + hi.abs() + 1.0) {
+                return pt;
+            }
+            let k = pt.2;
+            let next = if self.a > 0.0 {
+                let km1 = k - 1.0;
+                let kp1 = k + 1.0;
+                let dsn = (2.0 * k * kp1 + ((1.0 - self.a) / self.a) * km1 * km1) / (kp1 * kp1);
+                if dsn > 0.0 { s3 - err / dsn } else { f64::NAN }
+            } else {
+                f64::NAN
+            };
+            if next > lo && next < hi {
+                s3 = next;
+            } else {
+                let mid = 0.5 * (lo + hi);
+                if mid <= lo || mid >= hi {
+                    return self.point(hi);
+                }
+                s3 = mid;
+            }
+        }
+        self.point(hi)
+    }
+
+    /// Instantaneous `(c, tan(phi))` without trigonometric calls.
+    #[inline]
+    pub(crate) fn tangent_c_tphi(&self, sigma_n: f64) -> (f64, f64) {
+        let (sn, tau, k) = self.solve_point(sigma_n);
+        let tphi = (k - 1.0) / (2.0 * k.sqrt());
+        (tau - sn * tphi, tphi)
     }
 
     /// Instantaneous `(c, phi_rad)` of the envelope tangent at normal stress
-    /// `sigma_n`; `sigma_n(sigma_3)` increases strictly, so bisection inverts it.
+    /// `sigma_n`; `sigma_n(sigma_3)` increases strictly.
     pub fn tangent(&self, sigma_n: f64) -> (f64, f64) {
-        let mut lo = -self.s * self.sigma_ci / self.mb;
+        let (sn, tau, k) = self.solve_point(sigma_n);
+        let tphi = (k - 1.0) / (2.0 * k.sqrt());
+        let phi = ((k - 1.0) / (k + 1.0)).asin();
+        (tau - sn * tphi, phi)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tangent_bisect_ref(hb: &HoekBrown, sigma_n: f64) -> (f64, f64, f64) {
+        let point_ref = |s3: f64| {
+            let w = (hb.mb * s3 / hb.sigma_ci + hb.s).max(1e-300);
+            let d = hb.sigma_ci * w.powf(hb.a);
+            let k = 1.0 + hb.a * hb.mb * w.powf(hb.a - 1.0);
+            (s3 + d / (k + 1.0), d * k.sqrt() / (k + 1.0), k)
+        };
+        let mut lo = -hb.s * hb.sigma_ci / hb.mb;
         let mut hi = sigma_n.max(0.0) + 1.0;
-        while self.point(hi).0 < sigma_n {
+        while point_ref(hi).0 < sigma_n {
             hi = 2.0 * hi + 1.0;
         }
         for _ in 0..200 {
@@ -263,14 +384,56 @@ impl HoekBrown {
             if mid <= lo || mid >= hi {
                 break;
             }
-            if self.point(mid).0 < sigma_n {
+            if point_ref(mid).0 < sigma_n {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        let (sn, tau, k) = self.point(hi);
+        let (sn, tau, k) = point_ref(hi);
         let phi = ((k - 1.0) / (k + 1.0)).asin();
-        (tau - sn * phi.tan(), phi)
+        let tphi_alg = (k - 1.0) / (2.0 * k.sqrt());
+        (tau - sn * tphi_alg, phi, tphi_alg)
+    }
+
+    #[test]
+    fn hoek_brown_newton_matches_bisection_reference() {
+        for &sigma_ci in &[500.0, 25_000.0, 200_000.0] {
+            for &gsi in &[5.0, 25.0, 55.0, 85.0, 100.0] {
+                for &mi in &[4.0, 12.0, 30.0] {
+                    for &d in &[0.0, 0.5, 1.0] {
+                        let hb = HoekBrown::new(sigma_ci, gsi, mi, d);
+                        let t_cut = -hb.s * hb.sigma_ci / hb.mb;
+                        for &sn in &[t_cut - 1.0, t_cut, 0.0, 1.0, 50.0, 500.0, 10_000.0] {
+                            let (c_ref, phi_ref, tphi_ref) = tangent_bisect_ref(&hb, sn);
+                            let (c_fast, phi_fast) = hb.tangent(sn);
+                            let (c_ct, tphi_ct) = hb.tangent_c_tphi(sn);
+                            let c_tol = 1e-11 * (c_ref.abs() + 1.0);
+                            assert!(
+                                (c_fast - c_ref).abs() <= c_tol,
+                                "c mismatch: {c_fast} vs {c_ref} at sn={sn}, gsi={gsi}, d={d}"
+                            );
+                            assert!(
+                                (phi_fast - phi_ref).abs() <= 1e-12,
+                                "phi mismatch: {phi_fast} vs {phi_ref}"
+                            );
+                            assert!((c_ct - c_fast).abs() <= 1e-12 * (c_fast.abs() + 1.0));
+                            assert!(
+                                (tphi_ct - tphi_ref).abs() <= 1e-11 * (tphi_ref.abs() + 1.0),
+                                "tphi mismatch: {tphi_ct} vs {tphi_ref}"
+                            );
+                            if sn >= 0.0 {
+                                assert!(
+                                    (tphi_ct - phi_ref.tan()).abs()
+                                        <= 1e-11 * (phi_ref.tan().abs() + 1.0),
+                                    "tphi vs tan(phi) mismatch: {tphi_ct} vs {}",
+                                    phi_ref.tan()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

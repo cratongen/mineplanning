@@ -3,9 +3,9 @@ use mineplanning_core::{MineplanningError, ValidationReport};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::gle::{Method, Section, Slices, solve_method};
+use crate::gle::{Method, Section, Slices, SolveScratch, interslice};
 use crate::search::{SlopeCheckParams, Window, search_section};
-use crate::strength::{StrengthModel, check_into_result, invalid};
+use crate::strength::{DomainStrength, StrengthModel, check_into_result, invalid};
 
 /// Normal or lognormal marginals of one Mohr-Coulomb domain's `(c', phi')`,
 /// joined by a Gaussian copula with correlation `rho_c_phi`.
@@ -123,6 +123,23 @@ pub struct McResult {
     pub unsolved: u64,
 }
 
+struct ActiveDomain {
+    mi: usize,
+    mc: Marginal,
+    mf: Marginal,
+    rho: f64,
+    rho_comp: f64,
+    /// Slice indices whose material index is `mi`.
+    slices: Vec<usize>,
+}
+
+struct McScratch {
+    solve: SolveScratch,
+    c: Vec<f64>,
+    tphi: Vec<f64>,
+    mats: Vec<DomainStrength>,
+}
+
 /// Morgenstern-Price `F*` on the fixed critical slices for each trial, with
 /// adaptive doubling from `mc_n0` to `mc_n_max` until `CoV(p) <= target`.
 /// With `p.research`, each trial instead searches `window` again under its own
@@ -158,12 +175,15 @@ pub fn run_monte_carlo(
                         u.domain
                     )));
                 }
-                active.push((
+                let slices: Vec<usize> = (0..sl.n()).filter(|&i| sl.mat[i] == mi).collect();
+                active.push(ActiveDomain {
                     mi,
-                    Marginal::new(u.cohesion_lognormal, u.cohesion_mean, u.cohesion_sd),
-                    Marginal::new(u.friction_lognormal, u.friction_mean_deg, u.friction_sd_deg),
-                    u.rho_c_phi,
-                ));
+                    mc: Marginal::new(u.cohesion_lognormal, u.cohesion_mean, u.cohesion_sd),
+                    mf: Marginal::new(u.friction_lognormal, u.friction_mean_deg, u.friction_sd_deg),
+                    rho: u.rho_c_phi,
+                    rho_comp: (1.0 - u.rho_c_phi * u.rho_c_phi).sqrt(),
+                    slices,
+                });
             }
         }
     }
@@ -172,47 +192,120 @@ pub fn run_monte_carlo(
     }
     let ep = p.eval();
     let stream_seed = p.seed ^ key.wrapping_add(1).wrapping_mul(0xD1B5_4A32_D192_ED03);
-    let trial = |t: u64| -> Option<f64> {
-        let mut rng = Xoshiro256PlusPlus::stream(stream_seed, t);
-        let mut mats = sec.materials.clone();
-        for (mi, mc, mf, rho) in &active {
-            let mut drawn = None;
-            for _ in 0..10_000 {
-                let r = (-2.0 * uniform(&mut rng).ln()).sqrt();
-                let th = 2.0 * std::f64::consts::PI * uniform(&mut rng);
-                let (z1, z2) = (r * th.cos(), r * th.sin());
-                let c = mc.at(z1);
-                let phi = mf.at(rho * z1 + (1.0 - rho * rho).sqrt() * z2);
-                if c >= 0.0 && (0.0..90.0).contains(&phi) {
-                    drawn = Some((c, phi));
-                    break;
-                }
-            }
-            let (c, phi) = drawn?;
-            mats[*mi].model = StrengthModel::MohrCoulomb {
-                cohesion_kpa: c,
-                friction_deg: phi,
-            };
-        }
-        if let Some(win) = research {
-            let mut trial_sec = sec.clone();
-            trial_sec.materials = mats;
-            return search_section(&trial_sec, win, p)
-                .ok()
-                .map(|(sr, _, _)| sr.mp.fos);
-        }
-        let mut s = sl.clone();
-        s.set_strengths(sec, &mats, None);
-        solve_method(sec, &mats, &s, Method::MorgensternPrice, o, lam0, &ep)
-            .ok()
-            .map(|x| x.fos)
+
+    // Precompute baseline strengths, interslice function, and fixed-geometry terms
+    // once for the fixed-slice path.
+    let has_hb = sec.materials.iter().any(|m| m.is_hoek_brown());
+    let f_mp = if research.is_none() {
+        interslice(sl, Method::MorgensternPrice)
+    } else {
+        Vec::new()
     };
+    let (base_c, base_tphi) = if research.is_none() {
+        let mut base_sl = sl.clone();
+        base_sl.set_strengths(sec, &sec.materials, None);
+        (base_sl.c, base_sl.tphi)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let hb_slices: Vec<usize> = if research.is_none() && has_hb {
+        (0..sl.n())
+            .filter(|&i| sec.materials[sl.mat[i]].is_hoek_brown())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let draw_domain = |rng: &mut Xoshiro256PlusPlus, ad: &ActiveDomain| -> Option<(f64, f64)> {
+        for _ in 0..10_000 {
+            let r = (-2.0 * uniform(rng).ln()).sqrt();
+            let th = 2.0 * std::f64::consts::PI * uniform(rng);
+            let (s_th, c_th) = th.sin_cos();
+            let (z1, z2) = (r * c_th, r * s_th);
+            let c = ad.mc.at(z1);
+            let phi = ad.mf.at(ad.rho * z1 + ad.rho_comp * z2);
+            if c >= 0.0 && (0.0..90.0).contains(&phi) {
+                return Some((c, phi));
+            }
+        }
+        None
+    };
+
     let mut values: Vec<Option<f64>> = Vec::new();
     let mut n = p.mc_n0;
     let mut k = 0usize;
     loop {
         let start = values.len() as u64;
-        let batch: Vec<Option<f64>> = (start..n as u64).into_par_iter().map(trial).collect();
+        let batch: Vec<Option<f64>> = if let Some(win) = research {
+            (start..n as u64)
+                .into_par_iter()
+                .map_init(
+                    || sec.clone(),
+                    |trial_sec, t| {
+                        let mut rng = Xoshiro256PlusPlus::stream(stream_seed, t);
+                        for ad in &active {
+                            let (c, phi) = draw_domain(&mut rng, ad)?;
+                            trial_sec.materials[ad.mi].model = StrengthModel::MohrCoulomb {
+                                cohesion_kpa: c,
+                                friction_deg: phi,
+                            };
+                        }
+                        search_section(trial_sec, win, p)
+                            .ok()
+                            .map(|(sr, _, _)| sr.mp.fos)
+                    },
+                )
+                .collect()
+        } else {
+            (start..n as u64)
+                .into_par_iter()
+                .map_init(
+                    || {
+                        let mut solve = SolveScratch::default();
+                        solve.prepare_geom(sl, o);
+                        McScratch {
+                            solve,
+                            c: base_c.clone(),
+                            tphi: base_tphi.clone(),
+                            mats: if has_hb {
+                                sec.materials.clone()
+                            } else {
+                                Vec::new()
+                            },
+                        }
+                    },
+                    |sc, t| {
+                        let mut rng = Xoshiro256PlusPlus::stream(stream_seed, t);
+                        if has_hb {
+                            for &i in &hb_slices {
+                                sc.c[i] = base_c[i];
+                                sc.tphi[i] = base_tphi[i];
+                            }
+                        }
+                        for ad in &active {
+                            let (c, phi) = draw_domain(&mut rng, ad)?;
+                            let tphi = phi.to_radians().tan();
+                            for &i in &ad.slices {
+                                sc.c[i] = c;
+                                sc.tphi[i] = tphi;
+                            }
+                            if has_hb {
+                                sc.mats[ad.mi].model = StrengthModel::MohrCoulomb {
+                                    cohesion_kpa: c,
+                                    friction_deg: phi,
+                                };
+                            }
+                        }
+                        let mats = if has_hb { &sc.mats } else { &sec.materials };
+                        sc.solve
+                            .solve_mp_fixed_geom(
+                                sec, mats, sl, &sc.c, &sc.tphi, &f_mp, lam0, &ep, has_hb,
+                            )
+                            .ok()
+                    },
+                )
+                .collect()
+        };
         k += batch.iter().filter(|v| v.is_none_or(|f| f < 1.0)).count();
         values.extend(batch);
         let ph = k as f64 / n as f64;

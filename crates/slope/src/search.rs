@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use mineplanning_core::{
@@ -10,7 +9,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::gle::{
-    EvalParams, Method, Section, Slices, Slip, SurfaceResult, evaluate_surface, solve_method,
+    EvalParams, Method, Section, SliceScratch, Slices, Slip, SlipRef, SolveScratch, SurfaceResult,
+    evaluate_surface, moment_point_ref,
 };
 use crate::montecarlo::{StrengthUncertainty, run_monte_carlo};
 use crate::section::{Ground, block_section_grid, cut_slope_sections, project_surface};
@@ -257,13 +257,12 @@ pub fn candidates(sec: &Section, win: &Window, p: &SlopeCheckParams) -> Vec<[f64
     out
 }
 
-fn in_window(sec: &Section, win: &Window, slip: &Slip) -> Result<(), crate::gle::Reject> {
-    let (xe, xx) = slip.ends(sec)?;
-    let tiny = 1e-9 * sec.height;
-    if xe < win.x_lo - tiny || xx > win.x_hi + tiny {
-        return Err(crate::gle::Reject::Geometry);
-    }
-    Ok(())
+fn circle_ref(c: &[f64]) -> Option<SlipRef<'static>> {
+    (c.iter().all(|v| v.is_finite()) && c[2] > 0.0).then_some(SlipRef::Circle {
+        xc: c[0],
+        yc: c[1],
+        r: c[2],
+    })
 }
 
 fn circle(c: &[f64]) -> Option<Slip> {
@@ -274,35 +273,44 @@ fn circle(c: &[f64]) -> Option<Slip> {
     })
 }
 
-fn eval_in_window(
+#[allow(clippy::too_many_arguments)]
+fn eval_in_window_scratch(
     sec: &Section,
     win: &Window,
-    slip: &Slip,
+    slip: SlipRef<'_>,
     method: Method,
     ep: &EvalParams,
     lam0: f64,
+    sl_sc: &mut SliceScratch,
+    sv_sc: &mut SolveScratch,
 ) -> Result<(f64, f64), crate::gle::Reject> {
-    in_window(sec, win, slip)?;
-    let sl = Slices::build(sec, slip, ep.n_slices, ep.crack)?;
-    let o = crate::gle::moment_point(sec, slip, &sl);
-    solve_method(sec, &sec.materials, &sl, method, o, lam0, ep).map(|s| (s.fos, s.lambda))
+    let ends = slip.ends_into(sec, &mut sl_sc.ends_xs)?;
+    let tiny = 1e-9 * sec.height;
+    if ends.0 < win.x_lo - tiny || ends.1 > win.x_hi + tiny {
+        return Err(crate::gle::Reject::Geometry);
+    }
+    Slices::build_with_ends_into(sec, slip, ends, ep.n_slices, ep.crack, false, sl_sc)?;
+    let o = moment_point_ref(sec, slip, &sl_sc.slices);
+    sv_sc.solve_method_fast(sec, &sec.materials, &sl_sc.slices, method, o, lam0, ep)
 }
 
-fn bishop(
+fn bishop_scratch(
     sec: &Section,
     win: &Window,
     c: &[f64],
     ep: &EvalParams,
+    sl_sc: &mut SliceScratch,
+    sv_sc: &mut SolveScratch,
 ) -> Result<f64, crate::gle::Reject> {
-    let slip = circle(c).ok_or(crate::gle::Reject::Geometry)?;
-    eval_in_window(sec, win, &slip, Method::Bishop, ep, 0.0).map(|(f, _)| f)
+    let slip = circle_ref(c).ok_or(crate::gle::Reject::Geometry)?;
+    eval_in_window_scratch(sec, win, slip, Method::Bishop, ep, 0.0, sl_sc, sv_sc).map(|(f, _)| f)
 }
 
 /// Compass search. Halves the step when no axis move improves; stops below
 /// `step_min`, after `max_eval` evaluations, or once a step level gains less
 /// than `tol` after the step has been halved twice.
 fn compass(
-    f: &dyn Fn(&[f64]) -> f64,
+    f: &mut impl FnMut(&[f64]) -> f64,
     x0: &[f64],
     step0: f64,
     step_min: f64,
@@ -318,18 +326,18 @@ fn compass(
     while step >= step_min && evals < max_eval {
         let mut improved = false;
         'axes: for d in 0..x.len() {
+            let orig = x[d];
             for sgn in [1.0, -1.0] {
-                let mut t = x.clone();
-                t[d] += sgn * step;
-                let ft = f(&t);
+                x[d] = orig + sgn * step;
+                let ft = f(&x);
                 evals += 1;
                 if ft < fx - 1e-12 {
-                    x = t;
                     fx = ft;
                     improved = true;
                     break 'axes;
                 }
             }
+            x[d] = orig;
         }
         if !improved {
             if halvings >= 2 && level_start - fx < tol {
@@ -345,31 +353,41 @@ fn compass(
 
 const N_VERTS: usize = 12;
 
-/// A 12-vertex concave-up polyline with its ends on the ground, or None.
-fn polyline(sec: &Section, ends: (f64, f64), base0: &[f64], v: &[f64]) -> Option<Slip> {
+/// Fills a 12-vertex concave-up polyline with its ends on the ground into `pts`,
+/// returning `true` if feasible.
+fn polyline_into(
+    sec: &Section,
+    ends: (f64, f64),
+    base0: &[f64; N_VERTS],
+    v: &[f64],
+    pts: &mut [[f64; 2]; N_VERTS],
+) -> bool {
     let (xe, xx) = (ends.0 + v[0], ends.1 + v[1]);
     if !(xx > xe) {
-        return None;
+        return false;
     }
     let h = sec.height;
-    let mut pts = Vec::with_capacity(N_VERTS);
+    let mut g_seg = 1usize;
+    let span = xx - xe;
+    let inv_nm1 = 1.0 / (N_VERTS - 1) as f64;
     for j in 0..N_VERTS {
-        let x = xe + (xx - xe) * j as f64 / (N_VERTS - 1) as f64;
+        let x = xe + span * j as f64 * inv_nm1;
+        let gy = crate::gle::interp_cursor(&sec.ground, x, &mut g_seg);
         let y = if j == 0 || j == N_VERTS - 1 {
-            sec.ground_y(x)
+            gy
         } else {
             let y = base0[j] + v[j + 1];
-            if !(y < sec.ground_y(x)) {
-                return None;
+            if !(y < gy) {
+                return false;
             }
             y
         };
-        pts.push([x, y]);
+        pts[j] = [x, y];
     }
     if (1..N_VERTS - 1).any(|j| pts[j - 1][1] - 2.0 * pts[j][1] + pts[j + 1][1] < -1e-9 * h) {
-        return None;
+        return false;
     }
-    Some(Slip::Polyline(pts))
+    true
 }
 
 /// Critical surface of one window: circular search ranked by Bishop, top 10
@@ -383,8 +401,13 @@ pub fn search_section(
     let ep = p.eval();
     let h = win.h().max(1e-9 * sec.height);
     let cands = candidates(sec, win, p);
-    let res: Vec<Result<f64, crate::gle::Reject>> =
-        cands.par_iter().map(|c| bishop(sec, win, c, &ep)).collect();
+    let res: Vec<Result<f64, crate::gle::Reject>> = cands
+        .par_iter()
+        .map_init(
+            || (SliceScratch::default(), SolveScratch::default()),
+            |(sl_sc, sv_sc), c| bishop_scratch(sec, win, c, &ep, sl_sc, sv_sc),
+        )
+        .collect();
     let mut rejected = BTreeMap::new();
     for r in &res {
         if let Err(e) = r {
@@ -418,17 +441,35 @@ pub fn search_section(
     }
     let refined: Vec<(Vec<f64>, f64)> = top
         .par_iter()
-        .map(|c| {
-            let f = |v: &[f64]| bishop(sec, win, v, &ep).unwrap_or(f64::INFINITY);
-            compass(&f, c, 0.05 * h, 1e-3 * h, p.fos_tol, 400)
-        })
+        .map_init(
+            || (SliceScratch::default(), SolveScratch::default()),
+            |(sl_sc, sv_sc), c| {
+                let mut f = |v: &[f64]| {
+                    bishop_scratch(sec, win, v, &ep, sl_sc, sv_sc).unwrap_or(f64::INFINITY)
+                };
+                compass(&mut f, c, 0.05 * h, 1e-3 * h, p.fos_tol, 400)
+            },
+        )
         .collect();
     let bishop_min = refined.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
     let mp_vals: Vec<Option<(f64, f64)>> = refined
         .par_iter()
-        .map(|(c, _)| {
-            eval_in_window(sec, win, &circle(c)?, Method::MorgensternPrice, &ep, 0.0).ok()
-        })
+        .map_init(
+            || (SliceScratch::default(), SolveScratch::default()),
+            |(sl_sc, sv_sc), (c, _)| {
+                eval_in_window_scratch(
+                    sec,
+                    win,
+                    circle_ref(c)?,
+                    Method::MorgensternPrice,
+                    &ep,
+                    0.0,
+                    sl_sc,
+                    sv_sc,
+                )
+                .ok()
+            },
+        )
         .collect();
     let best = (0..mp_vals.len())
         .filter(|&i| mp_vals[i].is_some())
@@ -443,31 +484,88 @@ pub fn search_section(
             solver: "slope search",
             message: "no refined circle has an admissible Morgenstern-Price solution".into(),
         })?;
-    let lam = Cell::new(mp_vals[best].unwrap().1);
-    let mp_obj = |slip: Option<Slip>| match slip
-        .map(|s| eval_in_window(sec, win, &s, Method::MorgensternPrice, &ep, lam.get()))
-    {
-        Some(Ok((x, l))) => {
-            lam.set(l);
-            x
-        }
-        _ => f64::INFINITY,
+    let mut lam = mp_vals[best].unwrap().1;
+    let mut sl_sc = SliceScratch::default();
+    let mut sv_sc = SolveScratch::default();
+    let (c_best, f_best) = {
+        let mut f_mp = |v: &[f64]| match circle_ref(v) {
+            Some(slip) => match eval_in_window_scratch(
+                sec,
+                win,
+                slip,
+                Method::MorgensternPrice,
+                &ep,
+                lam,
+                &mut sl_sc,
+                &mut sv_sc,
+            ) {
+                Ok((x, l)) => {
+                    lam = l;
+                    x
+                }
+                Err(_) => f64::INFINITY,
+            },
+            None => f64::INFINITY,
+        };
+        compass(
+            &mut f_mp,
+            &refined[best].0,
+            0.01 * h,
+            5e-4 * h,
+            p.fos_tol,
+            200,
+        )
     };
-    let f_mp = |v: &[f64]| mp_obj(circle(v));
-    let (c_best, f_best) = compass(&f_mp, &refined[best].0, 0.01 * h, 5e-4 * h, p.fos_tol, 200);
     let mut crit = circle(&c_best).expect("finite refined circle");
     if p.non_circular {
-        let ends = crit.ends(sec).map_err(|r| MineplanningError::SolverError {
-            solver: "slope search",
-            message: format!("critical circle lost its ends ({})", r.as_str()),
-        })?;
-        let base0: Vec<f64> = (0..N_VERTS)
-            .map(|j| crit.base(ends.0 + (ends.1 - ends.0) * j as f64 / (N_VERTS - 1) as f64))
-            .collect();
-        let f_poly = |v: &[f64]| mp_obj(polyline(sec, ends, &base0, v));
-        let (v, f_nc) = compass(&f_poly, &[0.0; N_VERTS], 0.02 * h, 1e-3 * h, p.fos_tol, 600);
+        let ends = SlipRef::from_slip(&crit)
+            .ends_into(sec, &mut sl_sc.ends_xs)
+            .map_err(|r| MineplanningError::SolverError {
+                solver: "slope search",
+                message: format!("critical circle lost its ends ({})", r.as_str()),
+            })?;
+        let mut base0 = [0.0; N_VERTS];
+        for (j, slot) in base0.iter_mut().enumerate() {
+            *slot = crit.base(ends.0 + (ends.1 - ends.0) * j as f64 / (N_VERTS - 1) as f64);
+        }
+        let mut pts = [[0.0; 2]; N_VERTS];
+        let (v, f_nc) = {
+            let mut f_poly = |v: &[f64]| {
+                if !polyline_into(sec, ends, &base0, v, &mut pts) {
+                    return f64::INFINITY;
+                }
+                match eval_in_window_scratch(
+                    sec,
+                    win,
+                    SlipRef::Polyline(&pts),
+                    Method::MorgensternPrice,
+                    &ep,
+                    lam,
+                    &mut sl_sc,
+                    &mut sv_sc,
+                ) {
+                    Ok((x, l)) => {
+                        lam = l;
+                        x
+                    }
+                    Err(_) => f64::INFINITY,
+                }
+            };
+            compass(
+                &mut f_poly,
+                &[0.0; N_VERTS],
+                0.02 * h,
+                1e-3 * h,
+                p.fos_tol,
+                600,
+            )
+        };
         if f_nc < f_best - 1e-12 {
-            crit = polyline(sec, ends, &base0, &v).expect("feasible refined polyline");
+            assert!(
+                polyline_into(sec, ends, &base0, &v, &mut pts),
+                "feasible refined polyline"
+            );
+            crit = Slip::Polyline(pts.to_vec());
         }
     }
     let sr =
@@ -989,7 +1087,7 @@ pub fn check_pit_slopes(
     p.validate()?;
     let (cuts, warnings) = cut_slope_sections(strings, slopes, p.section_spacing_m, topography)?;
     let grids = cuts
-        .iter()
+        .par_iter()
         .map(|cut| {
             model
                 .map(|(grid, domain)| block_section_grid(grid, domain, cut, cut.domain))
@@ -1019,8 +1117,11 @@ pub fn check_pit_slopes(
             ));
         }
         let ground = Ground::new(surface);
+        lines = cuts
+            .par_iter()
+            .map(|cut| project_surface(&ground, cut))
+            .collect();
         for (i, cut) in cuts.iter().enumerate() {
-            lines[i] = project_surface(&ground, cut);
             if lines[i].is_none() {
                 errors.push_error(format!(
                     "the phreatic surface does not cover section {i} (sector {}, wall azimuth {:.1})",
@@ -1034,7 +1135,7 @@ pub fn check_pit_slopes(
     for w in warnings {
         report.findings.push(finding(Severity::Warning, w));
     }
-    let mut sections = Vec::new();
+    let mut secs = Vec::with_capacity(cuts.len());
     for (i, (cut, grid)) in cuts.iter().zip(grids).enumerate() {
         let strength_of = |d: i32| {
             let mut s = strengths
@@ -1062,41 +1163,58 @@ pub fn check_pit_slopes(
             let mats = codes.iter().map(|&d| strength_of(d)).collect();
             sec = sec.with_grid(g, mats)?;
         }
-        for (w, win) in cut.windows.iter().enumerate() {
-            let label = format!(
-                "section {i} (sector {}, domain {}, wall azimuth {:.1}, {})",
-                cut.sector,
-                cut.domain,
-                cut.wall_azimuth_deg,
-                scale_name(win.overall)
-            );
-            match check_section(
-                &sec,
+        secs.push(sec);
+    }
+    let tasks: Vec<(usize, usize)> = cuts
+        .iter()
+        .enumerate()
+        .flat_map(|(i, cut)| (0..cut.windows.len()).map(move |w| (i, w)))
+        .collect();
+    let results: Vec<Result<SectionSlopeResult, MineplanningError>> = tasks
+        .par_iter()
+        .map(|&(i, w)| {
+            let cut = &cuts[i];
+            let win = &cut.windows[w];
+            check_section(
+                &secs[i],
                 &cut.profile,
                 win,
                 p,
                 uncertainty,
                 (i as u64) << 8 | w as u64,
-            ) {
-                Ok(mut r) => {
-                    r.section = i as i32;
-                    r.sector = cut.sector;
-                    r.domain = cut.domain;
-                    r.azimuth_deg = Some(cut.wall_azimuth_deg);
-                    for f in &mut r.findings {
-                        f.message = format!("{label}: {}", f.message);
-                    }
-                    judge(&mut r, &label, acceptance);
-                    report.findings.extend(r.findings.iter().cloned());
-                    sections.push(r);
+            )
+        })
+        .collect();
+    let mut sections = Vec::with_capacity(tasks.len());
+    for ((i, w), outcome) in tasks.into_iter().zip(results) {
+        let cut = &cuts[i];
+        let win = &cut.windows[w];
+        let label = format!(
+            "section {i} (sector {}, domain {}, wall azimuth {:.1}, {})",
+            cut.sector,
+            cut.domain,
+            cut.wall_azimuth_deg,
+            scale_name(win.overall)
+        );
+        match outcome {
+            Ok(mut r) => {
+                r.section = i as i32;
+                r.sector = cut.sector;
+                r.domain = cut.domain;
+                r.azimuth_deg = Some(cut.wall_azimuth_deg);
+                for f in &mut r.findings {
+                    f.message = format!("{label}: {}", f.message);
                 }
-                Err(MineplanningError::SolverError { message, .. }) => {
-                    report
-                        .findings
-                        .push(finding(Severity::Warning, format!("{label}: {message}")));
-                }
-                Err(e) => return Err(e),
+                judge(&mut r, &label, acceptance);
+                report.findings.extend(r.findings.iter().cloned());
+                sections.push(r);
             }
+            Err(MineplanningError::SolverError { message, .. }) => {
+                report
+                    .findings
+                    .push(finding(Severity::Warning, format!("{label}: {message}")));
+            }
+            Err(e) => return Err(e),
         }
     }
     Ok(SlopeCheckResult {
