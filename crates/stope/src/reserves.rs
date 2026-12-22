@@ -4,15 +4,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use mineplanning_core::{
-    Column, DestinationKind, EconomicModel, MineplanningError, SubBlocks, Table, ValidationReport,
-    from_json_str, to_json_string,
+    BlockGrid, Column, DestinationKind, EconomicModel, MineplanningError, SubBlocks, Table,
+    ValidationReport, from_json_str, to_json_string,
 };
 use mineplanning_solver::MipSettings;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::conflict::{ConflictGraph, DesignPool, PillarMode, graph_candidates};
-use crate::framework::{GridSpec, StopeFramework};
+use crate::dilution::DomainFilter;
+use crate::framework::{FrameworkKind, GridSpec, StopeFramework};
 use crate::rules::{ObjectiveMode, StopeRules};
 use crate::section_dp::{
     EconParams, StopeCandidate, StopeCandidatePool, check_rock_block, extract_econ_params,
@@ -23,7 +24,8 @@ use crate::select::{
     solve_selection,
 };
 use crate::solid::{
-    Part, TriMesh, stope_block_volumes, stope_parts, stope_subblock_volumes, to_world, union_mesh,
+    Part, TriMesh, lattice_jacobian, stope_block_volumes, stope_parts, stope_subblock_volumes,
+    to_world, to_world_from_jac, union_mesh,
 };
 
 /// Per-block attributes of the block model the framework grid describes.
@@ -43,6 +45,23 @@ pub struct BlockFractions {
     pub diluted: Vec<f64>,
 }
 
+/// Exact fractions of each block inside a candidate's core and diluted solids, reusing an
+/// already-constructed [`BlockGrid`].
+pub(crate) fn exact_block_fractions_with_grid(
+    framework: &StopeFramework,
+    grid: &BlockGrid,
+    rules: &StopeRules,
+    candidate: &StopeCandidate,
+) -> Result<BlockFractions, MineplanningError> {
+    let cell = grid.cell_volume();
+    let (vols, _, _) = stope_block_volumes(framework, grid, rules, candidate)?;
+    Ok(BlockFractions {
+        nodes: vols.iter().map(|v| v.0).collect(),
+        core: vols.iter().map(|v| v.1 / cell).collect(),
+        diluted: vols.iter().map(|v| v.2 / cell).collect(),
+    })
+}
+
 /// Exact fractions of each block inside a candidate's core and diluted solids.
 pub fn exact_block_fractions(
     framework: &StopeFramework,
@@ -50,12 +69,21 @@ pub fn exact_block_fractions(
     candidate: &StopeCandidate,
 ) -> Result<BlockFractions, MineplanningError> {
     let grid = framework.grid.to_block_grid()?;
-    let cell = grid.cell_volume();
-    let (vols, _, _) = stope_block_volumes(framework, &grid, rules, candidate)?;
+    exact_block_fractions_with_grid(framework, &grid, rules, candidate)
+}
+
+fn exact_subblock_fractions_with_grid(
+    framework: &StopeFramework,
+    grid: &BlockGrid,
+    rules: &StopeRules,
+    candidate: &StopeCandidate,
+    subs: &SubBlocks,
+) -> Result<BlockFractions, MineplanningError> {
+    let (vols, _, _) = stope_subblock_volumes(framework, grid, subs, rules, candidate)?;
     Ok(BlockFractions {
         nodes: vols.iter().map(|v| v.0).collect(),
-        core: vols.iter().map(|v| v.1 / cell).collect(),
-        diluted: vols.iter().map(|v| v.2 / cell).collect(),
+        core: vols.iter().map(|v| v.1 / subs.volume(grid, v.0)).collect(),
+        diluted: vols.iter().map(|v| v.2 / subs.volume(grid, v.0)).collect(),
     })
 }
 
@@ -68,12 +96,7 @@ pub fn exact_subblock_fractions(
     subs: &SubBlocks,
 ) -> Result<BlockFractions, MineplanningError> {
     let grid = framework.grid.to_block_grid()?;
-    let (vols, _, _) = stope_subblock_volumes(framework, &grid, subs, rules, candidate)?;
-    Ok(BlockFractions {
-        nodes: vols.iter().map(|v| v.0).collect(),
-        core: vols.iter().map(|v| v.1 / subs.volume(&grid, v.0)).collect(),
-        diluted: vols.iter().map(|v| v.2 / subs.volume(&grid, v.0)).collect(),
-    })
+    exact_subblock_fractions_with_grid(framework, &grid, rules, candidate, subs)
 }
 
 /// Tonnes, metal, and value of one selected stope.
@@ -296,6 +319,39 @@ pub fn select_and_evaluate_subblocked(
     )
 }
 
+/// Internal variant of [`select_and_evaluate`] that reuses a pre-built [`BlockGrid`] and
+/// returns the exact per-stope [`BlockFractions`] computed during evaluation so callers such
+/// as [`crate::risk::solve_realisation_stopes`] do not recompute them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_and_evaluate_with_fractions(
+    framework: &StopeFramework,
+    grid: &BlockGrid,
+    rules: &StopeRules,
+    pool: &StopeCandidatePool,
+    graph: &ConflictGraph,
+    econ: &EconomicModel,
+    blocks: &BlockAttributes<'_>,
+    level_opening_costs: &BTreeMap<i32, f64>,
+    settings: &MipSettings,
+    cure_lag_days: f64,
+) -> Result<(StopeSelectionResult, BTreeMap<u32, BlockFractions>), MineplanningError> {
+    select_and_evaluate_on_grid(
+        framework,
+        grid,
+        rules,
+        pool,
+        graph,
+        econ,
+        blocks,
+        None,
+        level_opening_costs,
+        settings,
+        None,
+        cure_lag_days,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn select_and_evaluate_on(
     framework: &StopeFramework,
     rules: &StopeRules,
@@ -311,6 +367,39 @@ fn select_and_evaluate_on(
 ) -> Result<StopeSelectionResult, MineplanningError> {
     check_cure_lag(cure_lag_days)?;
     let grid = framework.grid.to_block_grid()?;
+    select_and_evaluate_on_grid(
+        framework,
+        &grid,
+        rules,
+        pool,
+        graph,
+        econ,
+        blocks,
+        subs,
+        level_opening_costs,
+        settings,
+        fractions,
+        cure_lag_days,
+    )
+    .map(|(res, _)| res)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_and_evaluate_on_grid(
+    framework: &StopeFramework,
+    grid: &BlockGrid,
+    rules: &StopeRules,
+    pool: &StopeCandidatePool,
+    graph: &ConflictGraph,
+    econ: &EconomicModel,
+    blocks: &BlockAttributes<'_>,
+    subs: Option<&SubBlocks>,
+    level_opening_costs: &BTreeMap<i32, f64>,
+    settings: &MipSettings,
+    fractions: Option<&PrecomputedFractions>,
+    cure_lag_days: f64,
+) -> Result<(StopeSelectionResult, BTreeMap<u32, BlockFractions>), MineplanningError> {
+    check_cure_lag(cure_lag_days)?;
     let n = match subs {
         Some(s) => {
             let cells = grid.count.iter().map(|&c| u64::from(c)).product::<u64>();
@@ -332,20 +421,22 @@ fn select_and_evaluate_on(
         .par_iter()
         .map(|id| {
             match subs {
-                Some(s) => exact_subblock_fractions(framework, rules, by_id[id], s),
-                None => candidate_fractions(framework, rules, by_id[id], fractions, n),
+                Some(s) => exact_subblock_fractions_with_grid(framework, grid, rules, by_id[id], s),
+                None => {
+                    candidate_fractions_with_grid(framework, grid, rules, by_id[id], fractions, n)
+                }
             }
             .map(|f| (*id, f))
         })
         .collect::<Result<_, _>>()?;
-    let volumes: Option<Vec<f64>> =
-        subs.map(|s| (0..s.len()).map(|i| s.volume(&grid, i)).collect());
+    let volumes: Option<Vec<f64>> = subs.map(|s| (0..s.len()).map(|i| s.volume(grid, i)).collect());
     let risk = Risk {
         expected_value: selection.report.incumbent.unwrap_or(0.0),
         ..Risk::default()
     };
-    evaluate(
+    let res = evaluate(
         framework,
+        grid,
         rules,
         pool,
         graph,
@@ -359,7 +450,8 @@ fn select_and_evaluate_on(
         risk,
         None,
         volumes.as_deref(),
-    )
+    )?;
+    Ok((res, fracs))
 }
 
 fn check_cure_lag(cure_lag_days: f64) -> Result<(), MineplanningError> {
@@ -371,8 +463,9 @@ fn check_cure_lag(cure_lag_days: f64) -> Result<(), MineplanningError> {
     Ok(())
 }
 
-fn candidate_fractions(
+fn candidate_fractions_with_grid(
     framework: &StopeFramework,
+    grid: &BlockGrid,
     rules: &StopeRules,
     c: &StopeCandidate,
     fractions: Option<&PrecomputedFractions>,
@@ -388,7 +481,7 @@ fn candidate_fractions(
             })?;
             sparse_from_dense(c.id, core, dil, n)
         }
-        None => exact_block_fractions(framework, rules, c),
+        None => exact_block_fractions_with_grid(framework, grid, rules, c),
     }
 }
 
@@ -522,70 +615,63 @@ impl Recourse {
     }
 }
 
-/// Diluted tonnes and metal of one candidate in each realisation, summed in the order
-/// [`scenario_inputs`] sums them so both route a stope alike.
-fn scenario_mass(
-    f: &BlockFractions,
-    real: &Realisations<'_>,
-    n: usize,
-    cell: f64,
-) -> (Vec<f64>, Vec<f64>) {
-    let s = real.n_scenarios;
-    let (mut tonnes, mut metal) = (vec![0.0; s], vec![0.0; s]);
-    for k in 0..f.nodes.len() {
-        let b = f.nodes[k];
-        let row = &real.grades[b * s..(b + 1) * s];
-        for j in 0..s {
-            let rho = pick(real.density, n, s, b, j);
-            if !(rho > 0.0) {
-                continue;
-            }
-            let t = f.diluted[k] * cell * rho;
-            tonnes[j] += t;
-            metal[j] += t * row[j];
-        }
+#[inline]
+fn axpy_f64_scalar(dst: &mut [f64], src: &[f64], scale: f64) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += scale * s;
     }
-    (tonnes, metal)
 }
 
-pub(crate) struct RoutedScenarioMass {
-    pub(crate) tonnes: Vec<f64>,
-    pub(crate) metal: Vec<f64>,
-    pub(crate) milled_tonnes: Vec<f64>,
-    pub(crate) waste_tonnes: Vec<f64>,
-    pub(crate) milled_metal: Vec<f64>,
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn axpy_f64_avx2_fma(dst: &mut [f64], src: &[f64], scale: f64) {
+    use std::arch::x86_64::{_mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_storeu_pd};
+    let n = dst.len().min(src.len());
+    let vs = _mm256_set1_pd(scale);
+    let mut i = 0usize;
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    while i + 8 <= n {
+        // SAFETY: i + 8 <= n <= dst.len().min(src.len()), unaligned loads/stores are valid.
+        unsafe {
+            let d0 = _mm256_loadu_pd(d_ptr.add(i));
+            let s0 = _mm256_loadu_pd(s_ptr.add(i));
+            let d1 = _mm256_loadu_pd(d_ptr.add(i + 4));
+            let s1 = _mm256_loadu_pd(s_ptr.add(i + 4));
+            _mm256_storeu_pd(d_ptr.add(i), _mm256_fmadd_pd(vs, s0, d0));
+            _mm256_storeu_pd(d_ptr.add(i + 4), _mm256_fmadd_pd(vs, s1, d1));
+        }
+        i += 8;
+    }
+    while i + 4 <= n {
+        // SAFETY: i + 4 <= n <= dst.len().min(src.len()).
+        unsafe {
+            let d0 = _mm256_loadu_pd(d_ptr.add(i));
+            let s0 = _mm256_loadu_pd(s_ptr.add(i));
+            _mm256_storeu_pd(d_ptr.add(i), _mm256_fmadd_pd(vs, s0, d0));
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: i < n <= dst.len().min(src.len()).
+        unsafe {
+            *d_ptr.add(i) += scale * *s_ptr.add(i);
+        }
+        i += 1;
+    }
 }
 
-/// Per-realisation diluted mass and mill/waste split for one candidate under `recourse`.
-pub(crate) fn route_scenario_mass(
-    f: &BlockFractions,
-    real: &Realisations<'_>,
-    n: usize,
-    cell: f64,
-    recourse: Recourse,
-    cutoff_grade: f64,
-    econ: &EconParams,
-) -> RoutedScenarioMass {
-    let (tonnes, metal) = scenario_mass(f, real, n, cell);
-    let s = real.n_scenarios;
-    let (mut milled_tonnes, mut waste_tonnes, mut milled_metal) =
-        (vec![0.0; s], vec![0.0; s], vec![0.0; s]);
-    for j in 0..s {
-        let (milled, _) = recourse.route(tonnes[j], metal[j], cutoff_grade, econ);
-        if milled {
-            milled_tonnes[j] = tonnes[j];
-            milled_metal[j] = metal[j];
-        } else {
-            waste_tonnes[j] = tonnes[j];
+#[inline]
+fn axpy_f64(dst: &mut [f64], src: &[f64], scale: f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA support verified at runtime.
+            unsafe { axpy_f64_avx2_fma(dst, src, scale) };
+            return;
         }
     }
-    RoutedScenarioMass {
-        tonnes,
-        metal,
-        milled_tonnes,
-        waste_tonnes,
-        milled_metal,
-    }
+    axpy_f64_scalar(dst, src, scale);
 }
 
 /// Risk settings of [`select_and_evaluate_cvar`].
@@ -621,6 +707,11 @@ pub(crate) struct ScenarioInputs {
     pub(crate) levels: Vec<i32>,
     /// Candidate-major scenario values of the candidates that pass the probability target.
     pub(crate) values: Vec<f64>,
+    /// Candidate-major diluted tonnes per scenario (`M * S`), retained so `cvar_result` and
+    /// `stope_risk_profile` never re-accumulate block fractions.
+    pub(crate) tonnes: Vec<f64>,
+    /// Candidate-major diluted metal per scenario (`M * S`).
+    pub(crate) metal: Vec<f64>,
     pub(crate) fracs: BTreeMap<u32, BlockFractions>,
     failed: Vec<u32>,
     /// Mean density over the realisations, air counted as 0.
@@ -629,6 +720,7 @@ pub(crate) struct ScenarioInputs {
     mean_grade: Vec<f64>,
     pub(crate) econ_params: EconParams,
     recourse: Recourse,
+    grid: BlockGrid,
 }
 
 impl ScenarioInputs {
@@ -717,41 +809,64 @@ pub(crate) fn scenario_inputs(
         real.density.to_vec()
     };
     let mut mean_grade = vec![0.0; n];
-    for b in 0..n {
-        let row = &real.grades[b * s..(b + 1) * s];
-        let (mut rho_sum, mut metal_sum) = (0.0, 0.0);
-        for (k, &g) in row.iter().enumerate() {
-            let rho = pick(real.density, n, s, b, k);
-            if !check_rock_block(rho, g, format_args!("block {b} in realisation {k}"))? {
-                continue;
+    // Validate every (rho, g) pair and compute mean density and tonnage-weighted mean grade
+    // in one pass (no redundant second validate_blocks pass).
+    if per_density {
+        for b in 0..n {
+            let row = &real.grades[b * s..(b + 1) * s];
+            let drow = &real.density[b * s..(b + 1) * s];
+            let (mut rho_sum, mut metal_sum) = (0.0, 0.0);
+            for k in 0..s {
+                let rho = drow[k];
+                let g = row[k];
+                if !check_rock_block(rho, g, format_args!("block {b} in realisation {k}"))? {
+                    continue;
+                }
+                rho_sum += rho;
+                metal_sum += rho * g;
             }
-            rho_sum += rho;
-            metal_sum += rho * g;
-        }
-        if per_density {
             mean_density[b] = rho_sum / s as f64;
             if rho_sum > 0.0 {
                 mean_grade[b] = metal_sum / rho_sum;
             }
-        } else if real.density[b] > 0.0 {
-            mean_grade[b] = row.iter().sum::<f64>() / s as f64;
+        }
+    } else {
+        let inv_s = 1.0 / s as f64;
+        for b in 0..n {
+            let rho = real.density[b];
+            if rho < 0.0 || rho.is_infinite() {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "density at block {b} in realisation 0 must be finite and >= 0 (NaN marks air)"
+                )));
+            }
+            if !(rho > 0.0) {
+                continue;
+            }
+            let row = &real.grades[b * s..(b + 1) * s];
+            let mut g_sum = 0.0;
+            for (k, &g) in row.iter().enumerate() {
+                if !(g.is_finite() && g >= 0.0) {
+                    return Err(MineplanningError::InvalidInput(format!(
+                        "grade at rock block {b} in realisation {k} must be finite and >= 0"
+                    )));
+                }
+                g_sum += g;
+            }
+            mean_grade[b] = g_sum * inv_s;
         }
     }
-    validate_blocks(
-        &BlockAttributes {
-            density: &mean_density,
-            grade: &mean_grade,
-            domain: real.domain.filter(|d| d.len() == n),
-        },
-        n,
-    )?;
+
     let econ_params = extract_econ_params(econ, &rules.grade_attr)?;
     let cell = grid.cell_volume();
     let track_waste = rules.max_waste_fraction.is_some();
-    let evaluated: Vec<(BlockFractions, Vec<f64>, usize)> = cands
+    let test_doms = real.domain.filter(|_| real.test_domains);
+    let domain_filter = DomainFilter::from_rules(rules.allowed_domains.as_deref());
+    let single_domain = rules.allowed_domains.is_none();
+
+    let evaluated: Vec<(BlockFractions, Vec<f64>, Vec<f64>, Vec<f64>, usize)> = cands
         .par_iter()
         .map(|c| {
-            let f = candidate_fractions(framework, rules, c, fractions, n)?;
+            let f = candidate_fractions_with_grid(framework, &grid, rules, c, fractions, n)?;
             let mut tonnes = vec![0.0; s];
             let mut metal = vec![0.0; s];
             let mut waste = if track_waste {
@@ -759,31 +874,97 @@ pub(crate) fn scenario_inputs(
             } else {
                 Vec::new()
             };
-            // Per realisation: the first domain met, and whether the shape fails the
-            // domain test (a code of -1 or outside allowed_domains, or two codes).
-            let mut first_domain: Vec<Option<i32>> = vec![None; s];
             let mut bad_domain = vec![false; s];
-            for k in 0..f.nodes.len() {
-                let b = f.nodes[k];
-                let row = &real.grades[b * s..(b + 1) * s];
-                for j in 0..s {
-                    let rho = pick(real.density, n, s, b, j);
+
+            if !per_density {
+                // Fast contiguous path: constant density across realisations.
+                let mut total_tonnes = 0.0;
+                let mut block_first_dom: Option<i32> = None;
+                let mut block_bad_dom = false;
+                let per_real_dom = test_doms.is_some_and(|d| d.len() != n);
+                let mut first_domain: Vec<Option<i32>> = if per_real_dom && single_domain {
+                    vec![None; s]
+                } else {
+                    Vec::new()
+                };
+
+                for k in 0..f.nodes.len() {
+                    let b = f.nodes[k];
+                    let rho = real.density[b];
                     if !(rho > 0.0) {
                         continue;
                     }
                     let t = f.diluted[k] * cell * rho;
-                    tonnes[j] += t;
-                    metal[j] += t * row[j];
-                    if track_waste && row[j] < rules.cutoff_grade {
-                        waste[j] += t;
+                    total_tonnes += t;
+                    let row = &real.grades[b * s..(b + 1) * s];
+                    axpy_f64(&mut metal, row, t);
+                    if track_waste {
+                        for j in 0..s {
+                            if row[j] < rules.cutoff_grade {
+                                waste[j] += t;
+                            }
+                        }
                     }
-                    if let Some(doms) = real.domain.filter(|_| real.test_domains) {
-                        let d = pick(doms, n, s, b, j);
-                        match &rules.allowed_domains {
-                            Some(allowed) => bad_domain[j] |= d < 0 || !allowed.contains(&d),
-                            None => {
+                    if let Some(doms) = test_doms {
+                        if per_real_dom {
+                            let drow = &doms[b * s..(b + 1) * s];
+                            if single_domain {
+                                for j in 0..s {
+                                    let d = drow[j];
+                                    bad_domain[j] |=
+                                        d < 0 || first_domain[j].is_some_and(|p| p != d);
+                                    first_domain[j].get_or_insert(d);
+                                }
+                            } else {
+                                for j in 0..s {
+                                    let d = drow[j];
+                                    bad_domain[j] |= d < 0 || !domain_filter.is_allowed(d);
+                                }
+                            }
+                        } else {
+                            let d = doms[b];
+                            if single_domain {
+                                block_bad_dom |= d < 0 || block_first_dom.is_some_and(|p| p != d);
+                                block_first_dom.get_or_insert(d);
+                            } else {
+                                block_bad_dom |= d < 0 || !domain_filter.is_allowed(d);
+                            }
+                        }
+                    }
+                }
+                tonnes.fill(total_tonnes);
+                if block_bad_dom {
+                    bad_domain.fill(true);
+                }
+            } else {
+                let mut first_domain: Vec<Option<i32>> = if test_doms.is_some() && single_domain {
+                    vec![None; s]
+                } else {
+                    Vec::new()
+                };
+                for k in 0..f.nodes.len() {
+                    let b = f.nodes[k];
+                    let row = &real.grades[b * s..(b + 1) * s];
+                    let drow = &real.density[b * s..(b + 1) * s];
+                    let dil_cell = f.diluted[k] * cell;
+                    for j in 0..s {
+                        let rho = drow[j];
+                        if !(rho > 0.0) {
+                            continue;
+                        }
+                        let t = dil_cell * rho;
+                        tonnes[j] += t;
+                        metal[j] += t * row[j];
+                        if track_waste && row[j] < rules.cutoff_grade {
+                            waste[j] += t;
+                        }
+                        if let Some(doms) = test_doms {
+                            let d = pick(doms, n, s, b, j);
+                            if single_domain {
                                 bad_domain[j] |= d < 0 || first_domain[j].is_some_and(|p| p != d);
                                 first_domain[j].get_or_insert(d);
+                            } else {
+                                bad_domain[j] |= d < 0 || !domain_filter.is_allowed(d);
                             }
                         }
                     }
@@ -817,21 +998,24 @@ pub(crate) fn scenario_inputs(
                     passed += 1;
                 }
             }
-            Ok((f, values, passed))
+            Ok((f, values, tonnes, metal, passed))
         })
         .collect::<Result<_, MineplanningError>>()?;
     let mut out = ScenarioInputs {
-        ids: Vec::new(),
-        levels: Vec::new(),
-        values: Vec::new(),
+        ids: Vec::with_capacity(cands.len()),
+        levels: Vec::with_capacity(cands.len()),
+        values: Vec::with_capacity(cands.len() * s),
+        tonnes: Vec::with_capacity(cands.len() * s),
+        metal: Vec::with_capacity(cands.len() * s),
         fracs: BTreeMap::new(),
         failed: Vec::new(),
         mean_density,
         mean_grade,
         econ_params,
         recourse,
+        grid,
     };
-    for (c, (f, v, passed)) in cands.iter().zip(evaluated) {
+    for (c, (f, v, t, m, passed)) in cands.iter().zip(evaluated) {
         let pass = passed as f64 / s as f64;
         if pass < probability_target {
             out.failed.push(c.id);
@@ -840,6 +1024,8 @@ pub(crate) fn scenario_inputs(
         out.ids.push(c.id);
         out.levels.push(c.level);
         out.values.extend(v);
+        out.tonnes.extend(t);
+        out.metal.extend(m);
         out.fracs.insert(c.id, f);
     }
     out.failed.sort_unstable();
@@ -868,7 +1054,6 @@ fn cvar_result(
     // Domain codes that change between realisations split the reserves per realisation.
     let split = real.domain.is_some_and(|d| d.len() != n).then_some(real);
     let s = real.n_scenarios;
-    let cell = framework.grid.to_block_grid()?.cell_volume();
     let rows: HashMap<u32, usize> = inputs
         .ids
         .iter()
@@ -878,22 +1063,24 @@ fn cvar_result(
     let (mut milled_t, mut waste_t, mut milled_m) = (vec![0.0; s], vec![0.0; s], vec![0.0; s]);
     let mut stope_values = HashMap::new();
     for id in &point.selection.selected_ids {
-        let routed = route_scenario_mass(
-            &inputs.fracs[id],
-            real,
-            n,
-            cell,
-            inputs.recourse,
-            rules.cutoff_grade,
-            &inputs.econ_params,
-        );
+        let row_idx = rows[id];
+        let base = row_idx * s;
+        let t_row = &inputs.tonnes[base..base + s];
+        let m_row = &inputs.metal[base..base + s];
         for j in 0..s {
-            milled_t[j] += routed.milled_tonnes[j];
-            waste_t[j] += routed.waste_tonnes[j];
-            milled_m[j] += routed.milled_metal[j];
+            let (milled, _) =
+                inputs
+                    .recourse
+                    .route(t_row[j], m_row[j], rules.cutoff_grade, &inputs.econ_params);
+            if milled {
+                milled_t[j] += t_row[j];
+                milled_m[j] += m_row[j];
+            } else {
+                waste_t[j] += t_row[j];
+            }
         }
-        let row = &inputs.values[rows[id] * s..(rows[id] + 1) * s];
-        stope_values.insert(*id, row.iter().sum::<f64>() / s as f64);
+        let v_row = &inputs.values[base..base + s];
+        stope_values.insert(*id, v_row.iter().sum::<f64>() / s as f64);
     }
     let risk = Risk {
         expected_value: point.expected_value,
@@ -910,6 +1097,7 @@ fn cvar_result(
     };
     evaluate(
         framework,
+        &inputs.grid,
         rules,
         pool,
         graph,
@@ -1180,7 +1368,8 @@ pub fn select_and_evaluate_designs(
 ) -> Result<DesignSelectionResult, MineplanningError> {
     check_cure_lag(cure_lag_days)?;
     let first = pool.parts.first().ok_or_else(no_parts)?;
-    validate_blocks(blocks, first.framework.grid.to_block_grid()?.n_blocks())?;
+    let grid = first.framework.grid.to_block_grid()?;
+    validate_blocks(blocks, grid.n_blocks())?;
     let by_id: HashMap<u32, &StopeCandidate> = pool
         .parts
         .iter()
@@ -1224,7 +1413,8 @@ pub fn select_and_evaluate_designs(
                 .selected_ids
                 .par_iter()
                 .map(|id| {
-                    exact_block_fractions(&part.framework, &part.rules, by_id[id]).map(|f| (*id, f))
+                    exact_block_fractions_with_grid(&part.framework, &grid, &part.rules, by_id[id])
+                        .map(|f| (*id, f))
                 })
                 .collect::<Result<_, _>>()?;
             let risk = Risk {
@@ -1233,6 +1423,7 @@ pub fn select_and_evaluate_designs(
             };
             evaluate(
                 &part.framework,
+                &grid,
                 &part.rules,
                 &part.pool,
                 &pool.graph,
@@ -1420,9 +1611,70 @@ impl DesignSelectionResult {
     }
 }
 
+/// Computes `(upper_id, lower_id)` pairs on adjacent levels whose strike spans
+/// `[u_start_idx, u_end_idx)` overlap, in `O(N log N + |arcs|)` time via sweep-line.
+fn compute_vertical_arcs(selected: &[StopeCandidate]) -> Vec<(u32, u32)> {
+    let mut by_level: BTreeMap<i32, Vec<(u32, u32, u32)>> = BTreeMap::new();
+    for c in selected {
+        by_level
+            .entry(c.level)
+            .or_default()
+            .push((c.u_start_idx, c.u_end_idx, c.id));
+    }
+    let mut arcs = Vec::new();
+    for (&lvl, lowers) in &by_level {
+        let Some(uppers) = by_level.get(&(lvl + 1)) else {
+            continue;
+        };
+        // Event kind: 0 = lower end, 1 = upper end, 2 = lower start, 3 = upper start.
+        // Ends precede starts at the same u index so touching spans do not emit an arc.
+        let mut events: Vec<(u32, u8, u32)> = Vec::with_capacity(2 * (lowers.len() + uppers.len()));
+        for &(s, e, id) in lowers {
+            events.push((s, 2, id));
+            events.push((e, 0, id));
+        }
+        for &(s, e, id) in uppers {
+            events.push((s, 3, id));
+            events.push((e, 1, id));
+        }
+        events.sort_unstable();
+        let mut active_lowers: Vec<u32> = Vec::new();
+        let mut active_uppers: Vec<u32> = Vec::new();
+        for (_, kind, id) in events {
+            match kind {
+                0 => {
+                    if let Some(p) = active_lowers.iter().position(|&x| x == id) {
+                        active_lowers.swap_remove(p);
+                    }
+                }
+                1 => {
+                    if let Some(p) = active_uppers.iter().position(|&x| x == id) {
+                        active_uppers.swap_remove(p);
+                    }
+                }
+                2 => {
+                    for &upper_id in &active_uppers {
+                        arcs.push((upper_id, id));
+                    }
+                    active_lowers.push(id);
+                }
+                _ => {
+                    for &lower_id in &active_lowers {
+                        arcs.push((id, lower_id));
+                    }
+                    active_uppers.push(id);
+                }
+            }
+        }
+    }
+    arcs.sort_unstable();
+    arcs
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate(
     framework: &StopeFramework,
+    grid: &BlockGrid,
     rules: &StopeRules,
     pool: &StopeCandidatePool,
     graph: &ConflictGraph,
@@ -1437,7 +1689,6 @@ fn evaluate(
     split: Option<&Realisations<'_>>,
     volumes: Option<&[f64]>,
 ) -> Result<StopeSelectionResult, MineplanningError> {
-    let grid = framework.grid.to_block_grid()?;
     let n = grid.n_blocks();
     let by_id: HashMap<u32, &StopeCandidate> = pool.candidates.iter().map(|c| (c.id, c)).collect();
     let selected: Vec<StopeCandidate> = selection
@@ -1452,16 +1703,7 @@ fn evaluate(
         graph.pillars.mode,
         "",
     );
-    let mut vertical_arcs = Vec::new();
-    for a in &selected {
-        for b in &selected {
-            if a.level == b.level + 1 && a.u_start_idx < b.u_end_idx && b.u_start_idx < a.u_end_idx
-            {
-                vertical_arcs.push((a.id, b.id));
-            }
-        }
-    }
-    vertical_arcs.sort_unstable();
+    let vertical_arcs = compute_vertical_arcs(&selected);
 
     let cell = grid.cell_volume();
     let fracs: Vec<&BlockFractions> = selected
@@ -1476,81 +1718,102 @@ fn evaluate(
         })
         .collect::<Result<_, _>>()?;
 
-    let mut by_stope = Vec::with_capacity(selected.len());
-    let mut domains: BTreeMap<i32, DomainReserve> = BTreeMap::new();
-    for (c, f) in selected.iter().zip(&fracs) {
-        let (mut td, mut tc, mut md, mut mc) = (0.0, 0.0, 0.0, 0.0);
-        for k in 0..f.nodes.len() {
-            let b = f.nodes[k];
-            let rho = blocks.density[b];
-            if !(rho > 0.0) {
-                continue;
-            }
-            let g = blocks.grade[b];
-            let vol = volumes.map_or(cell, |v| v[b]);
-            let (t_core, t_dil) = (f.core[k] * vol * rho, f.diluted[k] * vol * rho);
-            tc += t_core;
-            td += t_dil;
-            mc += t_core * g;
-            md += t_dil * g;
-            let mut add = |dom: i32, t_core: f64, t_dil: f64, g: f64| {
-                let e = domains.entry(dom).or_insert_with(|| DomainReserve {
-                    domain: dom,
-                    ..Default::default()
-                });
-                e.designed_tonnes += t_core;
-                e.diluted_tonnes += t_dil;
-                e.designed_metal += t_core * g;
-                e.diluted_metal += t_dil * g;
-            };
-            match split {
-                None => add(blocks.domain.map_or(-1, |d| d[b]), t_core, t_dil, g),
-                Some(real) => {
-                    // Each realisation adds its own tonnes and metal to its own domain.
-                    let s = real.n_scenarios;
-                    let doms = real.domain.expect("split needs domains");
-                    for j in 0..s {
-                        let rho_j = pick(real.density, n, s, b, j);
-                        if !(rho_j > 0.0) {
-                            continue;
+    let planar_jac = if matches!(framework.kind, FrameworkKind::Planar { .. }) {
+        Some(lattice_jacobian(framework, 0, 0)?)
+    } else {
+        None
+    };
+    let du = framework.section_spacing_m;
+    let per_stope: Vec<(StopeReserve, BTreeMap<i32, [f64; 4]>)> = selected
+        .par_iter()
+        .zip(fracs.par_iter())
+        .map(|(c, &f)| {
+            let (mut td, mut tc, mut md, mut mc) = (0.0, 0.0, 0.0, 0.0);
+            let mut local_domains: BTreeMap<i32, [f64; 4]> = BTreeMap::new();
+            for k in 0..f.nodes.len() {
+                let b = f.nodes[k];
+                let rho = blocks.density[b];
+                if !(rho > 0.0) {
+                    continue;
+                }
+                let g = blocks.grade[b];
+                let vol = volumes.map_or(cell, |v| v[b]);
+                let (t_core, t_dil) = (f.core[k] * vol * rho, f.diluted[k] * vol * rho);
+                tc += t_core;
+                td += t_dil;
+                mc += t_core * g;
+                md += t_dil * g;
+                let mut add = |dom: i32, t_core: f64, t_dil: f64, g: f64| {
+                    let e = local_domains.entry(dom).or_insert([0.0; 4]);
+                    e[0] += t_core;
+                    e[1] += t_dil;
+                    e[2] += t_core * g;
+                    e[3] += t_dil * g;
+                };
+                match split {
+                    None => add(blocks.domain.map_or(-1, |d| d[b]), t_core, t_dil, g),
+                    Some(real) => {
+                        let s = real.n_scenarios;
+                        let doms = real.domain.expect("split needs domains");
+                        for j in 0..s {
+                            let rho_j = pick(real.density, n, s, b, j);
+                            if !(rho_j > 0.0) {
+                                continue;
+                            }
+                            let w = vol * rho_j / s as f64;
+                            add(
+                                pick(doms, n, s, b, j),
+                                f.core[k] * w,
+                                f.diluted[k] * w,
+                                real.grades[b * s + j],
+                            );
                         }
-                        let w = vol * rho_j / s as f64;
-                        add(
-                            pick(doms, n, s, b, j),
-                            f.core[k] * w,
-                            f.diluted[k] * w,
-                            real.grades[b * s + j],
-                        );
                     }
                 }
             }
+            let at_mean_grade = econ_params.stope_value(rules, td, md);
+            let value = risk
+                .stope_values
+                .as_ref()
+                .map_or(at_mean_grade, |values| values[&c.id]);
+            let (centroid, volume) = solid_centroid(framework, planar_jac, rules, c)?;
+            let sr = StopeReserve {
+                stope_id: c.id,
+                level: c.level,
+                u_start: f64::from(c.u_start_idx) * du,
+                u_end: f64::from(c.u_end_idx) * du,
+                centroid,
+                designed_tonnes: tc,
+                skin_tonnes: td - tc,
+                diluted_tonnes: td,
+                designed_metal: mc,
+                skin_metal: md - mc,
+                diluted_metal: md,
+                designed_grade: if tc > 0.0 { mc / tc } else { 0.0 },
+                diluted_grade: if td > 0.0 { md / td } else { 0.0 },
+                value,
+                backfill_volume_m3: volume,
+                cure_lag_days,
+                is_primary: primary.contains(&c.id),
+            };
+            Ok((sr, local_domains))
+        })
+        .collect::<Result<_, MineplanningError>>()?;
+
+    let mut by_stope = Vec::with_capacity(selected.len());
+    let mut domains: BTreeMap<i32, DomainReserve> = BTreeMap::new();
+    for (sr, local_domains) in per_stope {
+        by_stope.push(sr);
+        for (dom, vals) in local_domains {
+            let e = domains.entry(dom).or_insert_with(|| DomainReserve {
+                domain: dom,
+                ..Default::default()
+            });
+            e.designed_tonnes += vals[0];
+            e.diluted_tonnes += vals[1];
+            e.designed_metal += vals[2];
+            e.diluted_metal += vals[3];
         }
-        let at_mean_grade = econ_params.stope_value(rules, td, md);
-        let value = risk
-            .stope_values
-            .as_ref()
-            .map_or(at_mean_grade, |values| values[&c.id]);
-        let (centroid, volume) = solid_centroid(framework, rules, c)?;
-        let du = framework.section_spacing_m;
-        by_stope.push(StopeReserve {
-            stope_id: c.id,
-            level: c.level,
-            u_start: f64::from(c.u_start_idx) * du,
-            u_end: f64::from(c.u_end_idx) * du,
-            centroid,
-            designed_tonnes: tc,
-            skin_tonnes: td - tc,
-            diluted_tonnes: td,
-            designed_metal: mc,
-            skin_metal: md - mc,
-            diluted_metal: md,
-            designed_grade: if tc > 0.0 { mc / tc } else { 0.0 },
-            diluted_grade: if td > 0.0 { md / td } else { 0.0 },
-            value,
-            backfill_volume_m3: volume,
-            cure_lag_days,
-            is_primary: primary.contains(&c.id),
-        });
     }
     let mut levels: BTreeMap<i32, LevelReserve> = BTreeMap::new();
     for l in &selection.opened_levels {
@@ -1621,13 +1884,17 @@ fn evaluate(
 /// Volume-weighted centroid and exact world volume of the diluted solid.
 fn solid_centroid(
     framework: &StopeFramework,
+    planar_jac: Option<([f64; 3], [[f64; 3]; 3])>,
     rules: &StopeRules,
     c: &StopeCandidate,
 ) -> Result<([f64; 3], f64), MineplanningError> {
     let mut acc = [0.0; 3];
     let mut vol = 0.0;
     for (_, b) in stope_parts(framework, rules, c)? {
-        let pp = to_world(framework, &b)?;
+        let pp = match planar_jac {
+            Some((o, j)) => to_world_from_jac(o, &j, &b),
+            None => to_world(framework, &b)?,
+        };
         let v = pp.volume();
         let ct = pp.centroid();
         for k in 0..3 {
@@ -1826,7 +2093,7 @@ impl StopeSelectionResult {
     /// else core plus skins.
     pub fn solids(&self, diluted: bool) -> Result<Vec<(u32, TriMesh)>, MineplanningError> {
         self.selected
-            .iter()
+            .par_iter()
             .map(|c| {
                 let boxes: Vec<_> = stope_parts(&self.framework, &self.rules, c)?
                     .into_iter()
@@ -1915,7 +2182,7 @@ mod tests {
         for c in &res.selected {
             let f = exact_block_fractions(&fw, &r, c).unwrap();
             let total: f64 = f.diluted.iter().sum::<f64>() * cell;
-            let (_, vol) = solid_centroid(&fw, &r, c).unwrap();
+            let (_, vol) = solid_centroid(&fw, None, &r, c).unwrap();
             // Core volume per section: du * level height * wall width (unit determinant).
             let core_exact = 4.0 * 20.0 * (c.walls[0].1 - c.walls[0].0) * c.walls.len() as f64;
             let core: f64 = f.core.iter().sum::<f64>() * cell;
@@ -2535,5 +2802,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn axpy_f64_avx2_matches_scalar() {
+        for &len in &[0usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 33, 100, 1025] {
+            let src: Vec<f64> = (0..len).map(|i| 0.37 * (i as f64) - 11.25).collect();
+            let base: Vec<f64> = (0..len).map(|i| 1.13 * (i as f64) + 0.5).collect();
+            let scale = std::f64::consts::E;
+            let mut got = base.clone();
+            let mut expect = base;
+            axpy_f64(&mut got, &src, scale);
+            axpy_f64_scalar(&mut expect, &src, scale);
+            for (k, (&a, &b)) in got.iter().zip(&expect).enumerate() {
+                let tol = 1e-13 * b.abs().max(1.0);
+                assert!((a - b).abs() <= tol, "len={len} k={k}: {a} vs {b}");
+            }
+        }
     }
 }

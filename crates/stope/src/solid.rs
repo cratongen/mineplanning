@@ -71,7 +71,18 @@ impl Parallelepiped {
     }
 
     pub fn aabb(&self) -> ([f64; 3], [f64; 3]) {
-        points_aabb(&self.corners())
+        let mut lo = self.origin;
+        let mut hi = self.origin;
+        for e in &self.edges {
+            for k in 0..3 {
+                if e[k] >= 0.0 {
+                    hi[k] += e[k];
+                } else {
+                    lo[k] += e[k];
+                }
+            }
+        }
+        (lo, hi)
     }
 
     /// Centroid in world space.
@@ -98,6 +109,7 @@ fn points_aabb(pts: &[[f64; 3]]) -> ([f64; 3], [f64; 3]) {
     (lo, hi)
 }
 
+#[inline]
 fn apply_lattice(origin: [f64; 3], jac: &[[f64; 3]; 3], l: [f64; 3]) -> [f64; 3] {
     let mut p = origin;
     for a in 0..3 {
@@ -108,20 +120,34 @@ fn apply_lattice(origin: [f64; 3], jac: &[[f64; 3]; 3], l: [f64; 3]) -> [f64; 3]
     p
 }
 
+#[inline]
 pub(crate) fn det3(m: [[f64; 3]; 3]) -> f64 {
     let [a, b, c] = m;
     a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
         + a[2] * (b[0] * c[1] - b[1] * c[0])
 }
 
+#[inline]
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
+#[inline]
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+#[inline]
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -159,13 +185,9 @@ pub fn lattice_jacobian(
     Ok((o, [ju, jv, jw]))
 }
 
-/// World parallelepiped of a lattice box.
-pub fn to_world(
-    framework: &StopeFramework,
-    b: &LatticeBox,
-) -> Result<Parallelepiped, MineplanningError> {
-    let (o, j) = lattice_jacobian(framework, b.i_u, b.i_v)?;
-    let origin = apply_lattice(o, &j, b.lo);
+#[inline]
+pub(crate) fn to_world_from_jac(o: [f64; 3], j: &[[f64; 3]; 3], b: &LatticeBox) -> Parallelepiped {
+    let origin = apply_lattice(o, j, b.lo);
     let mut edges = [[0.0; 3]; 3];
     for a in 0..3 {
         let len = b.hi[a] - b.lo[a];
@@ -173,7 +195,16 @@ pub fn to_world(
             edges[a][k] = j[a][k] * len;
         }
     }
-    Ok(Parallelepiped { origin, edges })
+    Parallelepiped { origin, edges }
+}
+
+/// World parallelepiped of a lattice box.
+pub fn to_world(
+    framework: &StopeFramework,
+    b: &LatticeBox,
+) -> Result<Parallelepiped, MineplanningError> {
+    let (o, j) = lattice_jacobian(framework, b.i_u, b.i_v)?;
+    Ok(to_world_from_jac(o, &j, b))
 }
 
 fn level_range(framework: &StopeFramework, i_v: u32) -> (f64, f64) {
@@ -239,8 +270,10 @@ pub fn stope_parts(
     Ok(out)
 }
 
-/// Two boxes per section whose union is the diluted solid: the core widened by the
-/// footwall and hangingwall skins, and the core heightened by the floor and roof skins.
+/// Boxes whose union is the diluted solid: the core widened by the footwall and hangingwall
+/// skins, and the core heightened by the floor and roof skins. On a planar framework,
+/// adjacent sections with identical `(f, h)` walls share one frame and are merged into
+/// single boxes along `u`.
 pub fn stope_envelope(
     framework: &StopeFramework,
     rules: &StopeRules,
@@ -249,26 +282,42 @@ pub fn stope_envelope(
     let i_v = check_candidate(framework, c)?;
     let (dw_fw, dw_hw) = transverse_skin_widths(framework, rules);
     let (_, _, d_roof, d_floor) = rules.skins_m;
+    let has_rf = d_roof > 0.0 || d_floor > 0.0;
     let (vf, vr) = level_range(framework, i_v);
     let du = framework.section_spacing_m;
-    let mut out = Vec::with_capacity(2 * c.walls.len());
-    for (s, &(f, h)) in c.walls.iter().enumerate() {
-        let i_u = c.u_start_idx + s as u32;
-        let (u0, u1) = (f64::from(i_u) * du, f64::from(i_u + 1) * du);
+    let merge_planar = matches!(framework.kind, FrameworkKind::Planar { .. });
+    let mut out = Vec::with_capacity(if has_rf { 2 } else { 1 } * c.walls.len());
+
+    let mut s = 0usize;
+    while s < c.walls.len() {
+        let (f, h) = c.walls[s];
+        let mut end = s + 1;
+        if merge_planar {
+            while end < c.walls.len()
+                && c.walls[end].0.to_bits() == f.to_bits()
+                && c.walls[end].1.to_bits() == h.to_bits()
+            {
+                end += 1;
+            }
+        }
+        let i_u_start = c.u_start_idx + s as u32;
+        let i_u_end = c.u_start_idx + end as u32;
+        let (u0, u1) = (f64::from(i_u_start) * du, f64::from(i_u_end) * du);
         out.push(LatticeBox {
-            i_u,
+            i_u: i_u_start,
             i_v,
             lo: [u0, vf, f - dw_fw],
             hi: [u1, vr, h + dw_hw],
         });
-        if d_roof > 0.0 || d_floor > 0.0 {
+        if has_rf {
             out.push(LatticeBox {
-                i_u,
+                i_u: i_u_start,
                 i_v,
                 lo: [u0, vf - d_floor, f],
                 hi: [u1, vr + d_roof, h],
             });
         }
+        s = end;
     }
     Ok(out)
 }
@@ -383,8 +432,199 @@ fn solve_small(g: &[[f64; 3]; 3], rhs: &[f64; 3], f: usize) -> Option<[f64; 3]> 
     Some(x)
 }
 
-/// Euclidean distance between two world parallelepipeds (0 when they intersect).
+#[inline]
+fn support_diff(a: &Parallelepiped, b: &Parallelepiped, dir: [f64; 3]) -> [f64; 3] {
+    let mut pa = a.origin;
+    let mut pb = b.origin;
+    for k in 0..3 {
+        if dot(a.edges[k], dir) > 0.0 {
+            pa = add(pa, a.edges[k]);
+        }
+        if dot(b.edges[k], dir) < 0.0 {
+            pb = add(pb, b.edges[k]);
+        }
+    }
+    sub(pa, pb)
+}
+
+/// Closest point to the origin on triangle `(a, b, c)`, returning `(closest, minimal_verts, len)`.
+#[inline]
+fn closest_on_triangle(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> ([f64; 3], [[f64; 3]; 3], usize) {
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let ap = [-a[0], -a[1], -a[2]];
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, [a, [0.0; 3], [0.0; 3]], 1);
+    }
+
+    let bp = [-b[0], -b[1], -b[2]];
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, [b, [0.0; 3], [0.0; 3]], 1);
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let t = d1 / (d1 - d3);
+        return (add(a, scale3(ab, t)), [a, b, [0.0; 3]], 2);
+    }
+
+    let cp = [-c[0], -c[1], -c[2]];
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, [c, [0.0; 3], [0.0; 3]], 1);
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let t = d2 / (d2 - d6);
+        return (add(a, scale3(ac, t)), [a, c, [0.0; 3]], 2);
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (add(b, scale3(sub(c, b), w)), [b, c, [0.0; 3]], 2);
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    let pt = add(a, add(scale3(ab, v), scale3(ac, w)));
+    (pt, [a, b, c], 3)
+}
+
+/// Reduces simplex `s[..len]` to its minimal face closest to the origin, returning the
+/// closest point (and `true` when the origin is enclosed by a non-degenerate tetrahedron).
+fn reduce_simplex(s: &mut [[f64; 3]; 4], len: &mut usize, scale_sq: f64) -> ([f64; 3], bool) {
+    match *len {
+        1 => (s[0], false),
+        2 => {
+            let (a, b) = (s[0], s[1]);
+            let ab = sub(b, a);
+            let denom = dot(ab, ab);
+            if denom <= 1e-30 * scale_sq {
+                *len = 1;
+                return (a, false);
+            }
+            let t = (-dot(a, ab) / denom).clamp(0.0, 1.0);
+            if t == 0.0 {
+                *len = 1;
+                (a, false)
+            } else if t == 1.0 {
+                s[0] = b;
+                *len = 1;
+                (b, false)
+            } else {
+                (add(a, scale3(ab, t)), false)
+            }
+        }
+        3 => {
+            let (pt, verts, n) = closest_on_triangle(s[0], s[1], s[2]);
+            s[..n].copy_from_slice(&verts[..n]);
+            *len = n;
+            (pt, false)
+        }
+        4 => {
+            let [a, b, c, d] = *s;
+            let vol6 = dot(sub(b, a), cross(sub(c, a), sub(d, a))).abs();
+            let non_degenerate = vol6 > 1e-24 * scale_sq * scale_sq.sqrt();
+            let faces = [(a, b, c, d), (a, c, d, b), (a, d, b, c), (b, d, c, a)];
+            let mut best_sq = f64::INFINITY;
+            let mut best_pt = [0.0; 3];
+            let mut best_verts = [[0.0; 3]; 3];
+            let mut best_len = 0usize;
+            let mut any_outside = false;
+            for (p0, p1, p2, opp) in faces {
+                let n = cross(sub(p1, p0), sub(p2, p0));
+                let sign_orig = dot([-p0[0], -p0[1], -p0[2]], n);
+                let sign_opp = dot(sub(opp, p0), n);
+                if !non_degenerate || sign_orig * sign_opp < 0.0 {
+                    if sign_orig * sign_opp < 0.0 {
+                        any_outside = true;
+                    }
+                    let (pt, verts, nl) = closest_on_triangle(p0, p1, p2);
+                    let dsq = dot(pt, pt);
+                    if dsq < best_sq {
+                        best_sq = dsq;
+                        best_pt = pt;
+                        best_verts = verts;
+                        best_len = nl;
+                    }
+                }
+            }
+            if non_degenerate && !any_outside {
+                return ([0.0; 3], true);
+            }
+            s[..best_len].copy_from_slice(&best_verts[..best_len]);
+            *len = best_len;
+            (best_pt, false)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Exact Euclidean distance between two world parallelepipeds via duality-certified GJK,
+/// falling back to exact 6D face enumeration if GJK does not certify `< 1e-13` accuracy.
 pub fn parallelepiped_distance(a: &Parallelepiped, b: &Parallelepiped) -> f64 {
+    let mut scale_sq = 1.0_f64;
+    for e in a.edges.iter().chain(b.edges.iter()) {
+        scale_sq = scale_sq.max(dot(*e, *e));
+    }
+    let diff_c = sub(a.centroid(), b.centroid());
+    scale_sq = scale_sq.max(dot(diff_c, diff_c));
+    let scale = scale_sq.sqrt();
+
+    let mut simplex = [[0.0; 3]; 4];
+    let mut len = 1usize;
+    let init_dir = if dot(diff_c, diff_c) > 1e-24 * scale_sq {
+        [-diff_c[0], -diff_c[1], -diff_c[2]]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    simplex[0] = support_diff(a, b, init_dir);
+    let mut v = simplex[0];
+
+    for _ in 0..32 {
+        let v_sq = dot(v, v);
+        if v_sq <= 1e-26 * scale_sq {
+            return 0.0;
+        }
+        let dir = [-v[0], -v[1], -v[2]];
+        let w = support_diff(a, b, dir);
+        let v_norm = v_sq.sqrt();
+        let lb = dot(v, w) / v_norm;
+        // Certified GJK duality gap: lb <= d* <= v_norm.
+        if v_norm - lb <= 1e-13 * v_norm.max(scale) {
+            return v_norm;
+        }
+        // Duplicate support point without closing duality gap: defer to exact fallback.
+        if simplex[..len]
+            .iter()
+            .any(|p| dot(sub(*p, w), sub(*p, w)) <= 1e-26 * scale_sq)
+        {
+            if v_norm - lb <= 1e-12 * v_norm.max(scale) {
+                return v_norm;
+            }
+            break;
+        }
+        simplex[len] = w;
+        len += 1;
+        let (next_v, contains_origin) = reduce_simplex(&mut simplex, &mut len, scale_sq);
+        if contains_origin {
+            return 0.0;
+        }
+        v = next_v;
+    }
+
+    parallelepiped_distance_exact(a, b)
+}
+
+fn parallelepiped_distance_exact(a: &Parallelepiped, b: &Parallelepiped) -> f64 {
     let c0 = sub(a.origin, b.origin);
     let cols = [
         a.edges[0],
@@ -446,16 +686,66 @@ pub fn parallelepiped_penetration(a: &Parallelepiped, b: &Parallelepiped) -> f64
 pub fn lattice_distance(jac: &[[f64; 3]; 3], a: &LatticeBox, b: &LatticeBox) -> f64 {
     let lo: [f64; 3] = std::array::from_fn(|k| a.lo[k] - b.hi[k]);
     let hi: [f64; 3] = std::array::from_fn(|k| a.hi[k] - b.lo[k]);
+    // Fast exact zero check when 0 lies inside [lo, hi].
+    if lo[0] <= 0.0 && hi[0] >= 0.0 && lo[1] <= 0.0 && hi[1] >= 0.0 && lo[2] <= 0.0 && hi[2] >= 0.0
+    {
+        return 0.0;
+    }
+
+    let g00 = dot(jac[0], jac[0]);
+    let g11 = dot(jac[1], jac[1]);
+    let g22 = dot(jac[2], jac[2]);
+    let g01 = dot(jac[0], jac[1]);
+    let g02 = dot(jac[0], jac[2]);
+    let g12 = dot(jac[1], jac[2]);
+    let s01 = (g00 * g11).sqrt();
+    let s02 = (g00 * g22).sqrt();
+    let s12 = (g11 * g22).sqrt();
+
+    if g01.abs() <= 1e-12 * s01 && g02.abs() <= 1e-12 * s02 {
+        let t0 = 0.0_f64.clamp(lo[0], hi[0]);
+        let d0_sq = g00 * t0 * t0;
+        if g12.abs() <= 1e-12 * s12 {
+            // Orthogonal Jacobian (vertical planar and all model-derived frames): O(1) 3-clamp.
+            let t1 = 0.0_f64.clamp(lo[1], hi[1]);
+            let t2 = 0.0_f64.clamp(lo[2], hi[2]);
+            return (d0_sq + g11 * t1 * t1 + g22 * t2 * t2).max(0.0).sqrt();
+        }
+        // Planar dipping frame: u is orthogonal to (v, w); solve exact 2D box QP on (t1, t2).
+        let d12_sq = if lo[1] <= 0.0 && hi[1] >= 0.0 && lo[2] <= 0.0 && hi[2] >= 0.0 {
+            0.0
+        } else {
+            let q = |t1: f64, t2: f64| g11 * t1 * t1 + 2.0 * g12 * t1 * t2 + g22 * t2 * t2;
+            let mut best = f64::INFINITY;
+            if g22 > 1e-300 {
+                for t1 in [lo[1], hi[1]] {
+                    let t2 = (-g12 * t1 / g22).clamp(lo[2], hi[2]);
+                    best = best.min(q(t1, t2));
+                }
+            }
+            if g11 > 1e-300 {
+                for t2 in [lo[2], hi[2]] {
+                    let t1 = (-g12 * t2 / g11).clamp(lo[1], hi[1]);
+                    best = best.min(q(t1, t2));
+                }
+            }
+            best
+        };
+        return (d0_sq + d12_sq).max(0.0).sqrt();
+    }
+
     min_norm_sq_over_box([0.0; 3], jac, &lo, &hi)
         .max(0.0)
         .sqrt()
 }
 
 /// True when the interiors of two boxes of one frame intersect by more than `eps`.
+#[inline]
 pub fn interiors_overlap(a: &LatticeBox, b: &LatticeBox, eps: f64) -> bool {
     (0..3).all(|k| a.hi[k].min(b.hi[k]) - a.lo[k].max(b.lo[k]) > eps)
 }
 
+#[inline]
 pub fn aabb_distance(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> f64 {
     let mut s = 0.0;
     for k in 0..3 {
@@ -466,116 +756,262 @@ pub fn aabb_distance(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> f64 
 }
 
 /// Grid-local coordinates (block axes, origin at the grid origin) of a world point.
+#[cfg(test)]
 pub(crate) fn to_local(grid: &BlockGrid, p: [f64; 3]) -> [f64; 3] {
     let d = sub(p, grid.origin);
     let (s, c) = grid.rotation[0].to_radians().sin_cos();
     [d[0] * c - d[1] * s, d[0] * s + d[1] * c, d[2]]
 }
 
-/// A convex polyhedron as outward-wound faces.
-type Poly = Vec<Vec<[f64; 3]>>;
+const MAX_FACES: usize = 14;
+const MAX_VERTS: usize = 12;
+const MAX_CAP: usize = 48;
 
-fn parallelepiped_poly(pp: &Parallelepiped) -> Poly {
+#[derive(Clone, Copy)]
+struct SmallFace {
+    len: usize,
+    verts: [[f64; 3]; MAX_VERTS],
+}
+
+impl SmallFace {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            len: 0,
+            verts: [[0.0; 3]; MAX_VERTS],
+        }
+    }
+
+    #[inline]
+    fn from_quad(v: [[f64; 3]; 4]) -> Self {
+        let mut verts = [[0.0; 3]; MAX_VERTS];
+        verts[0] = v[0];
+        verts[1] = v[1];
+        verts[2] = v[2];
+        verts[3] = v[3];
+        Self { len: 4, verts }
+    }
+
+    #[inline]
+    fn push(&mut self, p: [f64; 3]) {
+        debug_assert!(self.len < MAX_VERTS);
+        self.verts[self.len] = p;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[[f64; 3]] {
+        &self.verts[..self.len]
+    }
+}
+
+/// Stack-allocated convex polyhedron as outward-wound faces (0 heap allocations).
+#[derive(Clone, Copy)]
+struct SmallPoly {
+    len: usize,
+    faces: [SmallFace; MAX_FACES],
+}
+
+impl SmallPoly {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            len: 0,
+            faces: [SmallFace::empty(); MAX_FACES],
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn push(&mut self, f: SmallFace) {
+        debug_assert!(self.len < MAX_FACES);
+        self.faces[self.len] = f;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn axis_bounds(&self, axis: usize) -> (f64, f64) {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for f in &self.faces[..self.len] {
+            for p in f.as_slice() {
+                lo = lo.min(p[axis]);
+                hi = hi.max(p[axis]);
+            }
+        }
+        (lo, hi)
+    }
+}
+
+fn parallelepiped_poly(pp: &Parallelepiped) -> SmallPoly {
     // Faces of the unit cube mapped through the edges; a left-handed map reverses winding.
     let c = pp.corners();
     let p = |x: usize, y: usize, z: usize| c[x | (y << 1) | (z << 2)];
-    let mut faces = vec![
-        vec![p(0, 0, 0), p(0, 1, 0), p(1, 1, 0), p(1, 0, 0)],
-        vec![p(0, 0, 1), p(1, 0, 1), p(1, 1, 1), p(0, 1, 1)],
-        vec![p(0, 0, 0), p(1, 0, 0), p(1, 0, 1), p(0, 0, 1)],
-        vec![p(0, 1, 0), p(0, 1, 1), p(1, 1, 1), p(1, 1, 0)],
-        vec![p(0, 0, 0), p(0, 0, 1), p(0, 1, 1), p(0, 1, 0)],
-        vec![p(1, 0, 0), p(1, 1, 0), p(1, 1, 1), p(1, 0, 1)],
+    let mut poly = SmallPoly::empty();
+    let quads = [
+        [p(0, 0, 0), p(0, 1, 0), p(1, 1, 0), p(1, 0, 0)],
+        [p(0, 0, 1), p(1, 0, 1), p(1, 1, 1), p(0, 1, 1)],
+        [p(0, 0, 0), p(1, 0, 0), p(1, 0, 1), p(0, 0, 1)],
+        [p(0, 1, 0), p(0, 1, 1), p(1, 1, 1), p(1, 1, 0)],
+        [p(0, 0, 0), p(0, 0, 1), p(0, 1, 1), p(0, 1, 0)],
+        [p(1, 0, 0), p(1, 1, 0), p(1, 1, 1), p(1, 0, 1)],
     ];
-    if det3(pp.edges) < 0.0 {
-        for f in &mut faces {
-            f.reverse();
+    let rev = det3(pp.edges) < 0.0;
+    for mut q in quads {
+        if rev {
+            q.reverse();
         }
+        poly.push(SmallFace::from_quad(q));
     }
-    faces
+    poly
 }
 
 /// Keeps the part of `poly` with `x[axis] <= c` (`keep_below`) or `>= c`.
-fn clip(poly: &Poly, axis: usize, c: f64, keep_below: bool) -> Poly {
+fn clip_small(poly: &SmallPoly, axis: usize, c: f64, keep_below: bool) -> SmallPoly {
+    if poly.is_empty() {
+        return SmallPoly::empty();
+    }
     // Vertices within 1e-12 of the plane snap onto it, so faces lying in it drop out and
     // the cap rebuilds them once.
     let snap = 1e-12 * (c.abs() + 1.0);
+    let (ax_lo, ax_hi) = poly.axis_bounds(axis);
+    if keep_below {
+        if ax_hi < c - snap {
+            return *poly;
+        }
+        if ax_lo >= c - snap {
+            return SmallPoly::empty();
+        }
+    } else {
+        if ax_lo > c + snap {
+            return *poly;
+        }
+        if ax_hi <= c + snap {
+            return SmallPoly::empty();
+        }
+    }
+
     let side = |p: &[f64; 3]| {
         let s = if keep_below { c - p[axis] } else { p[axis] - c };
         if s.abs() <= snap { 0.0 } else { s }
     };
-    let mut out: Poly = Vec::with_capacity(poly.len() + 1);
-    let mut cap: Vec<[f64; 3]> = Vec::new();
-    for face in poly {
-        let n = face.len();
-        if face.iter().all(|p| side(p) == 0.0) {
-            cap.extend_from_slice(face);
+    let mut out = SmallPoly::empty();
+    let mut cap = [[0.0; 3]; MAX_CAP];
+    let mut cap_len = 0usize;
+
+    for fi in 0..poly.len {
+        let face = &poly.faces[fi];
+        let n = face.len;
+        let mut sides = [0.0; MAX_VERTS];
+        let mut all_zero = true;
+        for i in 0..n {
+            let s = side(&face.verts[i]);
+            sides[i] = s;
+            if s != 0.0 {
+                all_zero = false;
+            }
+        }
+        if all_zero {
+            for i in 0..n {
+                debug_assert!(cap_len < MAX_CAP);
+                cap[cap_len] = face.verts[i];
+                cap_len += 1;
+            }
             continue;
         }
-        let mut kept = Vec::with_capacity(n + 2);
+        let mut kept = SmallFace::empty();
         for i in 0..n {
-            let a = face[i];
-            let b = face[(i + 1) % n];
-            let (sa, sb) = (side(&a), side(&b));
+            let next = if i + 1 == n { 0 } else { i + 1 };
+            let a = face.verts[i];
+            let b = face.verts[next];
+            let (sa, sb) = (sides[i], sides[next]);
             if sa >= 0.0 {
                 kept.push(a);
                 if sa == 0.0 {
-                    cap.push(a);
+                    debug_assert!(cap_len < MAX_CAP);
+                    cap[cap_len] = a;
+                    cap_len += 1;
                 }
             }
             if (sa > 0.0 && sb < 0.0) || (sa < 0.0 && sb > 0.0) {
                 let t = sa / (sa - sb);
-                let mut q = [0.0; 3];
-                for k in 0..3 {
-                    q[k] = a[k] + t * (b[k] - a[k]);
-                }
+                let mut q = [
+                    a[0] + t * (b[0] - a[0]),
+                    a[1] + t * (b[1] - a[1]),
+                    a[2] + t * (b[2] - a[2]),
+                ];
                 q[axis] = c;
                 kept.push(q);
-                cap.push(q);
+                debug_assert!(cap_len < MAX_CAP);
+                cap[cap_len] = q;
+                cap_len += 1;
             }
         }
-        if kept.len() >= 3 {
+        if kept.len >= 3 {
             out.push(kept);
         }
     }
-    if cap.len() >= 3 {
+
+    if cap_len >= 3 {
         let mut centre = [0.0; 3];
-        for p in &cap {
-            for k in 0..3 {
-                centre[k] += p[k] / cap.len() as f64;
-            }
+        let inv_n = 1.0 / cap_len as f64;
+        for p in &cap[..cap_len] {
+            centre[0] += p[0] * inv_n;
+            centre[1] += p[1] * inv_n;
+            centre[2] += p[2] * inv_n;
         }
         let (b1, b2) = ((axis + 1) % 3, (axis + 2) % 3);
-        let mut pts: Vec<(f64, [f64; 3])> = cap
-            .iter()
-            .map(|p| ((p[b2] - centre[b2]).atan2(p[b1] - centre[b1]), *p))
-            .collect();
-        pts.sort_by(|x, y| x.0.total_cmp(&y.0));
-        let scale = pts
-            .iter()
-            .map(|(_, p)| (p[b1] - centre[b1]).abs() + (p[b2] - centre[b2]).abs())
-            .fold(0.0, f64::max)
-            .max(1e-300);
-        let mut ring: Vec<[f64; 3]> = Vec::with_capacity(pts.len());
-        for (_, p) in pts {
-            if ring.last().is_none_or(|q: &[f64; 3]| {
-                (q[b1] - p[b1]).abs() + (q[b2] - p[b2]).abs() > 1e-12 * scale
-            }) {
+        let half = |p: &[f64; 3]| -> u8 {
+            let dx = p[b1] - centre[b1];
+            let dy = p[b2] - centre[b2];
+            u8::from(!(dy > 0.0 || (dy == 0.0 && dx >= 0.0)))
+        };
+        cap[..cap_len].sort_unstable_by(|a, b| {
+            half(a).cmp(&half(b)).then_with(|| {
+                let ax = a[b1] - centre[b1];
+                let ay = a[b2] - centre[b2];
+                let bx = b[b1] - centre[b1];
+                let by = b[b2] - centre[b2];
+                let cr = ax * by - ay * bx;
+                if cr > 0.0 {
+                    std::cmp::Ordering::Less
+                } else if cr < 0.0 {
+                    std::cmp::Ordering::Greater
+                } else {
+                    (ax * ax + ay * ay).total_cmp(&(bx * bx + by * by))
+                }
+            })
+        });
+        let mut scale = 1e-300_f64;
+        for p in &cap[..cap_len] {
+            scale = scale.max((p[b1] - centre[b1]).abs() + (p[b2] - centre[b2]).abs());
+        }
+        let tol = 1e-12 * scale;
+        let mut ring = SmallFace::empty();
+        for &p in &cap[..cap_len] {
+            if ring.len == 0 || {
+                let q = ring.verts[ring.len - 1];
+                (q[b1] - p[b1]).abs() + (q[b2] - p[b2]).abs() > tol
+            } {
                 ring.push(p);
             }
         }
-        while ring.len() > 1 {
-            let (f, l) = (ring[0], ring[ring.len() - 1]);
-            if (f[b1] - l[b1]).abs() + (f[b2] - l[b2]).abs() > 1e-12 * scale {
+        while ring.len > 1 {
+            let (f, l) = (ring.verts[0], ring.verts[ring.len - 1]);
+            if (f[b1] - l[b1]).abs() + (f[b2] - l[b2]).abs() > tol {
                 break;
             }
-            ring.pop();
+            ring.len -= 1;
         }
-        if ring.len() >= 3 {
+        if ring.len >= 3 {
             // Counter-clockwise about +axis in the (b1, b2) plane; the kept side's outward
             // normal is +axis when keeping below.
             if !keep_below {
-                ring.reverse();
+                ring.verts[..ring.len].reverse();
             }
             out.push(ring);
         }
@@ -583,32 +1019,57 @@ fn clip(poly: &Poly, axis: usize, c: f64, keep_below: bool) -> Poly {
     out
 }
 
-fn poly_volume(poly: &Poly) -> f64 {
-    let Some(o) = poly.iter().flat_map(|f| f.first()).next().copied() else {
+#[inline]
+fn clip_slab(poly: &SmallPoly, axis: usize, lo: f64, hi: f64) -> SmallPoly {
+    let p = clip_small(poly, axis, hi, true);
+    if p.is_empty() {
+        return p;
+    }
+    clip_small(&p, axis, lo, false)
+}
+
+#[inline]
+fn poly_volume_small(poly: &SmallPoly) -> f64 {
+    if poly.is_empty() || poly.faces[0].len == 0 {
         return 0.0;
-    };
+    }
+    let o = poly.faces[0].verts[0];
     let mut v = 0.0;
-    for f in poly {
-        for i in 1..f.len().saturating_sub(1) {
-            v += dot(sub(f[0], o), cross(sub(f[i], o), sub(f[i + 1], o)));
+    for fi in 0..poly.len {
+        let f = &poly.faces[fi];
+        let v0 = sub(f.verts[0], o);
+        for i in 1..f.len.saturating_sub(1) {
+            v += dot(v0, cross(sub(f.verts[i], o), sub(f.verts[i + 1], o)));
         }
     }
     v / 6.0
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoxRelation {
+    Outside,
+    Inside,
+    Partial,
+}
+
 /// A world parallelepiped in grid-local coordinates, ready to clip against boxes.
 struct LocalSolid {
-    local: Parallelepiped,
     lo: [f64; 3],
     hi: [f64; 3],
     axis_aligned: bool,
-    poly: Option<Poly>,
+    poly: Option<SmallPoly>,
     inv: Option<[[f64; 3]; 3]>,
+    inv_origin: [f64; 3],
 }
 
 impl LocalSolid {
     fn new(grid: &BlockGrid, pp: &Parallelepiped) -> Self {
-        let corners = pp.corners().map(|p| to_local(grid, p));
+        let (s, c) = grid.rotation[0].to_radians().sin_cos();
+        let to_loc = |p: [f64; 3]| {
+            let d = sub(p, grid.origin);
+            [d[0] * c - d[1] * s, d[0] * s + d[1] * c, d[2]]
+        };
+        let corners = pp.corners().map(to_loc);
         let (lo, hi) = points_aabb(&corners);
         let local = Parallelepiped {
             origin: corners[0],
@@ -627,62 +1088,64 @@ impl LocalSolid {
             .all(|(e, &l)| e.iter().filter(|v| v.abs() > 1e-12 * l).count() <= 1);
         let poly = (!axis_aligned).then(|| parallelepiped_poly(&local));
         let inv = invert3(local.edges);
+        let inv_origin = inv.map_or([0.0; 3], |m| {
+            [
+                dot(m[0], local.origin),
+                dot(m[1], local.origin),
+                dot(m[2], local.origin),
+            ]
+        });
         Self {
-            local,
             lo,
             hi,
             axis_aligned,
             poly,
             inv,
+            inv_origin,
         }
     }
 
-    /// Parent cells `[ix, iy, iz]` whose boxes the solid's bounding box reaches.
-    fn cells(&self, grid: &BlockGrid) -> impl Iterator<Item = [i64; 3]> {
-        let range = |k: usize| {
-            let s = grid.size[k];
-            let a = ((self.lo[k] / s).floor() as i64).max(0);
-            let b = ((self.hi[k] / s).ceil() as i64).min(i64::from(grid.count[k]));
-            a..b
+    #[inline]
+    fn axis_range(&self, grid: &BlockGrid, k: usize) -> std::ops::Range<i64> {
+        let s = grid.size[k];
+        let a = ((self.lo[k] / s).floor() as i64).max(0);
+        let b = ((self.hi[k] / s).ceil() as i64).min(i64::from(grid.count[k]));
+        a..b
+    }
+
+    /// O(1) interval test of box `[blo, bhi]` against the parallelepiped's 6 half-spaces.
+    #[inline]
+    fn classify_box(&self, blo: [f64; 3], bhi: [f64; 3]) -> BoxRelation {
+        let Some(m) = self.inv else {
+            return BoxRelation::Partial;
         };
-        let (rx, ry, rz) = (range(0), range(1), range(2));
-        rz.flat_map(move |iz| {
-            let rx = rx.clone();
-            ry.clone()
-                .flat_map(move |iy| rx.clone().map(move |ix| [ix, iy, iz]))
-        })
-    }
-
-    /// Exact volume inside the local box `blo..bhi`, whose own volume is `full`.
-    fn volume_in(&self, blo: [f64; 3], bhi: [f64; 3], full: f64) -> f64 {
-        if self.axis_aligned {
-            return (0..3)
-                .map(|k| (bhi[k].min(self.hi[k]) - blo[k].max(self.lo[k])).max(0.0))
-                .product::<f64>();
-        }
-        let inside = self.inv.is_some_and(|m| {
-            (0..8).all(|c| {
-                let p = [
-                    if c & 1 == 0 { blo[0] } else { bhi[0] },
-                    if c & 2 == 0 { blo[1] } else { bhi[1] },
-                    if c & 4 == 0 { blo[2] } else { bhi[2] },
-                ];
-                let d = sub(p, self.local.origin);
-                (0..3).all(|r| {
-                    let t = dot(m[r], d);
-                    (-1e-12..=1.0 + 1e-12).contains(&t)
-                })
-            })
-        });
-        if inside {
-            full
-        } else {
-            let mut p = self.poly.clone().expect("general case");
+        let mut all_inside = true;
+        for r in 0..3 {
+            let mut t_lo = -self.inv_origin[r];
+            let mut t_hi = t_lo;
             for k in 0..3 {
-                p = clip(&p, k, bhi[k], true);
-                p = clip(&p, k, blo[k], false);
+                let c = m[r][k];
+                let a = c * blo[k];
+                let b = c * bhi[k];
+                if c >= 0.0 {
+                    t_lo += a;
+                    t_hi += b;
+                } else {
+                    t_lo += b;
+                    t_hi += a;
+                }
             }
-            poly_volume(&p).max(0.0)
+            if t_hi <= 0.0 || t_lo >= 1.0 {
+                return BoxRelation::Outside;
+            }
+            if t_lo < -1e-12 || t_hi > 1.0 + 1e-12 {
+                all_inside = false;
+            }
+        }
+        if all_inside {
+            BoxRelation::Inside
+        } else {
+            BoxRelation::Partial
         }
     }
 }
@@ -692,18 +1155,89 @@ impl LocalSolid {
 pub fn parallelepiped_block_volumes(grid: &BlockGrid, pp: &Parallelepiped) -> Vec<(usize, f64)> {
     let solid = LocalSolid::new(grid, pp);
     let mut out = Vec::new();
-    for idx in solid.cells(grid) {
-        let Some(node) = grid.node_at(idx[0] as i32, idx[1] as i32, idx[2] as i32) else {
+    let [sx, sy, sz] = grid.size;
+    let [nx, ny, _nz] = grid.count.map(i64::from);
+    let rz = solid.axis_range(grid, 2);
+    let ry = solid.axis_range(grid, 1);
+    let rx = solid.axis_range(grid, 0);
+
+    if solid.axis_aligned {
+        for iz in rz {
+            let dz = ((iz + 1) as f64 * sz).min(solid.hi[2]) - (iz as f64 * sz).max(solid.lo[2]);
+            if !(dz > 0.0) {
+                continue;
+            }
+            for iy in ry.clone() {
+                let dy =
+                    ((iy + 1) as f64 * sy).min(solid.hi[1]) - (iy as f64 * sy).max(solid.lo[1]);
+                if !(dy > 0.0) {
+                    continue;
+                }
+                let dyz = dy * dz;
+                for ix in rx.clone() {
+                    let dx =
+                        ((ix + 1) as f64 * sx).min(solid.hi[0]) - (ix as f64 * sx).max(solid.lo[0]);
+                    if !(dx > 0.0) {
+                        continue;
+                    }
+                    if let Some(node) = grid.node_at(ix as i32, iy as i32, iz as i32) {
+                        out.push((node as usize, dx * dyz));
+                    }
+                }
+            }
+        }
+        if !out.is_sorted_by_key(|&(n, _)| n) {
+            out.sort_by_key(|&(n, _)| n);
+        }
+        return out;
+    }
+
+    // Z -> Y -> X slab clipping with O(1) exterior rejection and interior acceptance.
+    let poly0 = solid.poly.as_ref().expect("general case");
+    let cell_vol = grid.cell_volume();
+    for iz in rz {
+        let z0 = iz as f64 * sz;
+        let z1 = (iz + 1) as f64 * sz;
+        let poly_z = clip_slab(poly0, 2, z0, z1);
+        if poly_z.is_empty() {
             continue;
-        };
-        let blo: [f64; 3] = std::array::from_fn(|k| idx[k] as f64 * grid.size[k]);
-        let bhi: [f64; 3] = std::array::from_fn(|k| (idx[k] + 1) as f64 * grid.size[k]);
-        let vol = solid.volume_in(blo, bhi, grid.cell_volume());
-        if vol > 0.0 {
-            out.push((node as usize, vol));
+        }
+        let (ylo_z, yhi_z) = poly_z.axis_bounds(1);
+        let iy0 = ((ylo_z / sy).floor() as i64).max(ry.start).max(0);
+        let iy1 = ((yhi_z / sy).ceil() as i64).min(ry.end).min(ny);
+        for iy in iy0..iy1 {
+            let y0 = iy as f64 * sy;
+            let y1 = (iy + 1) as f64 * sy;
+            let poly_zy = clip_slab(&poly_z, 1, y0, y1);
+            if poly_zy.is_empty() {
+                continue;
+            }
+            let (xlo_zy, xhi_zy) = poly_zy.axis_bounds(0);
+            let ix0 = ((xlo_zy / sx).floor() as i64).max(rx.start).max(0);
+            let ix1 = ((xhi_zy / sx).ceil() as i64).min(rx.end).min(nx);
+            for ix in ix0..ix1 {
+                let Some(node) = grid.node_at(ix as i32, iy as i32, iz as i32) else {
+                    continue;
+                };
+                let x0 = ix as f64 * sx;
+                let x1 = (ix + 1) as f64 * sx;
+                let vol = match solid.classify_box([x0, y0, z0], [x1, y1, z1]) {
+                    BoxRelation::Outside => 0.0,
+                    BoxRelation::Inside => cell_vol,
+                    BoxRelation::Partial => {
+                        let poly_zyx = clip_slab(&poly_zy, 0, x0, x1);
+                        poly_volume_small(&poly_zyx).max(0.0)
+                    }
+                };
+                if vol > 0.0 {
+                    out.push((node as usize, vol));
+                }
+            }
         }
     }
-    out.sort_by_key(|&(n, _)| n);
+    if !out.is_sorted_by_key(|&(n, _)| n) {
+        out.sort_by_key(|&(n, _)| n);
+    }
     out
 }
 
@@ -716,15 +1250,123 @@ pub fn parallelepiped_subblock_volumes(
 ) -> Vec<(usize, f64)> {
     let solid = LocalSolid::new(grid, pp);
     let mut out = Vec::new();
-    for idx in solid.cells(grid) {
-        let parent = grid.parent_linear(idx[0] as u32, idx[1] as u32, idx[2] as u32);
-        for i in subs.of_parent(parent) {
-            let (a, b) = (subs.lo()[i], subs.hi()[i]);
-            let blo: [f64; 3] = std::array::from_fn(|k| (idx[k] as f64 + a[k]) * grid.size[k]);
-            let bhi: [f64; 3] = std::array::from_fn(|k| (idx[k] as f64 + b[k]) * grid.size[k]);
-            let vol = solid.volume_in(blo, bhi, subs.volume(grid, i));
-            if vol > 0.0 {
-                out.push((i, vol));
+    let [sx, sy, sz] = grid.size;
+    let [nx, ny, _nz] = grid.count.map(i64::from);
+    let rz = solid.axis_range(grid, 2);
+    let ry = solid.axis_range(grid, 1);
+    let rx = solid.axis_range(grid, 0);
+
+    if solid.axis_aligned {
+        for iz in rz {
+            for iy in ry.clone() {
+                for ix in rx.clone() {
+                    let parent = grid.parent_linear(ix as u32, iy as u32, iz as u32);
+                    for i in subs.of_parent(parent) {
+                        let (a, b) = (subs.lo()[i], subs.hi()[i]);
+                        let blo = [
+                            (ix as f64 + a[0]) * sx,
+                            (iy as f64 + a[1]) * sy,
+                            (iz as f64 + a[2]) * sz,
+                        ];
+                        let bhi = [
+                            (ix as f64 + b[0]) * sx,
+                            (iy as f64 + b[1]) * sy,
+                            (iz as f64 + b[2]) * sz,
+                        ];
+                        let vol = (bhi[0].min(solid.hi[0]) - blo[0].max(solid.lo[0])).max(0.0)
+                            * (bhi[1].min(solid.hi[1]) - blo[1].max(solid.lo[1])).max(0.0)
+                            * (bhi[2].min(solid.hi[2]) - blo[2].max(solid.lo[2])).max(0.0);
+                        if vol > 0.0 {
+                            out.push((i, vol));
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|&(n, _)| n);
+        return out;
+    }
+
+    let poly0 = solid.poly.as_ref().expect("general case");
+    for iz in rz {
+        let z0 = iz as f64 * sz;
+        let z1 = (iz + 1) as f64 * sz;
+        let poly_z = clip_slab(poly0, 2, z0, z1);
+        if poly_z.is_empty() {
+            continue;
+        }
+        let (ylo_z, yhi_z) = poly_z.axis_bounds(1);
+        let iy0 = ((ylo_z / sy).floor() as i64).max(ry.start).max(0);
+        let iy1 = ((yhi_z / sy).ceil() as i64).min(ry.end).min(ny);
+        for iy in iy0..iy1 {
+            let y0 = iy as f64 * sy;
+            let y1 = (iy + 1) as f64 * sy;
+            let poly_zy = clip_slab(&poly_z, 1, y0, y1);
+            if poly_zy.is_empty() {
+                continue;
+            }
+            let (xlo_zy, xhi_zy) = poly_zy.axis_bounds(0);
+            let ix0 = ((xlo_zy / sx).floor() as i64).max(rx.start).max(0);
+            let ix1 = ((xhi_zy / sx).ceil() as i64).min(rx.end).min(nx);
+            for ix in ix0..ix1 {
+                let parent = grid.parent_linear(ix as u32, iy as u32, iz as u32);
+                let sub_range = subs.of_parent(parent);
+                if sub_range.is_empty() {
+                    continue;
+                }
+                let x0 = ix as f64 * sx;
+                let x1 = (ix + 1) as f64 * sx;
+                match solid.classify_box([x0, y0, z0], [x1, y1, z1]) {
+                    BoxRelation::Outside => continue,
+                    BoxRelation::Inside => {
+                        for i in sub_range {
+                            let vol = subs.volume(grid, i);
+                            if vol > 0.0 {
+                                out.push((i, vol));
+                            }
+                        }
+                    }
+                    BoxRelation::Partial => {
+                        let poly_cell = clip_slab(&poly_zy, 0, x0, x1);
+                        if poly_cell.is_empty() {
+                            continue;
+                        }
+                        for i in sub_range {
+                            let (a, b) = (subs.lo()[i], subs.hi()[i]);
+                            let blo = [
+                                (ix as f64 + a[0]) * sx,
+                                (iy as f64 + a[1]) * sy,
+                                (iz as f64 + a[2]) * sz,
+                            ];
+                            let bhi = [
+                                (ix as f64 + b[0]) * sx,
+                                (iy as f64 + b[1]) * sy,
+                                (iz as f64 + b[2]) * sz,
+                            ];
+                            let vol = match solid.classify_box(blo, bhi) {
+                                BoxRelation::Outside => 0.0,
+                                BoxRelation::Inside => subs.volume(grid, i),
+                                BoxRelation::Partial => {
+                                    let pz = clip_slab(&poly_cell, 2, blo[2], bhi[2]);
+                                    if pz.is_empty() {
+                                        0.0
+                                    } else {
+                                        let pzy = clip_slab(&pz, 1, blo[1], bhi[1]);
+                                        if pzy.is_empty() {
+                                            0.0
+                                        } else {
+                                            let pzyx = clip_slab(&pzy, 0, blo[0], bhi[0]);
+                                            poly_volume_small(&pzyx).max(0.0)
+                                        }
+                                    }
+                                }
+                            };
+                            if vol > 0.0 {
+                                out.push((i, vol));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -785,8 +1427,16 @@ fn solid_volumes(
     let mut acc: std::collections::BTreeMap<usize, (f64, f64)> = std::collections::BTreeMap::new();
     let mut core_vol = 0.0;
     let mut dil_vol = 0.0;
+    let planar_jac = if matches!(framework.kind, FrameworkKind::Planar { .. }) {
+        Some(lattice_jacobian(framework, 0, 0)?)
+    } else {
+        None
+    };
     for (part, b) in stope_parts(framework, rules, c)? {
-        let pp = to_world(framework, &b)?;
+        let pp = match planar_jac {
+            Some((o, j)) => to_world_from_jac(o, &j, &b),
+            None => to_world(framework, &b)?,
+        };
         let v = pp.volume();
         dil_vol += v;
         if part == Part::Core {
@@ -860,6 +1510,32 @@ pub fn union_mesh(
     Ok(mesh)
 }
 
+/// Range of grid cells `m in 0..t.len()-1` whose midpoint lies strictly in `(lo_v, hi_v)`.
+#[inline]
+fn tick_cell_range(t: &[f64], lo_v: f64, hi_v: f64) -> std::ops::Range<usize> {
+    let d = t.len().saturating_sub(1);
+    let (mut l, mut r) = (0, d);
+    while l < r {
+        let m = (l + r) / 2;
+        if 0.5 * (t[m] + t[m + 1]) <= lo_v {
+            l = m + 1;
+        } else {
+            r = m;
+        }
+    }
+    let start = l;
+    let (mut l, mut r) = (start, d);
+    while l < r {
+        let m = (l + r) / 2;
+        if 0.5 * (t[m] + t[m + 1]) < hi_v {
+            l = m + 1;
+        } else {
+            r = m;
+        }
+    }
+    start..l
+}
+
 /// Closed boundary of a union of lattice boxes that share one section frame.
 fn frame_mesh(
     framework: &StopeFramework,
@@ -870,6 +1546,9 @@ fn frame_mesh(
         return Ok(mesh);
     }
     let mut ticks: [Vec<f64>; 3] = Default::default();
+    for k in 0..3 {
+        ticks[k].reserve(2 * boxes.len());
+    }
     for b in boxes {
         for k in 0..3 {
             ticks[k].push(b.lo[k]);
@@ -884,28 +1563,33 @@ fn frame_mesh(
     let dims = [ticks[0].len() - 1, ticks[1].len() - 1, ticks[2].len() - 1];
     let cell = |i: usize, j: usize, k: usize| (k * dims[1] + j) * dims[0] + i;
     let mut filled = vec![false; dims[0] * dims[1] * dims[2]];
-    for k in 0..dims[2] {
-        for j in 0..dims[1] {
-            for i in 0..dims[0] {
-                let c = [
-                    0.5 * (ticks[0][i] + ticks[0][i + 1]),
-                    0.5 * (ticks[1][j] + ticks[1][j + 1]),
-                    0.5 * (ticks[2][k] + ticks[2][k + 1]),
-                ];
-                filled[cell(i, j, k)] = boxes
-                    .iter()
-                    .any(|b| (0..3).all(|a| c[a] > b.lo[a] && c[a] < b.hi[a]));
+    // Box-splat via binary search on tick midpoints: O(B log B + filled).
+    for b in boxes {
+        let rx = tick_cell_range(&ticks[0], b.lo[0], b.hi[0]);
+        let ry = tick_cell_range(&ticks[1], b.lo[1], b.hi[1]);
+        let rz = tick_cell_range(&ticks[2], b.lo[2], b.hi[2]);
+        for k in rz {
+            let k_base = k * dims[1];
+            for j in ry.clone() {
+                let row_base = (k_base + j) * dims[0];
+                filled[row_base + rx.start..row_base + rx.end].fill(true);
             }
         }
     }
     let (o, jac) = lattice_jacobian(framework, boxes[0].i_u, boxes[0].i_v)?;
-    let mut ids = std::collections::HashMap::<[usize; 3], u32>::new();
+    let (vx, vy, vz) = (dims[0] + 1, dims[1] + 1, dims[2] + 1);
+    let mut v_ids = vec![u32::MAX; vx * vy * vz];
     let mut vertex = |mesh: &mut TriMesh, g: [usize; 3]| -> u32 {
-        *ids.entry(g).or_insert_with(|| {
-            let l = [ticks[0][g[0]], ticks[1][g[1]], ticks[2][g[2]]];
-            mesh.coords.push(apply_lattice(o, &jac, l));
-            (mesh.coords.len() - 1) as u32
-        })
+        let idx = (g[2] * vy + g[1]) * vx + g[0];
+        let existing = v_ids[idx];
+        if existing != u32::MAX {
+            return existing;
+        }
+        let l = [ticks[0][g[0]], ticks[1][g[1]], ticks[2][g[2]]];
+        let id = mesh.coords.len() as u32;
+        mesh.coords.push(apply_lattice(o, &jac, l));
+        v_ids[idx] = id;
+        id
     };
     let is_filled = |g: [i64; 3]| -> bool {
         (0..3).all(|a| g[a] >= 0 && (g[a] as usize) < dims[a])
@@ -957,6 +1641,71 @@ mod tests {
 
     fn grid(origin: [f64; 3], size: [f64; 3], count: [u32; 3], az: f64) -> BlockGrid {
         BlockGrid::regular(origin, size, count, [az, 0.0, 0.0], None, None).unwrap()
+    }
+
+    #[test]
+    fn gjk_and_analytical_lattice_distances_match_exact_enumeration() {
+        let mut s = 0x517c_c1b7_2722_0a95u64;
+        let mut unif = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut rand_pp = || Parallelepiped {
+            origin: [unif() * 6.0 - 3.0, unif() * 6.0 - 3.0, unif() * 6.0 - 3.0],
+            edges: [
+                [unif() * 3.0 - 1.5, unif() * 3.0 - 1.5, unif() * 3.0 - 1.5],
+                [unif() * 3.0 - 1.5, unif() * 3.0 - 1.5, unif() * 3.0 - 1.5],
+                [unif() * 3.0 - 1.5, unif() * 3.0 - 1.5, unif() * 3.0 - 1.5],
+            ],
+        };
+        for trial in 0..500 {
+            let a = rand_pp();
+            let b = rand_pp();
+            let d_fast = parallelepiped_distance(&a, &b);
+            let d_ref = parallelepiped_distance_exact(&a, &b);
+            assert!(
+                (d_fast - d_ref).abs() <= 1e-12 * d_ref.max(1.0),
+                "trial {trial}: gjk={d_fast} vs exact={d_ref}"
+            );
+        }
+        // Dipping and vertical lattice Jacobians.
+        for dip in [35.0_f64, 60.0, 90.0, 125.0] {
+            let strike = (dip * 1.7).to_radians();
+            let (ss, cs) = strike.sin_cos();
+            let (sd, cd) = dip.to_radians().sin_cos();
+            let cot = cd / sd;
+            let jac = [[ss, cs, 0.0], [-cot * cs, cot * ss, 1.0], [cs, -ss, 0.0]];
+            for trial in 0..100 {
+                let mk = |unif: &mut dyn FnMut() -> f64| {
+                    let lo = [unif() * 20.0, unif() * 20.0, unif() * 10.0];
+                    let hi = [
+                        lo[0] + 1.0 + unif() * 5.0,
+                        lo[1] + 1.0 + unif() * 5.0,
+                        lo[2] + 0.5 + unif() * 4.0,
+                    ];
+                    LatticeBox {
+                        i_u: 0,
+                        i_v: 0,
+                        lo,
+                        hi,
+                    }
+                };
+                let a = mk(&mut unif);
+                let b = mk(&mut unif);
+                let d_fast = lattice_distance(&jac, &a, &b);
+                let lo: [f64; 3] = std::array::from_fn(|k| a.lo[k] - b.hi[k]);
+                let hi: [f64; 3] = std::array::from_fn(|k| a.hi[k] - b.lo[k]);
+                let d_ref = min_norm_sq_over_box([0.0; 3], &jac, &lo, &hi)
+                    .max(0.0)
+                    .sqrt();
+                assert!(
+                    (d_fast - d_ref).abs() <= 1e-12 * d_ref.max(1.0),
+                    "dip={dip} trial {trial}: fast={d_fast} vs exact={d_ref}"
+                );
+            }
+        }
     }
 
     #[test]

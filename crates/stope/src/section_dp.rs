@@ -1,12 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use mineplanning_core::{
-    Column, DestinationKind, EconomicModel, MineplanningError, Table, from_json_str, to_json_string,
+    BlockGrid, Column, DestinationKind, EconomicModel, MineplanningError, Table, from_json_str,
+    to_json_string,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::dilution::{PairEval, SectionEvaluator, true_thickness};
+use crate::dilution::{PairEval, SectionEvaluator, SectionStencil, true_thickness};
 use crate::framework::StopeFramework;
 use crate::rules::{ObjectiveMode, RejectReason, StopeRules};
 
@@ -123,29 +124,56 @@ impl StopeCandidatePool {
     }
 }
 
+#[inline]
+fn shape_hash(c: &StopeCandidate) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, x: u64| {
+        *h ^= x;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, c.level as u32 as u64);
+    mix(&mut h, u64::from(c.u_start_idx));
+    mix(&mut h, u64::from(c.u_end_idx));
+    mix(&mut h, c.walls.len() as u64);
+    for &(f, hw) in &c.walls {
+        mix(&mut h, f.to_bits());
+        mix(&mut h, hw.to_bits());
+    }
+    h
+}
+
+#[inline]
+fn same_shape(a: &StopeCandidate, b: &StopeCandidate) -> bool {
+    a.level == b.level
+        && a.u_start_idx == b.u_start_idx
+        && a.u_end_idx == b.u_end_idx
+        && a.walls.len() == b.walls.len()
+        && a.walls
+            .iter()
+            .zip(&b.walls)
+            .all(|(x, y)| x.0.to_bits() == y.0.to_bits() && x.1.to_bits() == y.1.to_bits())
+}
+
 /// Deduplicated union of candidate pools generated on one framework and rules from
 /// different value fields, such as the E-type and declared quantile fields of a set of
 /// realisations. Two candidates are the same shape when level, strike window, and walls
 /// match. The first viable copy of a shape is kept (the first copy when none is viable), at
 /// the position of its first appearance, and ids are renumbered `0..M` in that order.
 pub fn union_stope_pools(pools: &[&StopeCandidatePool]) -> StopeCandidatePool {
-    type Key = (i32, u32, u32, Vec<(u64, u64)>);
-    let mut slot: BTreeMap<Key, usize> = BTreeMap::new();
-    let mut out: Vec<StopeCandidate> = Vec::new();
+    let cap: usize = pools.first().map_or(0, |p| p.candidates.len());
+    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(cap);
+    let mut out: Vec<StopeCandidate> = Vec::with_capacity(cap);
     for pool in pools {
         for c in &pool.candidates {
-            let walls = c.walls.iter().map(|w| (w.0.to_bits(), w.1.to_bits()));
-            let key = (c.level, c.u_start_idx, c.u_end_idx, walls.collect());
-            match slot.get(&key) {
-                Some(&k) => {
-                    if !out[k].is_viable() && c.is_viable() {
-                        out[k] = c.clone();
-                    }
+            let h = shape_hash(c);
+            let bucket = buckets.entry(h).or_default();
+            if let Some(&k) = bucket.iter().find(|&&idx| same_shape(&out[idx], c)) {
+                if !out[k].is_viable() && c.is_viable() {
+                    out[k] = c.clone();
                 }
-                None => {
-                    slot.insert(key, out.len());
-                    out.push(c.clone());
-                }
+            } else {
+                bucket.push(out.len());
+                out.push(c.clone());
             }
         }
     }
@@ -256,7 +284,82 @@ pub fn generate_stope_candidates(
     domain: Option<&[i32]>,
     exclusion: Option<&[f64]>,
 ) -> Result<StopeCandidatePool, MineplanningError> {
+    let grade = grades.get(&rules.grade_attr).ok_or_else(|| {
+        MineplanningError::InvalidInput(format!(
+            "grade attribute {:?} is not in grades",
+            rules.grade_attr
+        ))
+    })?;
     let grid = framework.grid.to_block_grid()?;
+    generate_stope_candidates_with_grade(
+        framework, &grid, rules, econ, density, grade, domain, exclusion, None,
+    )
+}
+
+/// Zero-copy slice entrypoint for [`generate_stope_candidates`], accepting `(name, slice)`
+/// grade columns without cloning into a `BTreeMap`.
+pub fn generate_stope_candidates_slices(
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    econ: &EconomicModel,
+    density: &[f64],
+    grades: &[(&str, &[f64])],
+    domain: Option<&[i32]>,
+    exclusion: Option<&[f64]>,
+) -> Result<StopeCandidatePool, MineplanningError> {
+    let grade = grades
+        .iter()
+        .find(|&&(name, _)| name == rules.grade_attr)
+        .map(|&(_, g)| g)
+        .ok_or_else(|| {
+            MineplanningError::InvalidInput(format!(
+                "grade attribute {:?} is not in grades",
+                rules.grade_attr
+            ))
+        })?;
+    let grid = framework.grid.to_block_grid()?;
+    generate_stope_candidates_with_grade(
+        framework, &grid, rules, econ, density, grade, domain, exclusion, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_stope_candidates_from_stencils(
+    framework: &StopeFramework,
+    grid: &BlockGrid,
+    rules: &StopeRules,
+    econ: &EconomicModel,
+    density: &[f64],
+    grade: &[f64],
+    domain: Option<&[i32]>,
+    exclusion: Option<&[f64]>,
+    stencils: &[SectionStencil],
+) -> Result<StopeCandidatePool, MineplanningError> {
+    generate_stope_candidates_with_grade(
+        framework,
+        grid,
+        rules,
+        econ,
+        density,
+        grade,
+        domain,
+        exclusion,
+        Some(stencils),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_stope_candidates_with_grade(
+    framework: &StopeFramework,
+    grid: &BlockGrid,
+    rules: &StopeRules,
+    econ: &EconomicModel,
+    density: &[f64],
+    grade: &[f64],
+    domain: Option<&[i32]>,
+    exclusion: Option<&[f64]>,
+    stencils: Option<&[SectionStencil]>,
+) -> Result<StopeCandidatePool, MineplanningError> {
     let n = grid.n_blocks();
     if density.len() != n {
         return Err(MineplanningError::InvalidInput(format!(
@@ -264,12 +367,6 @@ pub fn generate_stope_candidates(
             density.len()
         )));
     }
-    let grade = grades.get(&rules.grade_attr).ok_or_else(|| {
-        MineplanningError::InvalidInput(format!(
-            "grade attribute {:?} is not in grades",
-            rules.grade_attr
-        ))
-    })?;
     if grade.len() != n {
         return Err(MineplanningError::InvalidInput(format!(
             "grade {:?} length {} does not match the block count {n}",
@@ -340,47 +437,75 @@ pub fn generate_stope_candidates(
         )));
     }
 
-    // Precompute section evaluators across (i_v, i_u).
+    // Precompute SectionPairTable ONCE per section (i_v, i_u) in parallel across Rayon.
     let nu = framework.u_count as usize;
     let nv = framework.v_count as usize;
-    let mut evaluators = Vec::with_capacity(nv * nu);
-    for i_v in 0..framework.v_count {
-        for i_u in 0..framework.u_count {
-            evaluators.push(SectionEvaluator::build(
-                framework, &grid, rules, density, grade, domain, exclusion, i_u, i_v,
-            ));
-        }
-    }
+    let pair_tables: Vec<SectionPairTable> = (0..nv * nu)
+        .into_par_iter()
+        .map(|idx| {
+            let i_v = (idx / nu) as u32;
+            let i_u = (idx % nu) as u32;
+            let eval = match stencils {
+                Some(st) => st[idx].evaluate(rules, density, grade, domain, exclusion),
+                None => SectionEvaluator::build(
+                    framework, grid, rules, density, grade, domain, exclusion, i_u, i_v,
+                ),
+            };
+            build_section_pair_table(framework, rules, econ_params, &eval, i_u, i_v)
+        })
+        .collect();
 
-    // Enumerate all (i_v, u_0, n_u) windows in deterministic index order.
-    let mut windows = Vec::new();
+    // Group windows by (i_v, u_0) preserving exact deterministic candidate id order.
+    struct WindowGroup {
+        i_v: u32,
+        u_0: u32,
+        first_id: u32,
+        lengths: Vec<u32>,
+    }
+    let mut groups: Vec<WindowGroup> = Vec::with_capacity(nv * nu);
+    let mut next_id = 0u32;
     for i_v in 0..framework.v_count {
         for u_0 in 0..framework.u_count {
+            let mut lengths = Vec::new();
             for &n_u in &valid_n_u {
                 if u_0 + n_u <= framework.u_count {
-                    let id = windows.len() as u32;
-                    windows.push((id, i_v, u_0, n_u));
+                    lengths.push(n_u);
                 }
+            }
+            if !lengths.is_empty() {
+                let first_id = next_id;
+                next_id += lengths.len() as u32;
+                groups.push(WindowGroup {
+                    i_v,
+                    u_0,
+                    first_id,
+                    lengths,
+                });
             }
         }
     }
 
-    let candidates: Vec<StopeCandidate> = windows
+    let grouped: Vec<Vec<StopeCandidate>> = groups
         .par_iter()
-        .map(|&(id, i_v, u_0, n_u)| {
-            let level_evals = &evaluators[(i_v as usize) * nu..(i_v as usize + 1) * nu];
-            solve_window(
-                id,
-                i_v,
-                u_0,
-                n_u,
+        .map(|g| {
+            let level_tables = &pair_tables[(g.i_v as usize) * nu..(g.i_v as usize + 1) * nu];
+            solve_window_group(
+                g.first_id,
+                g.i_v,
+                g.u_0,
+                &g.lengths,
                 framework,
                 rules,
                 econ_params,
-                level_evals,
+                level_tables,
             )
         })
         .collect();
+
+    let mut candidates = Vec::with_capacity(next_id as usize);
+    for chunk in grouped {
+        candidates.extend(chunk);
+    }
 
     Ok(StopeCandidatePool { candidates })
 }
@@ -399,6 +524,12 @@ struct SectionPairTable {
     evals: Vec<PairEval>,
     dollar_weights: Vec<f64>,
     excess_weights: Vec<f64>,
+    /// `pairs[row_offsets[f]..row_offsets[f + 1]]` are all valid pairs with `i_f == f`,
+    /// sorted by ascending `i_h`.
+    row_offsets: Vec<u32>,
+    /// True when the `i_h` values in row `f` form a contiguous range with no holes.
+    row_dense: Vec<bool>,
+    nw: u32,
     below_min_all: bool,
     above_max_all: bool,
     outside_all: bool,
@@ -423,12 +554,16 @@ fn build_section_pair_table(
     let mut evals = Vec::new();
     let mut dollar_weights = Vec::new();
     let mut excess_weights = Vec::new();
+    let mut row_offsets = Vec::with_capacity(nw as usize + 1);
+    let mut row_dense = Vec::with_capacity(nw as usize);
     let mut max_t = 0.0_f64;
     let mut min_t = f64::INFINITY;
     let mut outside = 0usize;
 
+    row_offsets.push(0);
     for i_f in 0..nw {
         let f_m = f64::from(i_f) * dw;
+        let start = pairs.len();
         for i_h in (i_f + 1)..=nw {
             let h_m = f64::from(i_h) * dw;
             let t = true_thickness(framework, f_m, h_m);
@@ -449,6 +584,14 @@ fn build_section_pair_table(
                 excess_weights.push(e_w);
             }
         }
+        let end = pairs.len();
+        row_offsets.push(end as u32);
+        let dense = if end > start {
+            (pairs[end - 1].i_h - pairs[start].i_h + 1) as usize == end - start
+        } else {
+            true
+        };
+        row_dense.push(dense);
     }
 
     let below_min_all = pairs.is_empty() && max_t < w_min - 1e-9;
@@ -468,6 +611,9 @@ fn build_section_pair_table(
         evals,
         dollar_weights,
         excess_weights,
+        row_offsets,
+        row_dense,
+        nw,
         below_min_all,
         above_max_all,
         outside_all,
@@ -476,18 +622,262 @@ fn build_section_pair_table(
     }
 }
 
-fn solve_window(
+/// Forward DP table stored across all prefix lengths `0..len` for one `(i_v, u_0)` group.
+struct ForwardDp {
+    layers: Vec<Vec<f64>>,
+    backpointers: Vec<Vec<u32>>,
+}
+
+impl ForwardDp {
+    fn build<F>(tables: &[SectionPairTable], delta: u32, weight_fn: F) -> Self
+    where
+        F: Fn(usize, usize) -> f64,
+    {
+        let n_u = tables.len();
+        let mut layers = Vec::with_capacity(n_u);
+        let mut backpointers = Vec::with_capacity(n_u.saturating_sub(1));
+
+        let layer0: Vec<f64> = (0..tables[0].pairs.len())
+            .map(|p| weight_fn(0, p))
+            .collect();
+        layers.push(layer0);
+
+        for s in 1..n_u {
+            let mut dp_curr = Vec::with_capacity(tables[s].pairs.len());
+            let mut prev_row = Vec::with_capacity(tables[s].pairs.len());
+            dp_step(
+                &tables[s - 1],
+                &tables[s],
+                &layers[s - 1],
+                delta,
+                |p| weight_fn(s, p),
+                &mut dp_curr,
+                &mut prev_row,
+            );
+            layers.push(dp_curr);
+            backpointers.push(prev_row);
+        }
+        Self {
+            layers,
+            backpointers,
+        }
+    }
+
+    fn extract(&self, n_u: usize) -> Option<Vec<usize>> {
+        let last = &self.layers[n_u - 1];
+        let best_p = argmax_dp(last)?;
+        let mut path = vec![best_p; n_u];
+        for s in (1..n_u).rev() {
+            path[s - 1] = self.backpointers[s - 1][path[s]] as usize;
+        }
+        Some(path)
+    }
+}
+
+/// Reusable scratch buffers for Lagrangian DP rounds on a window.
+struct DpScratch {
+    dp_prev: Vec<f64>,
+    dp_curr: Vec<f64>,
+    backpointers: Vec<Vec<u32>>,
+}
+
+impl DpScratch {
+    fn new() -> Self {
+        Self {
+            dp_prev: Vec::new(),
+            dp_curr: Vec::new(),
+            backpointers: Vec::new(),
+        }
+    }
+
+    fn run_dp<F>(
+        &mut self,
+        tables: &[SectionPairTable],
+        delta: u32,
+        weight_fn: F,
+    ) -> Option<Vec<usize>>
+    where
+        F: Fn(usize, usize) -> f64,
+    {
+        let n_u = tables.len();
+        self.dp_prev.clear();
+        self.dp_prev.reserve(tables[0].pairs.len());
+        for p in 0..tables[0].pairs.len() {
+            self.dp_prev.push(weight_fn(0, p));
+        }
+        if self.backpointers.len() < n_u.saturating_sub(1) {
+            self.backpointers.resize_with(n_u - 1, Vec::new);
+        }
+
+        for s in 1..n_u {
+            self.dp_curr.clear();
+            let prev_row = &mut self.backpointers[s - 1];
+            prev_row.clear();
+            dp_step(
+                &tables[s - 1],
+                &tables[s],
+                &self.dp_prev,
+                delta,
+                |p| weight_fn(s, p),
+                &mut self.dp_curr,
+                prev_row,
+            );
+            std::mem::swap(&mut self.dp_prev, &mut self.dp_curr);
+        }
+
+        let best_p = argmax_dp(&self.dp_prev)?;
+        let mut path = vec![best_p; n_u];
+        for s in (1..n_u).rev() {
+            path[s - 1] = self.backpointers[s - 1][path[s]] as usize;
+        }
+        Some(path)
+    }
+}
+
+/// Solves all windows sharing `(i_v, u_0)` across ascending `lengths`, sharing forward DP
+/// prefixes for `NetAboveCutoff` and the `mu = 0` / `mu = inf` endpoints of
+/// `TotalSubjectToCutoff`.
+#[allow(clippy::too_many_arguments)]
+fn solve_window_group(
+    first_id: u32,
+    i_v: u32,
+    u_0: u32,
+    lengths: &[u32],
+    framework: &StopeFramework,
+    rules: &StopeRules,
+    econ: EconParams,
+    level_tables: &[SectionPairTable],
+) -> Vec<StopeCandidate> {
+    let max_n_u = *lengths.last().expect("non-empty group") as usize;
+    let slice = &level_tables[u_0 as usize..u_0 as usize + max_n_u];
+    let delta = rules.wall_step_cells;
+
+    // Prefix aggregates over slice[0..max_n_u].
+    let valid_prefix_len = slice
+        .iter()
+        .position(|t| t.pairs.is_empty())
+        .unwrap_or(max_n_u);
+
+    let mut out = Vec::with_capacity(lengths.len());
+    match rules.objective {
+        ObjectiveMode::NetAboveCutoff => {
+            let fwd = (valid_prefix_len > 0).then(|| {
+                ForwardDp::build(&slice[..valid_prefix_len], delta, |s, p| {
+                    slice[s].excess_weights[p] * econ.p_net
+                })
+            });
+            for (idx, &n_u) in lengths.iter().enumerate() {
+                let nu_win = n_u as usize;
+                let chosen = if nu_win <= valid_prefix_len {
+                    fwd.as_ref().and_then(|f| f.extract(nu_win))
+                } else {
+                    None
+                };
+                out.push(finalize_window(
+                    first_id + idx as u32,
+                    i_v,
+                    u_0,
+                    n_u,
+                    &slice[..nu_win],
+                    chosen,
+                    framework,
+                    rules,
+                    econ,
+                ));
+            }
+        }
+        ObjectiveMode::TotalSubjectToCutoff => {
+            let fwd_0 = (valid_prefix_len > 0).then(|| {
+                ForwardDp::build(&slice[..valid_prefix_len], delta, |s, p| {
+                    slice[s].dollar_weights[p]
+                })
+            });
+            // Pre-extract mu=0 paths and identify which windows need mu=inf.
+            let mut mu0_results: Vec<Option<(Vec<usize>, f64, f64, bool)>> =
+                Vec::with_capacity(lengths.len());
+            let mut max_need_inf = 0usize;
+            for &n_u in lengths {
+                let nu_win = n_u as usize;
+                if nu_win <= valid_prefix_len
+                    && let Some(path_0) = fwd_0.as_ref().and_then(|f| f.extract(nu_win))
+                {
+                    let (val_0, exc_0, feas_0) =
+                        path_metrics(&slice[..nu_win], &path_0, rules.cutoff_grade);
+                    if !feas_0 {
+                        max_need_inf = max_need_inf.max(nu_win);
+                    }
+                    mu0_results.push(Some((path_0, val_0, exc_0, feas_0)));
+                } else {
+                    mu0_results.push(None);
+                }
+            }
+            let fwd_inf = (max_need_inf > 0).then(|| {
+                ForwardDp::build(&slice[..max_need_inf], delta, |s, p| {
+                    slice[s].excess_weights[p]
+                })
+            });
+            let mut scratch = DpScratch::new();
+            for (idx, (&n_u, mu0)) in lengths.iter().zip(mu0_results).enumerate() {
+                let nu_win = n_u as usize;
+                let tables = &slice[..nu_win];
+                let chosen = match mu0 {
+                    None => None,
+                    Some((path_0, _, _, true)) => Some(path_0),
+                    Some((_, val_0, exc_0, false)) => {
+                        if let Some(path_inf) = fwd_inf.as_ref().and_then(|f| f.extract(nu_win)) {
+                            let (val_inf, exc_inf, feas_inf) =
+                                path_metrics(tables, &path_inf, rules.cutoff_grade);
+                            if !feas_inf {
+                                Some(path_inf)
+                            } else {
+                                solve_lagrangian_rounds(
+                                    tables,
+                                    delta,
+                                    rules.cutoff_grade,
+                                    econ.p_net,
+                                    val_0,
+                                    exc_0,
+                                    path_inf,
+                                    val_inf,
+                                    exc_inf,
+                                    &mut scratch,
+                                )
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                };
+                out.push(finalize_window(
+                    first_id + idx as u32,
+                    i_v,
+                    u_0,
+                    n_u,
+                    tables,
+                    chosen,
+                    framework,
+                    rules,
+                    econ,
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_window(
     id: u32,
     i_v: u32,
     u_0: u32,
     n_u: u32,
+    tables: &[SectionPairTable],
+    chosen: Option<Vec<usize>>,
     framework: &StopeFramework,
     rules: &StopeRules,
     econ: EconParams,
-    level_evals: &[SectionEvaluator],
 ) -> StopeCandidate {
     let nu_win = n_u as usize;
-    let mut tables = Vec::with_capacity(nu_win);
     let mut lattice_bound_loss = 0.0;
     let mut any_empty = false;
     let mut any_below_min = false;
@@ -495,10 +885,7 @@ fn solve_window(
     let mut any_outside = false;
     let mut any_dip_invalid = false;
 
-    for s in 0..nu_win {
-        let i_u = u_0 + s as u32;
-        let tbl =
-            build_section_pair_table(framework, rules, econ, &level_evals[i_u as usize], i_u, i_v);
+    for tbl in tables {
         lattice_bound_loss += tbl.section_bound_loss;
         if tbl.pairs.is_empty() {
             any_empty = true;
@@ -512,24 +899,9 @@ fn solve_window(
             }
         }
         any_dip_invalid |= tbl.dip_invalid;
-        tables.push(tbl);
     }
 
     let orientation_reasons = orientation_reasons(framework, rules, i_v, u_0, n_u);
-
-    let delta = rules.wall_step_cells;
-    let chosen = if any_empty {
-        None
-    } else {
-        match rules.objective {
-            ObjectiveMode::NetAboveCutoff => run_dp(&tables, delta, |s, p| {
-                tables[s].excess_weights[p] * econ.p_net
-            }),
-            ObjectiveMode::TotalSubjectToCutoff => {
-                solve_lagrangian_dp(&tables, delta, rules.cutoff_grade, econ.p_net)
-            }
-        }
-    };
 
     let Some(chosen_indices) = chosen else {
         let mut reject_reasons = Vec::new();
@@ -689,6 +1061,9 @@ fn orientation_reasons(
     u_0: u32,
     n_u: u32,
 ) -> Vec<RejectReason> {
+    if rules.max_dip_change_deg.is_none() && rules.max_strike_change_deg.is_none() {
+        return Vec::new();
+    }
     let (mut dip, mut strike) = (0.0_f64, 0.0_f64);
     let mut prev: Option<(f64, f64)> = None;
     for i_u in u_0..u_0 + n_u {
@@ -736,27 +1111,20 @@ fn path_metrics(
     (dollar, excess, feasible)
 }
 
-fn solve_lagrangian_dp(
+#[allow(clippy::too_many_arguments)]
+fn solve_lagrangian_rounds(
     tables: &[SectionPairTable],
     delta: u32,
     cutoff_grade: f64,
     p_net: f64,
+    val_0: f64,
+    exc_0: f64,
+    path_inf: Vec<usize>,
+    val_inf: f64,
+    exc_inf: f64,
+    scratch: &mut DpScratch,
 ) -> Option<Vec<usize>> {
-    // 1. Direct dollar margin (mu = 0).
-    let path_0 = run_dp(tables, delta, |s, p| tables[s].dollar_weights[p])?;
-    let (val_0, exc_0, feas_0) = path_metrics(tables, &path_0, cutoff_grade);
-    if feas_0 {
-        return Some(path_0);
-    }
-
-    // 2. Excess-metal surrogate (mu -> infinity). If it misses the cut-off, no path meets it.
-    let path_inf = run_dp(tables, delta, |s, p| tables[s].excess_weights[p])?;
-    let (val_inf, exc_inf, feas_inf) = path_metrics(tables, &path_inf, cutoff_grade);
-    if !feas_inf {
-        return Some(path_inf);
-    }
-
-    // 3. Seven steps on the multiplier mu > 0, keeping the best cut-off-feasible path.
+    // Seven steps on the multiplier mu > 0, keeping the best cut-off-feasible path.
     let mut best_path = path_inf;
     let mut best_val = val_inf;
     let (mut mu_lo, mut val_lo, mut exc_lo) = (0.0_f64, val_0, exc_0);
@@ -776,7 +1144,7 @@ fn solve_lagrangian_dp(
             Some(c) if (c - mu_lo).abs() > 1e-9 && (c - mu_hi).abs() > 1e-9 => c,
             _ => 0.5 * (mu_lo + mu_hi),
         };
-        let path = run_dp(tables, delta, |s, p| {
+        let path = scratch.run_dp(tables, delta, |s, p| {
             tables[s].dollar_weights[p] + mu * tables[s].excess_weights[p]
         })?;
         let (val, exc, feas) = path_metrics(tables, &path, cutoff_grade);
@@ -793,61 +1161,108 @@ fn solve_lagrangian_dp(
     Some(best_path)
 }
 
-/// Better by more than a relative 1e-13, so near-ties keep the earlier index.
-fn beats(cand: f64, best: Option<f64>) -> bool {
-    match best {
-        None => cand.is_finite(),
-        Some(b) => cand > b + 1e-13 * b.abs().max(1.0),
+#[inline]
+fn argmax_dp(dp: &[f64]) -> Option<usize> {
+    let mut best_val = f64::NEG_INFINITY;
+    let mut best_p = usize::MAX;
+    for (p_idx, &v) in dp.iter().enumerate() {
+        if v.is_finite() && (best_p == usize::MAX || v > best_val + 1e-13 * best_val.abs().max(1.0))
+        {
+            best_val = v;
+            best_p = p_idx;
+        }
     }
+    (best_p != usize::MAX).then_some(best_p)
 }
 
-/// Exact section DP under the wall-step limit. None when no path keeps every step
-/// within `delta` cells.
-fn run_dp<F>(tables: &[SectionPairTable], delta: u32, weight_fn: F) -> Option<Vec<usize>>
-where
-    F: Fn(usize, usize) -> f64,
+/// One forward transition step of the bounded-step section DP in `O(P * (2*delta + 1)^2)`
+/// time, visiting predecessors in strictly ascending `(pf, ph)` index order so near-tie
+/// resolution is bit-for-bit identical to scanning all predecessor pairs.
+fn dp_step<F>(
+    prev_tbl: &SectionPairTable,
+    curr_tbl: &SectionPairTable,
+    dp_prev: &[f64],
+    delta: u32,
+    weight_fn: F,
+    dp_curr: &mut Vec<f64>,
+    prev_row: &mut Vec<u32>,
+) where
+    F: Fn(usize) -> f64,
 {
-    let n_u = tables.len();
-    let mut dp_prev: Vec<Option<f64>> = (0..tables[0].pairs.len())
-        .map(|p| Some(weight_fn(0, p)))
-        .collect();
-    let mut backpointers: Vec<Vec<usize>> = Vec::with_capacity(n_u.saturating_sub(1));
+    let n_curr = curr_tbl.pairs.len();
+    dp_curr.reserve(n_curr);
+    prev_row.reserve(n_curr);
+    let nw = prev_tbl.nw;
 
-    for s in 1..n_u {
-        let pairs_prev = &tables[s - 1].pairs;
-        let mut dp_curr = Vec::with_capacity(tables[s].pairs.len());
-        let mut prev_row = Vec::with_capacity(tables[s].pairs.len());
-        for (p_idx, curr) in tables[s].pairs.iter().enumerate() {
-            let mut best: Option<(f64, usize)> = None;
-            for (q_idx, prev) in pairs_prev.iter().enumerate() {
-                if curr.i_f.abs_diff(prev.i_f) <= delta
-                    && curr.i_h.abs_diff(prev.i_h) <= delta
-                    && let Some(cand) = dp_prev[q_idx]
-                    && beats(cand, best.map(|b| b.0))
+    if delta >= nw {
+        for p_idx in 0..n_curr {
+            let mut best_val = f64::NEG_INFINITY;
+            let mut best_q = u32::MAX;
+            for (q_idx, &cand) in dp_prev.iter().enumerate() {
+                if cand.is_finite()
+                    && (best_q == u32::MAX || cand > best_val + 1e-13 * best_val.abs().max(1.0))
                 {
-                    best = Some((cand, q_idx));
+                    best_val = cand;
+                    best_q = q_idx as u32;
                 }
             }
-            dp_curr.push(best.map(|(v, _)| v + weight_fn(s, p_idx)));
-            prev_row.push(best.map_or(0, |(_, q)| q));
+            if best_q != u32::MAX {
+                dp_curr.push(best_val + weight_fn(p_idx));
+                prev_row.push(best_q);
+            } else {
+                dp_curr.push(f64::NEG_INFINITY);
+                prev_row.push(0);
+            }
         }
-        dp_prev = dp_curr;
-        backpointers.push(prev_row);
+        return;
     }
 
-    let mut best: Option<(f64, usize)> = None;
-    for (p_idx, val) in dp_prev.iter().enumerate() {
-        if let Some(v) = *val
-            && beats(v, best.map(|b| b.0))
-        {
-            best = Some((v, p_idx));
+    for (p_idx, curr) in curr_tbl.pairs.iter().enumerate() {
+        let pf_lo = curr.i_f.saturating_sub(delta) as usize;
+        let pf_hi = (curr.i_f + delta).min(nw - 1) as usize;
+        let ph_lo = curr.i_h.saturating_sub(delta);
+        let ph_hi = (curr.i_h + delta).min(nw);
+        let mut best_val = f64::NEG_INFINITY;
+        let mut best_q = u32::MAX;
+
+        for pf in pf_lo..=pf_hi {
+            let r_start = prev_tbl.row_offsets[pf] as usize;
+            let r_end = prev_tbl.row_offsets[pf + 1] as usize;
+            if r_start == r_end {
+                continue;
+            }
+            let first_h = prev_tbl.pairs[r_start].i_h;
+            let last_h = prev_tbl.pairs[r_end - 1].i_h;
+            if first_h > ph_hi || last_h < ph_lo {
+                continue;
+            }
+            let (q_lo, q_hi) = if prev_tbl.row_dense[pf] {
+                let off_lo = ph_lo.saturating_sub(first_h) as usize;
+                let off_hi = ((ph_hi - first_h) as usize + 1).min(r_end - r_start);
+                (r_start + off_lo, r_start + off_hi)
+            } else {
+                let row = &prev_tbl.pairs[r_start..r_end];
+                let off_lo = row.partition_point(|p| p.i_h < ph_lo);
+                let off_hi = row.partition_point(|p| p.i_h <= ph_hi);
+                (r_start + off_lo, r_start + off_hi)
+            };
+            for (q_off, &cand) in dp_prev[q_lo..q_hi].iter().enumerate() {
+                if cand.is_finite()
+                    && (best_q == u32::MAX || cand > best_val + 1e-13 * best_val.abs().max(1.0))
+                {
+                    best_val = cand;
+                    best_q = (q_lo + q_off) as u32;
+                }
+            }
+        }
+        if best_q != u32::MAX {
+            dp_curr.push(best_val + weight_fn(p_idx));
+            prev_row.push(best_q);
+        } else {
+            dp_curr.push(f64::NEG_INFINITY);
+            prev_row.push(0);
         }
     }
-    let mut path = vec![best?.1; n_u];
-    for s in (1..n_u).rev() {
-        path[s - 1] = backpointers[s - 1][path[s]];
-    }
-    Some(path)
 }
 
 #[cfg(test)]
@@ -997,10 +1412,22 @@ mod tests {
             }
         }
         let mut grades = BTreeMap::new();
-        grades.insert("au".into(), au);
+        grades.insert("au".into(), au.clone());
 
         let pool =
             generate_stope_candidates(&fw, &rules, &econ, &density, &grades, None, None).unwrap();
+        let pool_slices = generate_stope_candidates_slices(
+            &fw,
+            &rules,
+            &econ,
+            &density,
+            &[("au", au.as_slice())],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pool_slices, pool);
+
         assert!(!pool.viable_candidates().is_empty());
         assert!(pool.candidates.iter().all(|c| !c.walls.is_empty()));
         for c in &pool.candidates {

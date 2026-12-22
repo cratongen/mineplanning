@@ -28,7 +28,8 @@ pub use reserves::{
 pub use risk::{RealisationStopes, StopeRiskProfile, solve_realisation_stopes, stope_risk_profile};
 pub use rules::{ObjectiveMode, RejectReason, StopeRules};
 pub use section_dp::{
-    StopeCandidate, StopeCandidatePool, generate_stope_candidates, union_stope_pools,
+    StopeCandidate, StopeCandidatePool, generate_stope_candidates,
+    generate_stope_candidates_slices, union_stope_pools,
 };
 pub use select::{
     CvarMethod, CvarProblem, CvarSelection, DesignAlternatives, MAX_FRONTIER_POINTS, Selection,

@@ -12,13 +12,14 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::conflict::{PillarRules, build_pillar_conflicts};
+use crate::dilution::SectionStencil;
 use crate::framework::{GridSpec, StopeFramework};
 use crate::reserves::{
-    BlockAttributes, BlockFractions, Realisations, Recourse, StopeSelectionResult,
-    exact_block_fractions, pick, route_scenario_mass, scenario_inputs, select_and_evaluate,
+    BlockAttributes, Realisations, Recourse, StopeSelectionResult, scenario_inputs,
+    select_and_evaluate_with_fractions,
 };
 use crate::rules::StopeRules;
-use crate::section_dp::{StopeCandidate, generate_stope_candidates};
+use crate::section_dp::{StopeCandidate, generate_stope_candidates_from_stencils};
 
 /// A block counts as inside a stope when the diluted solid holds more than this fraction of
 /// its volume, which leaves out the slivers that clipping a dipping solid can leave on a
@@ -208,11 +209,17 @@ impl Rows {
             self.data.iter().flat_map(|_| 0..s as i32).collect(),
         ));
         for (t, (name, unit)) in totals.iter().enumerate() {
-            let spreads: Vec<Vec<f64>> = self
-                .data
-                .iter()
-                .map(|row| spread(&row[t], quantiles))
-                .collect();
+            let spreads: Vec<Vec<f64>> = if self.data.len() >= 32 {
+                self.data
+                    .par_iter()
+                    .map(|row| spread(&row[t], quantiles))
+                    .collect()
+            } else {
+                self.data
+                    .iter()
+                    .map(|row| spread(&row[t], quantiles))
+                    .collect()
+            };
             for (j, stat) in stats.iter().enumerate() {
                 summary.push(Column::f64(
                     format!("{name}_{stat}"),
@@ -377,64 +384,101 @@ pub fn solve_realisation_stopes(
     quantiles: &[f64],
 ) -> Result<RealisationStopes, MineplanningError> {
     check_quantiles(quantiles)?;
-    let n = framework.grid.to_block_grid()?.n_blocks();
+    let grid = framework.grid.to_block_grid()?;
+    let n = grid.n_blocks();
     let s = real.n_scenarios;
     real.validate_lengths(n)?;
+
+    // Precompute the prism-to-block geometric stencil ONCE across all (i_v, i_u) sections
+    // in parallel so all S realisations replay exact bit-for-bit geometry without repeating
+    // prism integration.
+    let nu = framework.u_count as usize;
+    let nv = framework.v_count as usize;
+    let stencils: Vec<SectionStencil> = (0..nv * nu)
+        .into_par_iter()
+        .map(|idx| {
+            let i_v = (idx / nu) as u32;
+            let i_u = (idx % nu) as u32;
+            SectionStencil::build(framework, &grid, rules, i_u, i_v)
+        })
+        .collect();
+
+    let per_real_density = real.density.len() != n;
+    let per_real_domain = real.domain.is_some_and(|d| d.len() != n);
+
+    let per_real: Vec<Result<(StopeSelectionResult, Vec<usize>), MineplanningError>> = (0..s)
+        .into_par_iter()
+        .map(|k| {
+            let density_owned: Vec<f64>;
+            let density: &[f64] = if per_real_density {
+                density_owned = (0..n).map(|b| real.density[b * s + k]).collect();
+                &density_owned
+            } else {
+                real.density
+            };
+            let domain_owned: Vec<i32>;
+            let domain: Option<&[i32]> = match real.domain {
+                None => None,
+                Some(d) if per_real_domain => {
+                    domain_owned = (0..n).map(|b| d[b * s + k]).collect();
+                    Some(&domain_owned)
+                }
+                Some(d) => Some(d),
+            };
+            let grade: Vec<f64> = (0..n).map(|b| real.grades[b * s + k]).collect();
+            let layout = || {
+                let pool = generate_stope_candidates_from_stencils(
+                    framework,
+                    &grid,
+                    rules,
+                    econ,
+                    density,
+                    &grade,
+                    domain.filter(|_| real.test_domains),
+                    exclusion,
+                    &stencils,
+                )?;
+                let graph = build_pillar_conflicts(framework, rules, &pool, pillars)?;
+                let blocks = BlockAttributes {
+                    density,
+                    grade: &grade,
+                    domain,
+                };
+                select_and_evaluate_with_fractions(
+                    framework,
+                    &grid,
+                    rules,
+                    &pool,
+                    &graph,
+                    econ,
+                    &blocks,
+                    level_opening_costs,
+                    settings,
+                    cure_lag_days,
+                )
+            };
+            let (res, fracs) = layout().map_err(|e| named("realisation", k, e))?;
+            // Reuse exact BlockFractions already computed by select_and_evaluate_with_fractions.
+            let mut hit_nodes: Vec<usize> = Vec::new();
+            for f in fracs.values() {
+                for (&b, &diluted) in f.nodes.iter().zip(&f.diluted) {
+                    if diluted > INCLUSION_TOL {
+                        hit_nodes.push(b);
+                    }
+                }
+            }
+            hit_nodes.sort_unstable();
+            hit_nodes.dedup();
+            Ok((res, hit_nodes))
+        })
+        .collect();
+
     let mut included = vec![0u32; n];
     let mut results = Vec::with_capacity(s);
-    for k in 0..s {
-        let density: Vec<f64> = (0..n).map(|b| pick(real.density, n, s, b, k)).collect();
-        let domain: Option<Vec<i32>> = real
-            .domain
-            .map(|d| (0..n).map(|b| pick(d, n, s, b, k)).collect());
-        let mut grades = BTreeMap::new();
-        grades.insert(
-            rules.grade_attr.clone(),
-            (0..n).map(|b| real.grades[b * s + k]).collect::<Vec<f64>>(),
-        );
-        let layout = || {
-            let pool = generate_stope_candidates(
-                framework,
-                rules,
-                econ,
-                &density,
-                &grades,
-                domain.as_deref().filter(|_| real.test_domains),
-                exclusion,
-            )?;
-            let graph = build_pillar_conflicts(framework, rules, &pool, pillars)?;
-            let blocks = BlockAttributes {
-                density: &density,
-                grade: &grades[&rules.grade_attr],
-                domain: domain.as_deref(),
-            };
-            select_and_evaluate(
-                framework,
-                rules,
-                &pool,
-                &graph,
-                econ,
-                &blocks,
-                level_opening_costs,
-                settings,
-                None,
-                cure_lag_days,
-            )
-        };
-        let res = layout().map_err(|e| named("realisation", k, e))?;
-        let fractions: Vec<BlockFractions> = res
-            .selected
-            .par_iter()
-            .map(|c| exact_block_fractions(framework, rules, c))
-            .collect::<Result<_, _>>()?;
-        let mut inside = vec![false; n];
-        for f in &fractions {
-            for (&b, &diluted) in f.nodes.iter().zip(&f.diluted) {
-                inside[b] |= diluted > INCLUSION_TOL;
-            }
-        }
-        for (count, hit) in included.iter_mut().zip(inside) {
-            *count += u32::from(hit);
+    for item in per_real {
+        let (res, hit_nodes) = item?;
+        for b in hit_nodes {
+            included[b] += 1;
         }
         results.push(res);
     }
@@ -499,8 +543,6 @@ pub fn stope_risk_profile(
             None,
         )
         .map_err(|e| named("layout", k, e))?;
-        let grid = layout.framework.grid.to_block_grid()?;
-        let (n, cell) = (grid.n_blocks(), grid.cell_volume());
         let mut by_level: BTreeMap<i32, (i32, Totals)> = layout
             .by_level
             .iter()
@@ -510,23 +552,35 @@ pub fn stope_risk_profile(
                 (l.level, (0, t))
             })
             .collect();
-        for (i, id) in inputs.ids.iter().enumerate() {
-            let routed = route_scenario_mass(
-                &inputs.fracs[id],
-                real,
-                n,
-                cell,
-                recourse,
-                layout.rules.cutoff_grade,
-                &inputs.econ_params,
-            );
-            let stope = Totals {
-                tonnes: routed.tonnes,
-                metal: routed.metal,
-                milled_tonnes: routed.milled_tonnes,
-                milled_metal: routed.milled_metal,
-                value: inputs.values[i * s..(i + 1) * s].to_vec(),
-            };
+        // Route already-accumulated per-stope scenario tonnes & metal in parallel without
+        // recomputing block fractions or block sums.
+        let cutoff = layout.rules.cutoff_grade;
+        let econ_params = &inputs.econ_params;
+        let stope_totals: Vec<Totals> = (0..inputs.ids.len())
+            .into_par_iter()
+            .map(|i| {
+                let base = i * s;
+                let t_slice = &inputs.tonnes[base..base + s];
+                let m_slice = &inputs.metal[base..base + s];
+                let mut milled_tonnes = vec![0.0; s];
+                let mut milled_metal = vec![0.0; s];
+                for j in 0..s {
+                    let (milled, _) = recourse.route(t_slice[j], m_slice[j], cutoff, econ_params);
+                    if milled {
+                        milled_tonnes[j] = t_slice[j];
+                        milled_metal[j] = m_slice[j];
+                    }
+                }
+                Totals {
+                    tonnes: t_slice.to_vec(),
+                    metal: m_slice.to_vec(),
+                    milled_tonnes,
+                    milled_metal,
+                    value: inputs.values[base..base + s].to_vec(),
+                }
+            })
+            .collect();
+        for (i, (id, stope)) in inputs.ids.iter().zip(stope_totals).enumerate() {
             let level = inputs.levels[i];
             let (count, total) = by_level
                 .entry(level)
@@ -562,8 +616,11 @@ mod tests {
     use super::*;
     use crate::conflict::PillarMode;
     use crate::framework::GridSpec;
-    use crate::reserves::{CvarOptions, select_and_evaluate_cvar};
+    use crate::reserves::{
+        CvarOptions, exact_block_fractions, select_and_evaluate, select_and_evaluate_cvar,
+    };
     use crate::rules::ObjectiveMode;
+    use crate::section_dp::generate_stope_candidates;
     use mineplanning_core::{ColumnValues, Destination, DestinationKind};
 
     const S: usize = 10;

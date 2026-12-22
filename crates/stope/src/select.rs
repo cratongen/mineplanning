@@ -1,7 +1,7 @@
 //! Exact stope selection on the pillar conflict graph with the in-house branch-and-bound
 //! solver, one MIP per connected component.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 use mineplanning_core::MineplanningError;
@@ -80,10 +80,15 @@ pub struct DesignAlternatives {
     pub candidates: Vec<(u32, u32)>,
 }
 
-/// Positions, parents, and conflict sets of a validated [`DesignAlternatives`].
+/// Positions, parents, DFS intervals, and conflict sets of a validated [`DesignAlternatives`].
 pub(crate) struct DesignIndex {
     pub(crate) pos: HashMap<u32, usize>,
     pub(crate) parent: Vec<Option<usize>>,
+    /// Euler-tour DFS entry/exit times (`tin[a] <= tin[b] && tout[b] <= tout[a]` iff `a` is
+    /// an ancestor of `b`, including `a == b`) and 1-based depth (`chain(d).len()`).
+    tin: Vec<u32>,
+    tout: Vec<u32>,
+    depth: Vec<u32>,
     sets: Vec<Vec<usize>>,
     sets_of: Vec<Vec<usize>>,
     pub(crate) of_candidate: HashMap<u32, usize>,
@@ -169,9 +174,43 @@ impl DesignAlternatives {
                 return Err(bad(format!("candidate {m} has two designs")));
             }
         }
+        // Precompute DFS Euler-tour intervals (tin, tout) and 1-based depth for O(1)
+        // ancestor queries without allocating chains.
+        let mut children = vec![Vec::new(); n];
+        for (d, &p) in parent.iter().enumerate() {
+            if let Some(pi) = p {
+                children[pi].push(d);
+            }
+        }
+        let mut tin = vec![0u32; n];
+        let mut tout = vec![0u32; n];
+        let mut depth = vec![0u32; n];
+        let mut timer = 0u32;
+        let mut stack: Vec<(usize, bool, u32)> = Vec::with_capacity(2 * n);
+        for d in 0..n {
+            if parent[d].is_none() {
+                stack.push((d, false, 1));
+                while let Some((u, exiting, dep)) = stack.pop() {
+                    if exiting {
+                        tout[u] = timer;
+                    } else {
+                        timer += 1;
+                        tin[u] = timer;
+                        depth[u] = dep;
+                        stack.push((u, true, dep));
+                        for &ch in children[u].iter().rev() {
+                            stack.push((ch, false, dep + 1));
+                        }
+                    }
+                }
+            }
+        }
         Ok(DesignIndex {
             pos,
             parent,
+            tin,
+            tout,
+            depth,
             sets,
             sets_of,
             of_candidate,
@@ -180,40 +219,58 @@ impl DesignAlternatives {
 }
 
 impl DesignIndex {
+    /// True when `anc` is `desc` or an ancestor of `desc`, in O(1) time.
+    #[inline]
+    fn is_ancestor(&self, anc: usize, desc: usize) -> bool {
+        self.tin[anc] <= self.tin[desc] && self.tout[desc] <= self.tout[anc]
+    }
+
     /// `d` and its ancestors, nearest first.
     pub(crate) fn chain(&self, d: usize) -> Vec<usize> {
-        let mut out = vec![d];
-        while let Some(p) = self.parent[out[out.len() - 1]] {
-            out.push(p);
+        let mut out = Vec::with_capacity(self.depth[d] as usize);
+        let mut cur = Some(d);
+        while let Some(u) = cur {
+            out.push(u);
+            cur = self.parent[u];
         }
         out
     }
 
     /// Designs that conflict with `d` or one of its ancestors, ascending.
     pub(crate) fn banned(&self, d: usize) -> Vec<usize> {
-        let chain = self.chain(d);
-        let mut out: Vec<usize> = chain
-            .iter()
-            .flat_map(|&x| self.sets_of[x].iter().flat_map(|&k| self.sets[k].iter()))
-            .copied()
-            .filter(|y| !chain.contains(y))
-            .collect();
+        let mut out = Vec::new();
+        let mut cur = Some(d);
+        while let Some(x) = cur {
+            for &k in &self.sets_of[x] {
+                for &y in &self.sets[k] {
+                    if !self.is_ancestor(y, d) {
+                        out.push(y);
+                    }
+                }
+            }
+            cur = self.parent[x];
+        }
         out.sort_unstable();
         out.dedup();
         out
     }
 
     /// True when `d` and its ancestors can open beside the `open` designs: no conflict
-    /// set then holds two open designs.
+    /// set then holds two open designs. Zero heap allocations.
+    #[inline]
     fn can_open(&self, d: usize, open: &[bool]) -> bool {
-        let chain = self.chain(d);
-        chain.iter().all(|&x| {
-            self.sets_of[x].iter().all(|&k| {
-                self.sets[k]
-                    .iter()
-                    .all(|&y| y == x || !(open[y] || chain.contains(&y)))
-            })
-        })
+        let mut cur = Some(d);
+        while let Some(x) = cur {
+            for &k in &self.sets_of[x] {
+                for &y in &self.sets[k] {
+                    if y != x && (open[y] || self.is_ancestor(y, d)) {
+                        return false;
+                    }
+                }
+            }
+            cur = self.parent[x];
+        }
+        true
     }
 
     /// Designs in use (those of `candidates` and their ancestors) and the group of each:
@@ -267,12 +324,26 @@ fn validate_costs(costs: &BTreeMap<i32, f64>) -> Result<(), MineplanningError> {
     Ok(())
 }
 
+#[inline]
+fn shares_sorted_u32(a: &[u32], b: &[u32]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    false
+}
+
 fn validate_clique_cover(
     cliques: &[Vec<u32>],
     edges: &[(u32, u32)],
     contains: impl Fn(u32) -> bool,
 ) -> Result<Vec<Vec<u32>>, MineplanningError> {
-    let mut needed: HashSet<(u32, u32)> = HashSet::with_capacity(edges.len());
+    let mut local: HashMap<u32, usize> = HashMap::new();
+    let mut active_edges: Vec<(u32, u32, usize, usize)> = Vec::new();
     for &(a, b) in edges {
         if !(contains(a) && contains(b)) {
             continue;
@@ -282,29 +353,34 @@ fn validate_clique_cover(
                 "conflict edge ({a}, {b}) is a loop or lies in no clique of the cover"
             )));
         }
-        needed.insert((a.min(b), a.max(b)));
+        let next = local.len();
+        let la = *local.entry(a).or_insert(next);
+        let next = local.len();
+        let lb = *local.entry(b).or_insert(next);
+        active_edges.push((a, b, la, lb));
     }
-    let mut filtered = Vec::new();
+    let mut cliques_of: Vec<Vec<u32>> = vec![Vec::new(); local.len()];
+    let mut filtered = Vec::with_capacity(cliques.len());
     for k in cliques {
         let r: Vec<u32> = k.iter().copied().filter(|&id| contains(id)).collect();
         if r.len() >= 2 {
-            for i in 0..r.len() {
-                for j in i + 1..r.len() {
-                    if r[i] != r[j] {
-                        needed.remove(&(r[i].min(r[j]), r[i].max(r[j])));
+            let ci = filtered.len() as u32;
+            for &id in &r {
+                if let Some(&lv) = local.get(&id) {
+                    let list = &mut cliques_of[lv];
+                    if list.last() != Some(&ci) {
+                        list.push(ci);
                     }
                 }
             }
             filtered.push(r);
         }
     }
-    if !needed.is_empty() {
-        for &(a, b) in edges {
-            if contains(a) && contains(b) && needed.contains(&(a.min(b), a.max(b))) {
-                return Err(MineplanningError::InvalidInput(format!(
-                    "conflict edge ({a}, {b}) is a loop or lies in no clique of the cover"
-                )));
-            }
+    for &(a, b, la, lb) in &active_edges {
+        if !shares_sorted_u32(&cliques_of[la], &cliques_of[lb]) {
+            return Err(MineplanningError::InvalidInput(format!(
+                "conflict edge ({a}, {b}) is a loop or lies in no clique of the cover"
+            )));
         }
     }
     Ok(filtered)
@@ -445,7 +521,8 @@ fn build_selection_mip(
 }
 
 /// Greedy conflict-free candidate set by descending `score` (ties by ascending id),
-/// skipping non-positive scores and stope or design conflicts. Returns `(taken, open_designs)`.
+/// skipping non-positive scores and stope or design conflicts, in `O(sum |K|)` time.
+/// Returns `(taken, open_designs)`.
 fn greedy_feasible(
     members: &[u32],
     pos: &HashMap<u32, usize>,
@@ -460,30 +537,40 @@ fn greedy_feasible(
             .total_cmp(&score(a))
             .then(members[a].cmp(&members[b]))
     });
+    let mut cliques_of_cand: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (ci, k) in cliques.iter().enumerate() {
+        for id in k {
+            if let Some(&m) = pos.get(id) {
+                cliques_of_cand[m].push(ci);
+            }
+        }
+    }
+    let mut taken_clique = vec![false; cliques.len()];
     let mut taken = vec![false; n];
     let mut open = vec![false; dx.map_or(0, |x| x.parent.len())];
     for m in order {
         if !(score(m) > 0.0) {
             continue;
         }
-        let id = members[m];
-        let clash = cliques
-            .iter()
-            .any(|k| k.contains(&id) && k.iter().any(|o| *o != id && taken[pos[o]]));
-        if clash {
+        if cliques_of_cand[m].iter().any(|&ci| taken_clique[ci]) {
             continue;
         }
         if let Some(dx) = dx
-            && let Some(&d) = dx.of_candidate.get(&id)
+            && let Some(&d) = dx.of_candidate.get(&members[m])
         {
             if !dx.can_open(d, &open) {
                 continue;
             }
-            for a in dx.chain(d) {
+            let mut cur = Some(d);
+            while let Some(a) = cur {
                 open[a] = true;
+                cur = dx.parent[a];
             }
         }
         taken[m] = true;
+        for &ci in &cliques_of_cand[m] {
+            taken_clique[ci] = true;
+        }
     }
     (taken, open)
 }
@@ -622,17 +709,32 @@ pub fn solve_selection(
         comp_cliques[member_of[&r[0]]].push(r);
     }
 
-    // Step 3: one MIP per component.
-    let results: Vec<Result<ComponentSolution, MineplanningError>> = comps
+    // Step 3: one MIP per component, dispatched largest-first for multi-core balance and
+    // reassembled in deterministic component order.
+    let mut comp_order: Vec<usize> = (0..comps.len()).collect();
+    comp_order.sort_unstable_by(|&a, &b| comps[b].len().cmp(&comps[a].len()).then(a.cmp(&b)));
+    let mut keyed_results: Vec<(usize, Result<ComponentSolution, MineplanningError>)> = comp_order
         .par_iter()
-        .zip(comp_cliques.par_iter())
-        .zip(comp_designs.par_iter())
-        .map(|((members, cliques), designs)| {
+        .map(|&ci| {
             let mut s = *settings;
             s.time_limit_s = (settings.time_limit_s - clock.elapsed().as_secs_f64()).max(1e-3);
-            solve_component(p, &index, dx.as_ref(), members, cliques, designs, &s)
+            (
+                ci,
+                solve_component(
+                    p,
+                    &index,
+                    dx.as_ref(),
+                    &comps[ci],
+                    &comp_cliques[ci],
+                    &comp_designs[ci],
+                    &s,
+                ),
+            )
         })
         .collect();
+    keyed_results.sort_unstable_by_key(|&(ci, _)| ci);
+    let results: Vec<Result<ComponentSolution, MineplanningError>> =
+        keyed_results.into_iter().map(|(_, r)| r).collect();
 
     let mut selected = Vec::new();
     let mut opened = Vec::new();
@@ -770,15 +872,16 @@ fn solve_component(
     if let Some(dx) = dx {
         // Deepest designs first, so a design counts the net gain of the children it keeps;
         // a design that does not pay closes with its descendants and their candidates.
+        let member_design: Vec<Option<usize>> = members.iter().map(|&id| design(id)).collect();
         let mut by_depth: Vec<usize> = designs.to_vec();
-        by_depth.sort_by_key(|&d| std::cmp::Reverse(dx.chain(d).len()));
-        let mut net: HashMap<usize, f64> = HashMap::new();
+        by_depth.sort_by_key(|&d| std::cmp::Reverse(dx.depth[d]));
+        let mut net: HashMap<usize, f64> = HashMap::with_capacity(designs.len());
         for &d in &by_depth {
             if !open[d] {
                 continue;
             }
             let direct: f64 = (0..members.len())
-                .filter(|&m| taken[m] && design(members[m]) == Some(d))
+                .filter(|&m| taken[m] && member_design[m] == Some(d))
                 .map(|m| value(members[m]))
                 .sum();
             let children: f64 = designs
@@ -791,12 +894,12 @@ fn solve_component(
                 net.insert(d, gain - design_cost(d));
             } else {
                 for m in 0..members.len() {
-                    if design(members[m]).is_some_and(|q| dx.chain(q).contains(&d)) {
+                    if member_design[m].is_some_and(|q| dx.is_ancestor(d, q)) {
                         taken[m] = false;
                     }
                 }
                 for &c in designs {
-                    if dx.chain(c).contains(&d) {
+                    if dx.is_ancestor(d, c) {
                         open[c] = false;
                     }
                 }
@@ -1022,9 +1125,88 @@ pub fn solve_cvar_selection(
         )));
     }
     let prep = prepare_cvar(p)?;
+    solve_cvar_prepared(p, &prep, lambda_ev, alpha, min_cvar, method, settings, None)
+}
+
+/// Sparse representation of a CVaR risk-envelope weight vector `q`: `(scenario_idx, weight)`
+/// pairs with `weight > 0`, sorted by ascending `scenario_idx`.
+type SparseCut = Vec<(usize, f64)>;
+
+#[allow(clippy::too_many_arguments)]
+fn solve_cvar_prepared(
+    p: &CvarProblem<'_>,
+    prep: &CvarPrepared,
+    lambda_ev: f64,
+    alpha: f64,
+    min_cvar: Option<f64>,
+    method: CvarMethod,
+    settings: &MipSettings,
+    mut shared_cuts: Option<&mut Vec<SparseCut>>,
+) -> Result<Option<CvarSelection>, MineplanningError> {
     let clock = Instant::now();
     let (n, s) = (p.ids.len(), p.n_scenarios);
     let sf = s as f64;
+    let tail = lambda_ev < 1.0 || min_cvar.is_some();
+
+    // Pure expected value with no CVaR floor decomposes across conflict components via
+    // solve_selection (exact component-wise parallelism + non-positive pruning).
+    if !tail {
+        let mean_unscaled: Vec<f64> = (0..n)
+            .map(|m| p.values[m * s..(m + 1) * s].iter().sum::<f64>() / sf)
+            .collect();
+        let active_edges: Vec<(u32, u32)> = p
+            .edges
+            .iter()
+            .copied()
+            .filter(|(a, b)| prep.index.contains_key(a) && prep.index.contains_key(b))
+            .collect();
+        let selection = solve_selection(
+            &SelectionProblem {
+                ids: p.ids,
+                values: &mean_unscaled,
+                levels: p.levels,
+                edges: &active_edges,
+                cliques: &prep.cliques,
+                level_opening_costs: p.level_opening_costs,
+                designs: p.designs,
+            },
+            settings,
+        )?;
+        let fixed_levels: f64 = selection
+            .opened_levels
+            .iter()
+            .map(|l| p.level_opening_costs[l])
+            .sum();
+        let fixed_designs: f64 = match (&prep.dx, p.designs) {
+            (Some(dx), Some(d)) => selection
+                .selected_designs
+                .iter()
+                .map(|id| d.costs[dx.pos[id]])
+                .sum(),
+            _ => 0.0,
+        };
+        let fixed = fixed_levels + fixed_designs;
+        let mut scenario_values = vec![0.0; s];
+        for id in &selection.selected_ids {
+            let m = prep.index[id];
+            let row = &p.values[m * s..(m + 1) * s];
+            for k in 0..s {
+                scenario_values[k] += row[k];
+            }
+        }
+        for x in &mut scenario_values {
+            *x -= fixed;
+        }
+        let expected_value = scenario_values.iter().sum::<f64>() / sf;
+        let cvar = lower_tail_cvar(&scenario_values, alpha)?;
+        return Ok(Some(CvarSelection {
+            selection,
+            expected_value,
+            cvar,
+            scenario_values,
+        }));
+    }
+
     // The MIP works in units of the largest value magnitude, so scenario coefficients sit
     // near the unit entries of eta and u; reports are scaled back.
     let unit = p
@@ -1034,60 +1216,172 @@ pub fn solve_cvar_selection(
         .chain(p.designs.iter().flat_map(|d| &d.costs))
         .fold(0.0_f64, |a, &b| a.max(b.abs()));
     let unit = if unit > 0.0 { unit } else { 1.0 };
-    let v = |m: usize, k: usize| p.values[m * s + k] / unit;
-    let cost_of = |l: &i32| p.level_opening_costs[l] / unit;
-    let mean: Vec<f64> = (0..n)
-        .map(|m| (0..s).map(|k| v(m, k)).sum::<f64>() / sf)
+
+    // Full-problem mean (for loser scoring over all candidates).
+    let full_mean: Vec<f64> = (0..n)
+        .map(|m| p.values[m * s..(m + 1) * s].iter().sum::<f64>() / (unit * sf))
         .collect();
+
+    // Candidates whose value is <= 0 in every scenario never improve EV or CVaR and only
+    // add conflicts or fixed costs, so fixing z_m = 0 is strictly dominating.
+    let kept_orig: Vec<usize> = (0..n)
+        .filter(|&m| p.values[m * s..(m + 1) * s].iter().any(|&val| val > 0.0))
+        .collect();
+    if kept_orig.is_empty() {
+        if min_cvar.is_some_and(|e| e > 0.0) {
+            return Ok(None);
+        }
+        let mut levels: Vec<i32> = p.levels.to_vec();
+        levels.sort_unstable();
+        levels.dedup();
+        let mut ids_sorted = p.ids.to_vec();
+        ids_sorted.sort_unstable();
+        let report = mip_report_from_gap(
+            MipStatus::Optimal,
+            Some(0.0),
+            0.0,
+            0,
+            0,
+            0,
+            clock.elapsed().as_secs_f64(),
+        );
+        let lost = compute_losers(p.ids, &prep.index, p.edges, &[], |m| full_mean[m]);
+        return Ok(Some(CvarSelection {
+            selection: Selection {
+                selected_ids: Vec::new(),
+                opened_levels: Vec::new(),
+                selected_designs: Vec::new(),
+                report,
+                components: vec![ComponentReport {
+                    candidate_ids: ids_sorted,
+                    levels,
+                    report,
+                }],
+                lost,
+            },
+            expected_value: 0.0,
+            cvar: 0.0,
+            scenario_values: vec![0.0; s],
+        }));
+    }
+
+    let nk = kept_orig.len();
+    let kept_ids: Vec<u32> = kept_orig.iter().map(|&m| p.ids[m]).collect();
+    let kept_levels: Vec<i32> = kept_orig.iter().map(|&m| p.levels[m]).collect();
+    let kept_pos: HashMap<u32, usize> = kept_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (id, i))
+        .collect();
+    let kept_cliques: Vec<Vec<u32>> = if nk == n {
+        prep.cliques.clone()
+    } else {
+        prep.cliques
+            .iter()
+            .filter_map(|k| {
+                let r: Vec<u32> = k
+                    .iter()
+                    .copied()
+                    .filter(|id| kept_pos.contains_key(id))
+                    .collect();
+                (r.len() >= 2).then_some(r)
+            })
+            .collect()
+    };
+    let kept_costed: Vec<i32> = if nk == n {
+        prep.costed.clone()
+    } else {
+        let mut c: Vec<i32> = kept_levels
+            .iter()
+            .copied()
+            .filter(|l| p.level_opening_costs.contains_key(l))
+            .collect();
+        c.sort_unstable();
+        c.dedup();
+        c
+    };
+    let kept_designs: Vec<usize> = if nk == n {
+        prep.designs.clone()
+    } else if let (Some(dx), Some(d)) = (&prep.dx, p.designs) {
+        let (active, _) = dx.in_use(kept_ids.iter().copied());
+        let mut ds: Vec<usize> = (0..active.len()).filter(|&i| active[i]).collect();
+        ds.sort_by_key(|&i| d.ids[i]);
+        ds
+    } else {
+        Vec::new()
+    };
+
+    // Precompute scaled scenario values in contiguous candidate-major layout (nk * s).
+    let mut scaled_vals = Vec::with_capacity(nk * s);
+    let mut mean = Vec::with_capacity(nk);
+    for &orig_m in &kept_orig {
+        let row = &p.values[orig_m * s..(orig_m + 1) * s];
+        let mut sum = 0.0;
+        for &val in row {
+            let sv = val / unit;
+            scaled_vals.push(sv);
+            sum += sv;
+        }
+        mean.push(sum / sf);
+    }
+    let cost_of = |l: &i32| p.level_opening_costs[l] / unit;
     let design_cost = |d: &usize| p.designs.map_or(0.0, |x| x.costs[*d]) / unit;
-    let cost_total = prep.costed.iter().map(cost_of).sum::<f64>()
-        + prep.designs.iter().map(design_cost).sum::<f64>();
+    let cost_total = kept_costed.iter().map(cost_of).sum::<f64>()
+        + kept_designs.iter().map(design_cost).sum::<f64>();
 
     let SelectionMip { mut mip, z, y, yd } = build_selection_mip(
-        p.ids,
-        &prep.index,
-        |m| p.levels[m],
+        &kept_ids,
+        &kept_pos,
+        |m| kept_levels[m],
         |m| lambda_ev * mean[m],
-        &prep.costed,
+        &kept_costed,
         |l| -lambda_ev * cost_of(&l),
-        &prep.cliques,
+        &kept_cliques,
         prep.dx.as_ref(),
-        &prep.designs,
+        &kept_designs,
         |d| -lambda_ev * design_cost(&d),
     )?;
     // Greedy start by expected value, skipping stope and design conflicts; the tail columns
     // take their exact values.
     let (taken, start_designs) = greedy_feasible(
-        p.ids,
-        &prep.index,
+        &kept_ids,
+        &kept_pos,
         |m| mean[m],
-        &prep.cliques,
+        &kept_cliques,
         prep.dx.as_ref(),
     );
+    // Hoist fixed level + design costs outside the 0..s loop and accumulate contiguous rows.
     let net = |taken: &[bool], yv: &dyn Fn(i32) -> bool, dv: &dyn Fn(usize) -> bool| -> Vec<f64> {
-        (0..s)
-            .map(|k| {
-                let gain: f64 = (0..n).filter(|&m| taken[m]).map(|m| v(m, k)).sum();
-                let levels: f64 = prep.costed.iter().filter(|&&l| yv(l)).map(cost_of).sum();
-                let designs: f64 = prep
-                    .designs
-                    .iter()
-                    .filter(|&&d| dv(d))
-                    .map(design_cost)
-                    .sum();
-                gain - (levels + designs)
-            })
-            .collect()
+        let levels_cost: f64 = kept_costed.iter().filter(|&&l| yv(l)).map(cost_of).sum();
+        let designs_cost: f64 = kept_designs
+            .iter()
+            .filter(|&&d| dv(d))
+            .map(design_cost)
+            .sum();
+        let fixed = levels_cost + designs_cost;
+        let mut out = vec![0.0; s];
+        for m in 0..nk {
+            if taken[m] {
+                let row = &scaled_vals[m * s..(m + 1) * s];
+                for k in 0..s {
+                    out[k] += row[k];
+                }
+            }
+        }
+        for x in &mut out {
+            *x -= fixed;
+        }
+        out
     };
     let start_open: BTreeSet<i32> = y
         .keys()
         .copied()
-        .filter(|&l| (0..n).any(|m| taken[m] && p.levels[m] == l))
+        .filter(|&l| (0..nk).any(|m| taken[m] && kept_levels[m] == l))
         .collect();
     let start_vals = net(&taken, &|l| start_open.contains(&l), &|d| start_designs[d]);
     let start = |cols: usize| -> Vec<f64> {
         let mut x = vec![0.0; cols];
-        for m in 0..n {
+        for m in 0..nk {
             if taken[m] {
                 x[z[m]] = 1.0;
             }
@@ -1095,7 +1389,7 @@ pub fn solve_cvar_selection(
         for l in &start_open {
             x[y[l]] = 1.0;
         }
-        for &d in &prep.designs {
+        for &d in &kept_designs {
             if start_designs[d] {
                 x[yd[d]] = 1.0;
             }
@@ -1106,61 +1400,78 @@ pub fn solve_cvar_selection(
     // eta is the value at risk; any optimal eta lies between the smallest and largest
     // scenario value a selection can reach, so this box never cuts an optimum. The CVaR
     // lies in the same box.
-    let tail = lambda_ev < 1.0 || min_cvar.is_some();
-    let (mut eta_lo, mut eta_hi) = (0.0_f64, 0.0_f64);
-    if tail {
-        eta_lo = f64::INFINITY;
-        eta_hi = f64::NEG_INFINITY;
+    let mut neg_sum = vec![0.0; s];
+    let mut pos_sum = vec![0.0; s];
+    for m in 0..nk {
+        let row = &scaled_vals[m * s..(m + 1) * s];
         for k in 0..s {
-            let neg: f64 = (0..n).map(|m| v(m, k).min(0.0)).sum();
-            let pos: f64 = (0..n).map(|m| v(m, k).max(0.0)).sum();
-            eta_lo = eta_lo.min(neg - cost_total);
-            eta_hi = eta_hi.max(pos);
+            if row[k] < 0.0 {
+                neg_sum[k] += row[k];
+            } else {
+                pos_sum[k] += row[k];
+            }
         }
+    }
+    let mut eta_lo = f64::INFINITY;
+    let mut eta_hi = f64::NEG_INFINITY;
+    for k in 0..s {
+        eta_lo = eta_lo.min(neg_sum[k] - cost_total);
+        eta_hi = eta_hi.max(pos_sum[k]);
     }
     let w = 1.0 / (alpha * sf);
     let mut scaled = *settings;
     scaled.abs_gap = settings.abs_gap / unit;
 
-    let (mut report, best_x) = match (method, tail) {
-        (CvarMethod::Benders, true) => {
+    let (mut report, best_x) = match method {
+        CvarMethod::Benders => {
             let floor = min_cvar.map_or(eta_lo, |e| eta_lo.max(e / unit));
             if floor > eta_hi {
                 return Ok(None);
             }
             let need = min_cvar.map(|e| e / unit);
             let theta = mip.add_col(1.0 - lambda_ev, floor, eta_hi, false)?;
-            // Tail weights at scenario values, as lower_tail_cvar counts them: 1 / (alpha S)
-            // on the worst floor(alpha S), the remainder on the next, ties by index. They lie
-            // in the CVaR risk envelope, so sum_s q_s V_s(z) >= CVaR(V(z)) for every z, with
-            // equality at the values they came from: each cut supports the concave CVaR.
-            let weights = |vals: &[f64]| -> Vec<f64> {
+            // Sparse tail weights at scenario values, as lower_tail_cvar counts them:
+            // 1 / (alpha S) on the worst floor(alpha S), the remainder on the next, ties by
+            // index, stored sorted by scenario index k with only positive weights.
+            let weights = |vals: &[f64]| -> SparseCut {
                 let mut order: Vec<usize> = (0..s).collect();
                 order.sort_by(|&a, &b| vals[a].total_cmp(&vals[b]).then(a.cmp(&b)));
                 let k = alpha * sf;
                 let j = (k.floor() as usize).min(s - 1);
-                let mut q = vec![0.0; s];
+                let mut nz = Vec::with_capacity(j + 1);
+                let inv_k = 1.0 / k;
                 for &i in &order[..j] {
-                    q[i] = 1.0 / k;
+                    nz.push((i, inv_k));
                 }
-                q[order[j]] = (k - j as f64) / k;
-                q
+                let rem = (k - j as f64) / k;
+                if rem > 0.0 {
+                    nz.push((order[j], rem));
+                }
+                nz.sort_unstable_by_key(|&(idx, _)| idx);
+                nz
             };
-            let cut_row = |q: &[f64]| -> Vec<(usize, f64)> {
-                let mut row = vec![(theta, 1.0)];
-                for m in 0..n {
-                    let c: f64 = (0..s).map(|k| q[k] * v(m, k)).sum();
+            // Sparse cut_row: iterates only over nonzero entries of q (~10x fewer FLOPs for
+            // alpha = 0.1).
+            let cut_row = |nz: &[(usize, f64)]| -> Vec<(usize, f64)> {
+                let mut row = Vec::with_capacity(1 + nk + y.len() + kept_designs.len());
+                row.push((theta, 1.0));
+                for m in 0..nk {
+                    let v_row = &scaled_vals[m * s..(m + 1) * s];
+                    let mut c = 0.0;
+                    for &(k, qk) in nz {
+                        c += qk * v_row[k];
+                    }
                     if c != 0.0 {
                         row.push((z[m], -c));
                     }
                 }
-                let qs: f64 = q.iter().sum();
+                let qs: f64 = nz.iter().map(|&(_, qk)| qk).sum();
                 row.extend(y.iter().map(|(l, &yl)| (yl, qs * cost_of(l))));
-                row.extend(prep.designs.iter().map(|d| (yd[*d], qs * design_cost(d))));
+                row.extend(kept_designs.iter().map(|d| (yd[*d], qs * design_cost(d))));
                 row
             };
             let eval = |xs: &[f64]| -> Result<(Vec<f64>, f64, f64), MineplanningError> {
-                let chosen: Vec<bool> = (0..n).map(|m| xs[z[m]] > 0.5).collect();
+                let chosen: Vec<bool> = (0..nk).map(|m| xs[z[m]] > 0.5).collect();
                 let vals = net(&chosen, &|l| xs[y[&l]] > 0.5, &|d| xs[yd[d]] > 0.5);
                 let cv = lower_tail_cvar(&vals, alpha)?;
                 let ev = vals.iter().sum::<f64>() / sf;
@@ -1169,11 +1480,24 @@ pub fn solve_cvar_selection(
             // Cut violations and the CVaR floor are judged at this tolerance in units of
             // the largest value magnitude.
             const TOL: f64 = 1e-9;
-            let mut cuts: Vec<Vec<f64>> = vec![vec![1.0 / sf; s], weights(&start_vals)];
-            cuts.dedup();
-            for q in &cuts {
-                mip.add_row(f64::NEG_INFINITY, 0.0, &cut_row(q))?;
+            let uniform_cut: SparseCut = (0..s).map(|k| (k, 1.0 / sf)).collect();
+            let mut cuts: Vec<SparseCut> = vec![uniform_cut, weights(&start_vals)];
+            if let Some(ref pool) = shared_cuts {
+                for q in pool.iter() {
+                    if !cuts.contains(q) {
+                        cuts.push(q.clone());
+                    }
+                }
             }
+            // Deduplicate initial cuts while preserving insertion order.
+            let mut unique_cuts: Vec<SparseCut> = Vec::with_capacity(cuts.len());
+            for q in cuts {
+                if !unique_cuts.contains(&q) {
+                    mip.add_row(f64::NEG_INFINITY, 0.0, &cut_row(&q))?;
+                    unique_cuts.push(q);
+                }
+            }
+            let mut cuts = unique_cuts;
             let mut x0 = start(mip.num_cols());
             let (_, cv0, obj0) = eval(&x0)?;
             x0[theta] = cv0.clamp(floor, eta_hi);
@@ -1249,7 +1573,19 @@ pub fn solve_cvar_selection(
                     break;
                 }
                 mip.add_row(f64::NEG_INFINITY, 0.0, &cut_row(&q))?;
+                if let Some(ref mut pool) = shared_cuts
+                    && !pool.contains(&q)
+                {
+                    pool.push(q.clone());
+                }
                 cuts.push(q);
+            }
+            if let Some(ref mut pool) = shared_cuts {
+                for q in &cuts {
+                    if !pool.contains(q) {
+                        pool.push(q.clone());
+                    }
+                }
             }
             let inc = best.as_ref().map(|b| b.0);
             let bound = if status == MipStatus::Infeasible {
@@ -1260,43 +1596,42 @@ pub fn solve_cvar_selection(
             let report = mip_report_from_gap(status, inc, bound, nodes, failed, iters, 0.0);
             (report, best.map(|b| b.1))
         }
-        _ => {
-            let mut eta_col = None;
-            let mut u_cols = Vec::new();
-            if tail {
-                let eta = mip.add_col(1.0 - lambda_ev, eta_lo, eta_hi, false)?;
-                for k in 0..s {
-                    let u = mip.add_col(-(1.0 - lambda_ev) * w, 0.0, eta_hi - eta_lo, false)?;
-                    let mut row: Vec<(usize, f64)> = (0..n)
-                        .filter(|&m| v(m, k) != 0.0)
-                        .map(|m| (z[m], v(m, k)))
-                        .collect();
-                    row.extend(y.iter().map(|(l, &yl)| (yl, -cost_of(l))));
-                    row.extend(prep.designs.iter().map(|d| (yd[*d], -design_cost(d))));
-                    row.push((eta, -1.0));
-                    row.push((u, 1.0));
-                    mip.add_row(0.0, f64::INFINITY, &row)?;
-                    u_cols.push(u);
+        CvarMethod::Coupled => {
+            let eta = mip.add_col(1.0 - lambda_ev, eta_lo, eta_hi, false)?;
+            let mut u_cols = Vec::with_capacity(s);
+            let mut row = Vec::with_capacity(nk + y.len() + kept_designs.len() + 2);
+            for k in 0..s {
+                let u = mip.add_col(-(1.0 - lambda_ev) * w, 0.0, eta_hi - eta_lo, false)?;
+                row.clear();
+                for m in 0..nk {
+                    let sv = scaled_vals[m * s + k];
+                    if sv != 0.0 {
+                        row.push((z[m], sv));
+                    }
                 }
-                if let Some(e) = min_cvar {
-                    let mut row = vec![(eta, 1.0)];
-                    row.extend(u_cols.iter().map(|&u| (u, -w)));
-                    mip.add_row(e / unit, f64::INFINITY, &row)?;
-                }
-                eta_col = Some(eta);
+                row.extend(y.iter().map(|(l, &yl)| (yl, -cost_of(l))));
+                row.extend(kept_designs.iter().map(|d| (yd[*d], -design_cost(d))));
+                row.push((eta, -1.0));
+                row.push((u, 1.0));
+                mip.add_row(0.0, f64::INFINITY, &row)?;
+                u_cols.push(u);
+            }
+            if let Some(e) = min_cvar {
+                let mut erow = Vec::with_capacity(1 + u_cols.len());
+                erow.push((eta, 1.0));
+                erow.extend(u_cols.iter().map(|&u| (u, -w)));
+                mip.add_row(e / unit, f64::INFINITY, &erow)?;
             }
             let mut x = start(mip.num_cols());
-            if let Some(eta) = eta_col {
-                let var = {
-                    let mut sorted = start_vals.clone();
-                    sorted.sort_by(f64::total_cmp);
-                    let j = ((alpha * sf).floor() as usize).min(s - 1);
-                    sorted[j]
-                };
-                x[eta] = var.clamp(eta_lo, eta_hi);
-                for k in 0..s {
-                    x[u_cols[k]] = (x[eta] - start_vals[k]).max(0.0);
-                }
+            let var = {
+                let mut sorted = start_vals.clone();
+                sorted.sort_by(f64::total_cmp);
+                let j = ((alpha * sf).floor() as usize).min(s - 1);
+                sorted[j]
+            };
+            x[eta] = var.clamp(eta_lo, eta_hi);
+            for k in 0..s {
+                x[u_cols[k]] = (x[eta] - start_vals[k]).max(0.0);
             }
             let sol = BranchAndBoundSolver::new(scaled).solve_with_start(&mip, Some(&x))?;
             (sol.report, sol.x)
@@ -1316,7 +1651,7 @@ pub fn solve_cvar_selection(
         (None, _) if min_cvar.is_some() => return Ok(None),
         (None, _) => start(mip.num_cols()),
     };
-    let chosen: Vec<bool> = (0..n).map(|m| xs[z[m]] > 0.5).collect();
+    let chosen: Vec<bool> = (0..nk).map(|m| xs[z[m]] > 0.5).collect();
     let opened_levels: Vec<i32> = y
         .iter()
         .filter(|&(_, &yl)| xs[yl] > 0.5)
@@ -1330,8 +1665,7 @@ pub fn solve_cvar_selection(
     .into_iter()
     .map(|x| x * unit)
     .collect();
-    let mut selected_designs: Vec<u32> = prep
-        .designs
+    let mut selected_designs: Vec<u32> = kept_designs
         .iter()
         .filter(|&&d| xs[yd[d]] > 0.5)
         .map(|&d| p.designs.expect("designs in use").ids[d])
@@ -1359,9 +1693,12 @@ pub fn solve_cvar_selection(
         };
     }
 
-    let mut selected_ids: Vec<u32> = (0..n).filter(|&m| chosen[m]).map(|m| p.ids[m]).collect();
+    let mut selected_ids: Vec<u32> = (0..nk)
+        .filter(|&m| chosen[m])
+        .map(|m| kept_ids[m])
+        .collect();
     selected_ids.sort_unstable();
-    let lost = compute_losers(p.ids, &prep.index, p.edges, &selected_ids, |m| mean[m]);
+    let lost = compute_losers(p.ids, &prep.index, p.edges, &selected_ids, |m| full_mean[m]);
     let mut levels: Vec<i32> = p.levels.to_vec();
     levels.sort_unstable();
     levels.dedup();
@@ -1409,13 +1746,31 @@ pub fn cvar_frontier(
             "max_points must be in [1, {MAX_FRONTIER_POINTS}]; got {max_points}"
         )));
     }
-    let solve =
-        |lambda: f64, eps: Option<f64>| -> Result<Option<CvarSelection>, MineplanningError> {
-            solve_cvar_selection(p, lambda, alpha, eps, method, settings)
-        };
+    settings.validate()?;
+    validate_alpha(alpha)?;
+    let prep = prepare_cvar(p)?;
     let no_point = || MineplanningError::InvalidInput("set packing is always feasible".into());
-    let first = solve(1.0, None)?.ok_or_else(no_point)?;
-    let best_tail = solve(0.0, None)?.ok_or_else(no_point)?;
+    // Solve the EV-maximizing endpoint (component-decomposed) and the CVaR-maximizing
+    // endpoint in parallel, harvesting universally valid Benders CVaR cuts from best_tail.
+    let (first_res, (best_tail_res, mut shared_cuts)) = rayon::join(
+        || solve_cvar_prepared(p, &prep, 1.0, alpha, None, method, settings, None),
+        || {
+            let mut cuts = Vec::new();
+            let res = solve_cvar_prepared(
+                p,
+                &prep,
+                0.0,
+                alpha,
+                None,
+                method,
+                settings,
+                (method == CvarMethod::Benders).then_some(&mut cuts),
+            );
+            (res, cuts)
+        },
+    );
+    let first = first_res?.ok_or_else(no_point)?;
+    let best_tail = best_tail_res?.ok_or_else(no_point)?;
     let delta = best_tail.cvar - first.cvar;
     let scale = 1e-9 * (1.0 + best_tail.cvar.abs().max(first.cvar.abs()));
     let mut points = vec![first];
@@ -1426,7 +1781,16 @@ pub fn cvar_frontier(
                 break;
             }
             let eps = (last + 1e-3 * delta).min(best_tail.cvar);
-            match solve(1.0, Some(eps))? {
+            match solve_cvar_prepared(
+                p,
+                &prep,
+                1.0,
+                alpha,
+                Some(eps),
+                method,
+                settings,
+                (method == CvarMethod::Benders).then_some(&mut shared_cuts),
+            )? {
                 Some(q) if q.cvar > last + scale => points.push(q),
                 _ => break,
             }

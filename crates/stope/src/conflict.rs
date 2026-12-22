@@ -13,7 +13,7 @@ use crate::select::DesignAlternatives;
 use crate::solid::{
     LatticeBox, Parallelepiped, aabb_distance, frame_of, interiors_overlap, lattice_distance,
     lattice_jacobian, parallelepiped_distance, parallelepiped_penetration, stope_envelope,
-    to_world,
+    to_world_from_jac,
 };
 
 /// How touching stopes are treated.
@@ -215,18 +215,91 @@ struct Envelope {
     lattice: ([f64; 3], [f64; 3]),
 }
 
-fn envelope(
+/// Precomputed frame `(origin, jacobian)` table indexed directly without hashing.
+enum FrameJacobians {
+    Planar {
+        origin: [f64; 3],
+        jac: [[f64; 3]; 3],
+    },
+    ModelDerived {
+        v_count: u32,
+        frames: Vec<Option<([f64; 3], [[f64; 3]; 3])>>,
+    },
+}
+
+impl FrameJacobians {
+    fn build(framework: &StopeFramework) -> Result<Self, MineplanningError> {
+        match framework.kind {
+            FrameworkKind::Planar { .. } => {
+                let (origin, jac) = lattice_jacobian(framework, 0, 0)?;
+                Ok(Self::Planar { origin, jac })
+            }
+            FrameworkKind::ModelDerived { .. } => {
+                let nu = framework.u_count as usize;
+                let nv = framework.v_count as usize;
+                let frames: Vec<Option<([f64; 3], [[f64; 3]; 3])>> = (0..nu * nv)
+                    .into_par_iter()
+                    .map(|idx| {
+                        let i_u = (idx / nv) as u32;
+                        let i_v = (idx % nv) as u32;
+                        lattice_jacobian(framework, i_u, i_v).ok()
+                    })
+                    .collect();
+                Ok(Self::ModelDerived {
+                    v_count: framework.v_count,
+                    frames,
+                })
+            }
+        }
+    }
+
+    #[inline]
+    fn get_checked(
+        &self,
+        i_u: u32,
+        i_v: u32,
+    ) -> Result<([f64; 3], &[[f64; 3]; 3]), MineplanningError> {
+        match self {
+            Self::Planar { origin, jac } => Ok((*origin, jac)),
+            Self::ModelDerived { v_count, frames } => {
+                let idx = (i_u as usize) * (*v_count as usize) + (i_v as usize);
+                match frames.get(idx).and_then(|o| o.as_ref()) {
+                    Some((o, j)) => Ok((*o, j)),
+                    None => Err(MineplanningError::InvalidInput(format!(
+                        "section ({i_u}, {i_v}) has a vertical normal; its lattice has no world map"
+                    ))),
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn jac_of(&self, frame: (u32, u32)) -> &[[f64; 3]; 3] {
+        match self {
+            Self::Planar { jac, .. } => jac,
+            Self::ModelDerived { v_count, frames } => {
+                let idx = (frame.0 as usize) * (*v_count as usize) + (frame.1 as usize);
+                &frames[idx].as_ref().expect("validated frame").1
+            }
+        }
+    }
+}
+
+fn envelope_with_jacs(
     framework: &StopeFramework,
+    jacs: &FrameJacobians,
     rules: &StopeRules,
     c: &StopeCandidate,
 ) -> Result<Envelope, MineplanningError> {
-    let mut pieces = Vec::new();
+    let boxes = stope_envelope(framework, rules, c)?;
+    let mut pieces = Vec::with_capacity(boxes.len());
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut llo = [f64::INFINITY; 3];
     let mut lhi = [f64::NEG_INFINITY; 3];
-    for b in stope_envelope(framework, rules, c)? {
-        let world = to_world(framework, &b)?;
+    for b in boxes {
+        let (o, j) = jacs.get_checked(b.i_u, b.i_v)?;
+        let world = to_world_from_jac(o, j, &b);
         let aabb = world.aabb();
         for k in 0..3 {
             lo[k] = lo[k].min(aabb.0[k]);
@@ -251,10 +324,12 @@ fn envelope(
 }
 
 /// Largest per-axis separation of two lattice boxes; `<= 0` when the closed boxes meet.
+#[inline]
 fn lattice_gap(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> f64 {
-    (0..3)
-        .map(|k| (a.0[k] - b.1[k]).max(b.0[k] - a.1[k]))
-        .fold(f64::NEG_INFINITY, f64::max)
+    let gx = (a.0[0] - b.1[0]).max(b.0[0] - a.1[0]);
+    let gy = (a.0[1] - b.1[1]).max(b.0[1] - a.1[1]);
+    let gz = (a.0[2] - b.1[2]).max(b.0[2] - a.1[2]);
+    gx.max(gy).max(gz)
 }
 
 /// Classifies two envelopes against `width` and tolerance `eps`. With `Some(jac)` both
@@ -262,7 +337,7 @@ fn lattice_gap(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> f64 {
 /// pairs in a model-derived framework use lattice touch/overlap plus world overlap). With
 /// `None` the envelopes belong to different frameworks and are judged in world space.
 fn classify(
-    jac: Option<&HashMap<(u32, u32), [[f64; 3]; 3]>>,
+    jac: Option<&FrameJacobians>,
     a: &Envelope,
     b: &Envelope,
     width: f64,
@@ -293,7 +368,7 @@ fn classify(
                     if interiors_overlap(&pa.lbox, &pb.lbox, eps) {
                         return Relation::Overlap;
                     }
-                    lattice_distance(&jac[&pa.frame], &pa.lbox, &pb.lbox)
+                    lattice_distance(jac.jac_of(pa.frame), &pa.lbox, &pb.lbox)
                 }
                 Some(_) => {
                     // Separate in the lattice but meeting in world space: the frame turn made
@@ -332,7 +407,9 @@ fn envelope_eps<'a>(envs: impl IntoIterator<Item = &'a Envelope>) -> f64 {
     1e-9 * extent
 }
 
-/// Parallel x-axis sweep-and-prune over items sorted by `env_of(item).aabb.0[0]`.
+/// Parallel best-axis sweep-and-prune broad-phase over `items`, picking the coordinate
+/// axis (`0`, `1`, or `2`) with the highest spread-to-width ratio so North-South veins
+/// (`strike_deg ~= 0`) never degrade to O(N^2).
 fn sweep_aabb_pairs<T: Sync, R: Send>(
     items: &[T],
     env_of: impl Fn(&T) -> &Envelope + Sync,
@@ -341,15 +418,63 @@ fn sweep_aabb_pairs<T: Sync, R: Send>(
     width_of: impl Fn(&T, &T) -> Option<f64> + Sync,
     on_pair: impl Fn(usize, usize, f64) -> Option<R> + Sync,
 ) -> Vec<R> {
-    (0..items.len())
+    let n = items.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut min_lo = [f64::INFINITY; 3];
+    let mut max_hi = [f64::NEG_INFINITY; 3];
+    let mut sum_len = [0.0; 3];
+    for item in items {
+        let (lo, hi) = env_of(item).aabb;
+        for k in 0..3 {
+            min_lo[k] = min_lo[k].min(lo[k]);
+            max_hi[k] = max_hi[k].max(hi[k]);
+            sum_len[k] += hi[k] - lo[k];
+        }
+    }
+    let nf = n as f64;
+    let axis = (0..3)
+        .max_by(|&a, &b| {
+            let sa = (max_hi[a] - min_lo[a]) / (sum_len[a] / nf + w_max + 1e-9);
+            let sb = (max_hi[b] - min_lo[b]) / (sum_len[b] / nf + w_max + 1e-9);
+            sa.total_cmp(&sb)
+        })
+        .unwrap_or(0);
+    let (o1, o2) = ((axis + 1) % 3, (axis + 2) % 3);
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by(|&x, &y| {
+        let ex = env_of(&items[x]);
+        let ey = env_of(&items[y]);
+        ex.aabb.0[axis]
+            .total_cmp(&ey.aabb.0[axis])
+            .then(ex.id.cmp(&ey.id))
+    });
+    let pad = w_max + eps;
+
+    (0..n)
         .into_par_iter()
-        .flat_map_iter(|i| {
+        .flat_map_iter(|pos_i| {
+            let i = order[pos_i];
             let ea = env_of(&items[i]);
+            let limit_a = ea.aabb.1[axis] + pad;
+            let o1_lo_a = ea.aabb.0[o1] - pad;
+            let o1_hi_a = ea.aabb.1[o1] + pad;
+            let o2_lo_a = ea.aabb.0[o2] - pad;
+            let o2_hi_a = ea.aabb.1[o2] + pad;
             let mut out = Vec::new();
-            for j in (i + 1)..items.len() {
+            for &j in &order[pos_i + 1..] {
                 let eb = env_of(&items[j]);
-                if eb.aabb.0[0] > ea.aabb.1[0] + w_max + eps {
+                if eb.aabb.0[axis] > limit_a {
                     break;
+                }
+                if eb.aabb.0[o1] > o1_hi_a
+                    || eb.aabb.1[o1] < o1_lo_a
+                    || eb.aabb.0[o2] > o2_hi_a
+                    || eb.aabb.1[o2] < o2_lo_a
+                {
+                    continue;
                 }
                 let Some(w) = width_of(&items[i], &items[j]) else {
                     continue;
@@ -419,19 +544,11 @@ pub fn build_pillar_conflicts(
             "the pool has repeated candidate ids".into(),
         ));
     }
-    let mut envs: Vec<Envelope> = viable
-        .iter()
-        .map(|c| envelope(framework, rules, c))
+    let jacs = FrameJacobians::build(framework)?;
+    let envs: Vec<Envelope> = viable
+        .par_iter()
+        .map(|c| envelope_with_jacs(framework, &jacs, rules, c))
         .collect::<Result<_, _>>()?;
-    let mut jac = HashMap::new();
-    for e in &envs {
-        for p in &e.pieces {
-            if let std::collections::hash_map::Entry::Vacant(v) = jac.entry(p.frame) {
-                v.insert(lattice_jacobian(framework, p.lbox.i_u, p.lbox.i_v)?.1);
-            }
-        }
-    }
-    envs.sort_by(|a, b| a.aabb.0[0].total_cmp(&b.aabb.0[0]).then(a.id.cmp(&b.id)));
     let eps = envelope_eps(&envs);
     let w_max = pillars.max_width();
 
@@ -443,25 +560,34 @@ pub fn build_pillar_conflicts(
         w_max,
         eps,
         |a, b| Some(pillars.width(a.column, b.column)),
-        |i, j, _| Some((i, j)),
+        |i, j, _| Some((i.min(j), i.max(j))),
     );
     if matches!(framework.kind, FrameworkKind::ModelDerived { .. }) {
         let mut order: Vec<usize> = (0..envs.len()).collect();
-        order.sort_by(|&x, &y| {
+        order.sort_unstable_by(|&x, &y| {
             envs[x].lattice.0[0]
                 .total_cmp(&envs[y].lattice.0[0])
                 .then(x.cmp(&y))
         });
-        for (k, &i) in order.iter().enumerate() {
-            for &j in &order[k + 1..] {
-                if envs[j].lattice.0[0] > envs[i].lattice.1[0] + eps {
-                    break;
+        let lattice_near: Vec<(usize, usize)> = (0..order.len())
+            .into_par_iter()
+            .flat_map_iter(|k| {
+                let i = order[k];
+                let li = &envs[i].lattice;
+                let limit = li.1[0] + eps;
+                let mut out = Vec::new();
+                for &j in &order[k + 1..] {
+                    if envs[j].lattice.0[0] > limit {
+                        break;
+                    }
+                    if lattice_gap(li, &envs[j].lattice) <= eps {
+                        out.push((i.min(j), i.max(j)));
+                    }
                 }
-                if lattice_gap(&envs[i].lattice, &envs[j].lattice) <= eps {
-                    near.push((i.min(j), i.max(j)));
-                }
-            }
-        }
+                out
+            })
+            .collect();
+        near.extend(lattice_near);
         near.sort_unstable();
         near.dedup();
     }
@@ -469,7 +595,7 @@ pub fn build_pillar_conflicts(
         .into_par_iter()
         .filter_map(|(i, j)| {
             let (a, b) = (&envs[i], &envs[j]);
-            let rel = classify(Some(&jac), a, b, pillars.width(a.column, b.column), eps);
+            let rel = classify(Some(&jacs), a, b, pillars.width(a.column, b.column), eps);
             (rel != Relation::Clear).then(|| ((a.id.min(b.id), a.id.max(b.id)), rel))
         })
         .collect();
@@ -486,9 +612,23 @@ pub fn build_pillar_conflicts(
         Vec::new(),
         pairs,
         |edges| {
+            if pillars.mode != PillarMode::Pillar {
+                return Vec::new();
+            }
+            // Partition same-level edges once in O(|E|) instead of scanning all edges per level.
+            let mut edges_by_level: HashMap<i32, Vec<(u32, u32)>> =
+                HashMap::with_capacity(by_level.len());
+            for &(a, b) in edges {
+                let la = by_id[&a].level;
+                if la == by_id[&b].level {
+                    edges_by_level.entry(la).or_default().push((a, b));
+                }
+            }
             let mut extra = Vec::new();
-            for members in by_level.values() {
-                if let Some(k) = interval_cliques(framework, pillars, &by_id, members, edges) {
+            for (level, members) in &by_level {
+                let level_edges = edges_by_level.get(level).map_or(&[][..], |v| v.as_slice());
+                if let Some(k) = interval_cliques(framework, pillars, &by_id, members, level_edges)
+                {
                     extra.extend(k);
                 }
             }
@@ -670,13 +810,14 @@ pub fn merge_stope_pools(
     }
     let mut all: Vec<Tagged> = Vec::new();
     for (k, p) in out_parts.iter().enumerate() {
+        let jacs = FrameJacobians::build(&p.framework)?;
         let viable: Vec<&StopeCandidate> =
             p.pool.candidates.iter().filter(|c| c.is_viable()).collect();
         let part: Vec<Tagged> = viable
             .par_iter()
             .map(|c| {
                 // The envelope checks that the candidate lies on the lattice.
-                let env = envelope(&p.framework, &p.rules, c)?;
+                let env = envelope_with_jacs(&p.framework, &jacs, &p.rules, c)?;
                 Ok(Tagged {
                     part: k,
                     design: p.level_designs.get(&c.level).map(|d| dx.pos[d]),
@@ -687,11 +828,6 @@ pub fn merge_stope_pools(
             .collect::<Result<_, MineplanningError>>()?;
         all.extend(part);
     }
-    all.sort_by(|a, b| {
-        a.env.aabb.0[0]
-            .total_cmp(&b.env.aabb.0[0])
-            .then(a.env.id.cmp(&b.env.id))
-    });
     let eps = envelope_eps(all.iter().map(|t| &t.env));
     let w_max = pillars.rib_pillar_m.max(pillars.sill_pillar_m);
     let n_designs = designs.ids.len();
@@ -748,12 +884,16 @@ pub fn merge_stope_pools(
 
 /// Every maximal clique of one level's conflict subgraph when, in `"pillar"` mode, it is
 /// the interval graph of the strike spans widened by the rib pillar; None otherwise.
+///
+/// Verified in `O(M log M + |E_level|)`: every edge in `level_edges` must correspond to an
+/// overlapping interval pair, and `|level_edges|` must equal the exact overlapping-pair count
+/// of the interval graph.
 fn interval_cliques(
     framework: &StopeFramework,
     pillars: &PillarRules,
     by_id: &HashMap<u32, &StopeCandidate>,
     members: &[u32],
-    edges: &[(u32, u32)],
+    level_edges: &[(u32, u32)],
 ) -> Option<Vec<Vec<u32>>> {
     if pillars.mode != PillarMode::Pillar || members.len() < 2 {
         return None;
@@ -767,24 +907,37 @@ fn interval_cliques(
             f64::from(c.u_end_idx) * du + w,
         )
     };
-    let set: BTreeSet<u32> = members.iter().copied().collect();
-    let level_edges: BTreeSet<(u32, u32)> = edges
-        .iter()
-        .filter(|(a, b)| set.contains(a) && set.contains(b))
-        .copied()
-        .collect();
     let tol = 1e-9 * (du * f64::from(framework.u_count) + w);
-    for (i, &a) in members.iter().enumerate() {
+
+    // 1. Check E_level subset of interval graph in O(|E_level|).
+    for &(a, b) in level_edges {
         let (a0, a1) = span(a);
-        for &b in &members[i + 1..] {
-            let (b0, b1) = span(b);
-            let interval = b0 < a1 - tol && a0 < b1 - tol;
-            if interval != level_edges.contains(&(a.min(b), a.max(b))) {
-                return None;
-            }
+        let (b0, b1) = span(b);
+        if !(b0 < a1 - tol && a0 < b1 - tol) {
+            return None;
         }
     }
-    // Sweep: an interval ending right after a start closes a maximal clique.
+
+    // 2. Count exact overlapping pairs of the interval graph in O(M log M).
+    let mut spans: Vec<(f64, f64)> = Vec::with_capacity(members.len());
+    for &id in members {
+        let (s, e) = span(id);
+        if !(e - s > tol) {
+            return None;
+        }
+        spans.push((s, e));
+    }
+    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut expected_edges = 0usize;
+    for i in 0..spans.len() {
+        let limit = spans[i].1 - tol;
+        expected_edges += spans[i + 1..].partition_point(|x| x.0 < limit);
+    }
+    if expected_edges != level_edges.len() {
+        return None;
+    }
+
+    // 3. Sweep: an interval ending right after a start closes a maximal clique.
     let mut events: Vec<(f64, u8, u32)> = Vec::with_capacity(2 * members.len());
     for &id in members {
         let (s, e) = span(id);
@@ -810,60 +963,268 @@ fn interval_cliques(
     Some(out)
 }
 
+#[inline]
+fn is_subset_sorted<T: Ord>(small: &[T], big: &[T]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < small.len() && j < big.len() {
+        match small[i].cmp(&big[j]) {
+            std::cmp::Ordering::Less => return false,
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    i == small.len()
+}
+
+/// Removes duplicate and subset cliques over local vertex indices `0..vc` using an inverted
+/// vertex-to-clique index and 64-bit Bloom signatures.
+fn dedup_maximal_local(vc: usize, mut cliques: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
+    cliques.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    cliques.dedup();
+    let mut cliques_of_v: Vec<Vec<usize>> = vec![Vec::new(); vc];
+    let mut kept: Vec<Vec<usize>> = Vec::with_capacity(cliques.len());
+    let mut kept_sigs: Vec<u64> = Vec::with_capacity(cliques.len());
+    for k in cliques {
+        if k.is_empty() {
+            continue;
+        }
+        let mut sig = 0u64;
+        let mut v_min = k[0];
+        let mut min_deg = cliques_of_v[v_min].len();
+        for &v in &k {
+            sig |= 1u64 << (v & 63);
+            let d = cliques_of_v[v].len();
+            if d < min_deg {
+                min_deg = d;
+                v_min = v;
+            }
+        }
+        let inside = min_deg > 0
+            && cliques_of_v[v_min].iter().any(|&big_idx| {
+                kept[big_idx].len() > k.len()
+                    && (sig & !kept_sigs[big_idx]) == 0
+                    && is_subset_sorted(&k, &kept[big_idx])
+            });
+        if !inside {
+            let idx = kept.len();
+            for &v in &k {
+                cliques_of_v[v].push(idx);
+            }
+            kept_sigs.push(sig);
+            kept.push(k);
+        }
+    }
+    kept
+}
+
+/// Runs greedy maximal-clique cover and subset elimination on one connected component,
+/// using dense `u64` bitsets for adjacency, common-neighbor intersection, and covered edges.
+fn component_clique_cover(
+    mut comp_ids: Vec<u32>,
+    comp_edges: &[(u32, u32)],
+    comp_extra: &[Vec<u32>],
+) -> Vec<Vec<u32>> {
+    comp_ids.sort_unstable();
+    let vc = comp_ids.len();
+    let local_of = |id: u32| comp_ids.binary_search(&id).expect("member");
+    let local_edges: Vec<(usize, usize)> = comp_edges
+        .iter()
+        .map(|&(u, v)| (local_of(u), local_of(v)))
+        .collect();
+
+    let mut cliques: Vec<Vec<usize>> = Vec::new();
+    const BITSET_LIMIT: usize = 32_768;
+    if vc <= BITSET_LIMIT {
+        let words = vc.div_ceil(64);
+        let mut adj_bits = vec![0u64; vc * words];
+        let mut deg = vec![0usize; vc];
+        for &(lu, lv) in &local_edges {
+            let mask_v = 1u64 << (lv & 63);
+            let slot_uv = lu * words + (lv >> 6);
+            if (adj_bits[slot_uv] & mask_v) == 0 {
+                adj_bits[slot_uv] |= mask_v;
+                deg[lu] += 1;
+            }
+            let mask_u = 1u64 << (lu & 63);
+            let slot_vu = lv * words + (lu >> 6);
+            if (adj_bits[slot_vu] & mask_u) == 0 {
+                adj_bits[slot_vu] |= mask_u;
+                deg[lv] += 1;
+            }
+        }
+        let mut covered_bits = vec![0u64; vc * words];
+        let mut common = Vec::new();
+        let mut k = Vec::new();
+        for &(lu, lv) in &local_edges {
+            if (covered_bits[lu * words + (lv >> 6)] >> (lv & 63)) & 1 != 0 {
+                continue;
+            }
+            common.clear();
+            let row_u = lu * words;
+            let row_v = lv * words;
+            for w in 0..words {
+                let mut bits = adj_bits[row_u + w] & adj_bits[row_v + w];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    common.push((w << 6) + tz);
+                    bits &= bits - 1;
+                }
+            }
+            common.sort_unstable_by(|&x, &y| deg[y].cmp(&deg[x]).then(x.cmp(&y)));
+            k.clear();
+            k.push(lu);
+            k.push(lv);
+            for &w in &common {
+                let w_word = w >> 6;
+                let w_bit = 1u64 << (w & 63);
+                if k.iter()
+                    .all(|&m| (adj_bits[m * words + w_word] & w_bit) != 0)
+                {
+                    k.push(w);
+                }
+            }
+            k.sort_unstable();
+            for i in 0..k.len() {
+                let ki = k[i];
+                let row_i = ki * words;
+                let ki_word = ki >> 6;
+                let ki_bit = 1u64 << (ki & 63);
+                for &kj in &k[i + 1..] {
+                    covered_bits[row_i + (kj >> 6)] |= 1u64 << (kj & 63);
+                    covered_bits[kj * words + ki_word] |= ki_bit;
+                }
+            }
+            cliques.push(k.clone());
+        }
+    } else {
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); vc];
+        for &(lu, lv) in &local_edges {
+            adj[lu].push(lv);
+            adj[lv].push(lu);
+        }
+        for v in &mut adj {
+            v.sort_unstable();
+            v.dedup();
+        }
+        let mut covered: std::collections::HashSet<(usize, usize)> =
+            std::collections::HashSet::with_capacity(local_edges.len());
+        for &(lu, lv) in &local_edges {
+            let e = (lu.min(lv), lu.max(lv));
+            if covered.contains(&e) {
+                continue;
+            }
+            let mut common: Vec<usize> = adj[lu]
+                .iter()
+                .filter(|w| adj[lv].binary_search(w).is_ok())
+                .copied()
+                .collect();
+            common.sort_unstable_by(|&x, &y| adj[y].len().cmp(&adj[x].len()).then(x.cmp(&y)));
+            let mut k = vec![lu, lv];
+            for w in common {
+                if k.iter().all(|&m| adj[m].binary_search(&w).is_ok()) {
+                    k.push(w);
+                }
+            }
+            k.sort_unstable();
+            for i in 0..k.len() {
+                for j in i + 1..k.len() {
+                    covered.insert((k[i], k[j]));
+                }
+            }
+            cliques.push(k);
+        }
+    }
+
+    for ex in comp_extra {
+        let mut loc: Vec<usize> = ex.iter().map(|&id| local_of(id)).collect();
+        loc.sort_unstable();
+        cliques.push(loc);
+    }
+
+    let kept_local = dedup_maximal_local(vc, cliques);
+    kept_local
+        .into_iter()
+        .map(|k| k.into_iter().map(|v| comp_ids[v]).collect())
+        .collect()
+}
+
 /// Greedy deterministic maximal-clique cover of `edges`, plus `extra` cliques (the exact
 /// maximal cliques of interval-graph levels), with duplicates and subsets removed.
 pub fn clique_cover(ids: &[u32], edges: &[(u32, u32)], extra: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
-    let mut adj: BTreeMap<u32, Vec<u32>> = ids.iter().map(|&i| (i, Vec::new())).collect();
+    if edges.is_empty() && extra.is_empty() {
+        return Vec::new();
+    }
+    let index: HashMap<u32, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let mut uf = UnionFind::new(ids.len());
     for &(a, b) in edges {
-        adj.get_mut(&a).expect("id").push(b);
-        adj.get_mut(&b).expect("id").push(a);
+        uf.union(index[&a], index[&b]);
     }
-    for v in adj.values_mut() {
-        v.sort_unstable();
+    let mut root_to_comp: HashMap<usize, usize> = HashMap::new();
+    let mut comp_ids: Vec<Vec<u32>> = Vec::new();
+    let mut comp_of_pos = vec![0usize; ids.len()];
+    for i in 0..ids.len() {
+        let r = uf.find(i);
+        let c = *root_to_comp.entry(r).or_insert_with(|| {
+            let idx = comp_ids.len();
+            comp_ids.push(Vec::new());
+            idx
+        });
+        comp_ids[c].push(ids[i]);
+        comp_of_pos[i] = c;
     }
-    let adjacent = |a: u32, b: u32| adj[&a].binary_search(&b).is_ok();
-    let degree = |a: u32| adj[&a].len();
+    let n_comp = comp_ids.len();
+    let mut comp_edges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_comp];
+    for &(a, b) in edges {
+        let c = comp_of_pos[index[&a]];
+        comp_edges[c].push((a, b));
+    }
+    let mut comp_extra: Vec<Vec<Vec<u32>>> = vec![Vec::new(); n_comp];
+    let mut cross_extra: Vec<Vec<u32>> = Vec::new();
+    for mut k in extra {
+        k.sort_unstable();
+        if let Some(&first) = k.first()
+            && let Some(&p0) = index.get(&first)
+        {
+            let c0 = comp_of_pos[p0];
+            if k.iter()
+                .all(|id| index.get(id).is_some_and(|&p| comp_of_pos[p] == c0))
+            {
+                comp_extra[c0].push(k);
+                continue;
+            }
+        }
+        cross_extra.push(k);
+    }
 
-    let mut cliques: Vec<Vec<u32>> = Vec::new();
-    let mut covered: BTreeSet<(u32, u32)> = BTreeSet::new();
-    for &(u, v) in edges {
-        if covered.contains(&(u, v)) {
-            continue;
-        }
-        let mut common: Vec<u32> = adj[&u]
-            .iter()
-            .filter(|w| adj[&v].binary_search(w).is_ok())
-            .copied()
-            .collect();
-        common.sort_by(|&x, &y| degree(y).cmp(&degree(x)).then(x.cmp(&y)));
-        let mut k = vec![u, v];
-        for w in common {
-            if k.iter().all(|&m| adjacent(m, w)) {
-                k.push(w);
+    let per_comp: Vec<Vec<Vec<u32>>> = (0..n_comp)
+        .into_par_iter()
+        .map(|c| {
+            if comp_edges[c].is_empty() && comp_extra[c].is_empty() {
+                Vec::new()
+            } else {
+                component_clique_cover(comp_ids[c].clone(), &comp_edges[c], &comp_extra[c])
+            }
+        })
+        .collect();
+
+    let mut kept: Vec<Vec<u32>> = per_comp.into_iter().flatten().collect();
+    if !cross_extra.is_empty() {
+        kept.extend(cross_extra);
+        kept.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        kept.dedup();
+        let mut final_kept: Vec<Vec<u32>> = Vec::with_capacity(kept.len());
+        for k in kept {
+            let inside = final_kept
+                .iter()
+                .any(|big| big.len() > k.len() && is_subset_sorted(&k, big));
+            if !inside {
+                final_kept.push(k);
             }
         }
-        k.sort_unstable();
-        for i in 0..k.len() {
-            for j in i + 1..k.len() {
-                covered.insert((k[i], k[j]));
-            }
-        }
-        cliques.push(k);
-    }
-    cliques.extend(extra.into_iter().map(|mut k| {
-        k.sort_unstable();
-        k
-    }));
-    cliques.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    cliques.dedup();
-    let mut kept: Vec<Vec<u32>> = Vec::with_capacity(cliques.len());
-    for k in cliques {
-        let inside = kept
-            .iter()
-            .any(|big| big.len() > k.len() && k.iter().all(|x| big.binary_search(x).is_ok()));
-        if !inside {
-            kept.push(k);
-        }
+        kept = final_kept;
     }
     kept.sort();
     kept

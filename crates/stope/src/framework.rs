@@ -304,7 +304,12 @@ impl StopeFramework {
     /// Local axes `(t, d, n)` of model-derived section `(i_u, i_v)`: horizontal strike
     /// `t = z x n / |z x n|`, up-dip `d = n x t` with `d_z = sin(dip)`, and the unit
     /// footwall-to-hangingwall normal `n`. None when the normal is vertical.
-    fn section_axes(&self, normals: &[[f64; 3]], i_u: u32, i_v: u32) -> Option<[[f64; 3]; 3]> {
+    pub(crate) fn section_axes(
+        &self,
+        normals: &[[f64; 3]],
+        i_u: u32,
+        i_v: u32,
+    ) -> Option<[[f64; 3]; 3]> {
         let n = self.section_normal(normals, i_u, i_v);
         let s = (n[0] * n[0] + n[1] * n[1]).sqrt();
         if !(s > 1e-12) {
