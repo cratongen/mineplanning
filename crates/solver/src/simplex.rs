@@ -18,12 +18,13 @@
 //! active bound of row `i`, and `reduced_costs[j] = c_j - sum_i A_ij row_duals[i]` is the
 //! rate per unit increase of column `j` while it sits at a bound.
 
+use std::cell::RefCell;
 use std::time::Instant;
 
 use mineplanning_core::{MineplanningError, splitmix64_unit};
 use serde::{Deserialize, Serialize};
 
-use crate::lu::{BasisFactor, SparseVec, transpose_csc};
+use crate::lu::{BasisFactor, ColRef, SparseVec, transpose_csc_soa};
 use crate::stats::{self, Counter, Laps};
 
 /// Direction of the objective.
@@ -408,6 +409,15 @@ pub struct SimplexSolver {
     pub settings: LpSettings,
 }
 
+/// Result of a fast strong-branching probe.
+pub(crate) struct ProbeResult {
+    pub(crate) status: LpStatus,
+    /// Exact LP objective when `Optimal`, or a proven dual bound in the model's sense when
+    /// `IterationLimit` (None if no finite dual bound is available).
+    pub(crate) objective_or_bound: Option<f64>,
+    pub(crate) iterations: usize,
+}
+
 impl SimplexSolver {
     pub fn new(settings: LpSettings) -> Self {
         Self { settings }
@@ -484,11 +494,91 @@ impl SimplexSolver {
         bounds: Option<(&[f64], &[f64])>,
         warm: Option<&WarmStart>,
     ) -> Result<(LpSolution, Option<WarmStart>), MineplanningError> {
-        let clock = Instant::now();
-        let out = self.solve_inner(model, lp, bounds, warm);
-        stats::add(Counter::LpSolves, 1);
-        stats::add(Counter::LpNs, clock.elapsed().as_nanos() as u64);
+        let mut laps = Laps::new();
+        #[cfg(target_arch = "x86_64")]
+        let t0 = stats::read_tick();
+        #[cfg(not(target_arch = "x86_64"))]
+        let t0 = Instant::now();
+        let out = self.solve_inner(model, lp, bounds, warm, &mut laps);
+        laps.count(Counter::LpSolves);
+        #[cfg(target_arch = "x86_64")]
+        laps.add_ticks(Counter::LpNs, stats::read_tick().wrapping_sub(t0));
+        #[cfg(not(target_arch = "x86_64"))]
+        laps.add(Counter::LpNs, t0.elapsed().as_nanos() as u64);
         out
+    }
+
+    /// Fast strong-branching probe: reuses a thread-local workspace, avoids cloning the
+    /// parent's `BasisFactor` unless at least one pivot occurs, skips building `LpSolution`
+    /// and `WarmStart`, and returns a valid proven dual bound on `IterationLimit`.
+    pub(crate) fn solve_dual_bound_probe(
+        &self,
+        model: &LpModel,
+        lp: &ScaledLp,
+        bounds: (&[f64], &[f64]),
+        col_override: (usize, f64, f64),
+        warm: Option<&WarmStart>,
+    ) -> Result<ProbeResult, MineplanningError> {
+        let mut laps = Laps::new();
+        #[cfg(target_arch = "x86_64")]
+        let t0 = stats::read_tick();
+        #[cfg(not(target_arch = "x86_64"))]
+        let t0 = Instant::now();
+        let out = self.solve_probe_inner(model, lp, bounds, col_override, warm, &mut laps);
+        laps.count(Counter::LpSolves);
+        #[cfg(target_arch = "x86_64")]
+        laps.add_ticks(Counter::LpNs, stats::read_tick().wrapping_sub(t0));
+        #[cfg(not(target_arch = "x86_64"))]
+        laps.add(Counter::LpNs, t0.elapsed().as_nanos() as u64);
+        out
+    }
+
+    fn solve_probe_inner(
+        &self,
+        model: &LpModel,
+        lp: &ScaledLp,
+        bounds: (&[f64], &[f64]),
+        col_override: (usize, f64, f64),
+        warm: Option<&WarmStart>,
+        laps: &mut Laps,
+    ) -> Result<ProbeResult, MineplanningError> {
+        let (col_lo, col_up) = bounds;
+        let (ov_j, ov_lo, ov_up) = col_override;
+        if ov_lo > ov_up {
+            return Ok(ProbeResult {
+                status: LpStatus::Infeasible,
+                objective_or_bound: None,
+                iterations: 0,
+            });
+        }
+        let n = model.num_cols();
+        let m = model.num_rows();
+        let max_iter = self.settings.max_iterations.unwrap_or(100 * (m + n) + 1000);
+        PROBE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let mut work = Work::from_scratch(
+                &mut scratch,
+                model,
+                lp,
+                col_lo,
+                col_up,
+                Some(col_override),
+                &self.settings,
+            );
+            laps.lap(Counter::LpSetupNs);
+            let (status, iterations) = work.run(warm, max_iter, laps)?;
+            let objective_or_bound = match status {
+                LpStatus::Optimal => Some(work.objective_only()),
+                LpStatus::IterationLimit => work.dual_bound_in_model_sense(),
+                _ => None,
+            };
+            let _ = ov_j;
+            Ok(ProbeResult {
+                status,
+                objective_or_bound,
+                iterations,
+            })
+        })
     }
 
     fn solve_inner(
@@ -497,6 +587,7 @@ impl SimplexSolver {
         lp: &ScaledLp,
         bounds: Option<(&[f64], &[f64])>,
         warm: Option<&WarmStart>,
+        laps: &mut Laps,
     ) -> Result<(LpSolution, Option<WarmStart>), MineplanningError> {
         self.settings.validate()?;
         let n = model.num_cols();
@@ -544,16 +635,30 @@ impl SimplexSolver {
                 )));
             }
         }
-        let clock = Instant::now();
-        let mut work = Work::new(model, lp, col_lo, col_up, &self.settings);
-        stats::add(Counter::LpSetupNs, clock.elapsed().as_nanos() as u64);
+        let mut scratch = SimplexScratch::default();
+        let mut work = Work::from_scratch(
+            &mut scratch,
+            model,
+            lp,
+            col_lo,
+            col_up,
+            None,
+            &self.settings,
+        );
+        laps.lap(Counter::LpSetupNs);
         let max_iter = self.settings.max_iterations.unwrap_or(100 * (m + n) + 1000);
-        let (status, iterations) = work.run(warm, max_iter)?;
+        let (status, iterations) = work.run(warm, max_iter, laps)?;
         if status != LpStatus::Optimal {
             return Ok((not_optimal(status, iterations), None));
         }
-        Ok((work.solution(iterations), Some(work.warm_start())))
+        let sol = work.solution(iterations);
+        let end = work.warm_start();
+        Ok((sol, Some(end)))
     }
+}
+
+thread_local! {
+    static PROBE_SCRATCH: RefCell<SimplexScratch> = RefCell::new(SimplexScratch::default());
 }
 
 fn not_optimal(status: LpStatus, iterations: usize) -> LpSolution {
@@ -608,17 +713,23 @@ fn scale_factors(m: usize, cols: &[Vec<(usize, f64)>]) -> (Vec<f64>, Vec<f64>) {
     (r, s)
 }
 
-/// A model in the scaled form the simplex works on. Columns `0..n` are the model's and
-/// column `n + i` is the logical of row `i`, with the single entry `-1`. A solve only reads
-/// it, so branch and bound scales once and solves every node on the same copy.
+/// A model in the scaled form the simplex works on. Columns `0..n` are the model's in SoA
+/// `(u32, f64)` format, and column `n + i` is the logical of row `i`, represented implicitly
+/// as `(i, -1)`. A solve only reads it, so branch and bound scales once and solves every node
+/// on the same copy.
 pub(crate) struct ScaledLp {
-    /// Column `j` holds `entries[start[j]..start[j + 1]]`.
-    start: Vec<usize>,
-    entries: Vec<(usize, f64)>,
-    /// The same matrix by rows: row `i` holds `by_row[row_start[i]..row_start[i + 1]]` as
-    /// `(column, value)`, its logical included.
+    n: usize,
+    m: usize,
+    /// Structural column `j` (`0..n`) holds `col_idx[col_start[j]..col_start[j + 1]]` and
+    /// `col_val[col_start[j]..col_start[j + 1]]`.
+    col_start: Vec<usize>,
+    col_idx: Vec<u32>,
+    col_val: Vec<f64>,
+    /// The same matrix by rows: row `i` holds `row_idx[row_start[i]..row_start[i + 1]]` and
+    /// `row_val[...]`, its logical column `n + i` included.
     row_start: Vec<usize>,
-    by_row: Vec<(usize, f64)>,
+    row_idx: Vec<u32>,
+    row_val: Vec<f64>,
     row_scale: Vec<f64>,
     col_scale: Vec<f64>,
     cost: Vec<f64>,
@@ -630,44 +741,148 @@ impl ScaledLp {
         let (n, m) = (model.num_cols(), model.num_rows());
         let (row_scale, col_scale) = scale_factors(m, &model.cols);
         let sign = model.sense.sign();
-        let mut start = Vec::with_capacity(n + m + 1);
-        let mut entries = Vec::with_capacity(model.cols.iter().map(Vec::len).sum::<usize>() + m);
+        let nnz: usize = model.cols.iter().map(Vec::len).sum();
+        let mut col_start = Vec::with_capacity(n + 1);
+        let mut col_idx = Vec::with_capacity(nnz);
+        let mut col_val = Vec::with_capacity(nnz);
         let mut cost = vec![0.0; n + m];
-        start.push(0);
+        col_start.push(0);
         for (j, col) in model.cols.iter().enumerate() {
-            entries.extend(
-                col.iter()
-                    .map(|&(i, v)| (i, v * row_scale[i] * col_scale[j])),
-            );
-            start.push(entries.len());
-            cost[j] = sign * model.obj[j] * col_scale[j];
+            let cs = col_scale[j];
+            for &(i, v) in col {
+                col_idx.push(i as u32);
+                col_val.push(v * row_scale[i] * cs);
+            }
+            col_start.push(col_idx.len());
+            cost[j] = sign * model.obj[j] * cs;
         }
-        for i in 0..m {
-            entries.push((i, -1.0));
-            start.push(entries.len());
-        }
-        let (row_start, by_row) = transpose_csc(m, n + m, |j| &entries[start[j]..start[j + 1]]);
+        let (row_start, row_idx, row_val) = transpose_csc_soa(m, n + m, |j| {
+            if j < n {
+                ColRef::Slice(
+                    &col_idx[col_start[j]..col_start[j + 1]],
+                    &col_val[col_start[j]..col_start[j + 1]],
+                )
+            } else {
+                ColRef::Logical(j - n)
+            }
+        });
         let ns = clock.elapsed().as_nanos() as u64;
         stats::add(Counter::LpSetupNs, ns);
         stats::add(Counter::LpNs, ns);
         Self {
-            start,
-            entries,
+            n,
+            m,
+            col_start,
+            col_idx,
+            col_val,
             row_start,
-            by_row,
+            row_idx,
+            row_val,
             row_scale,
             col_scale,
             cost,
         }
     }
 
-    fn column(&self, j: usize) -> &[(usize, f64)] {
-        &self.entries[self.start[j]..self.start[j + 1]]
+    /// Incrementally appends newly added rows (from `self.m..model.num_rows()`) without
+    /// re-equilibrating existing rows/columns or re-transposing the matrix.
+    pub(crate) fn append_rows(&mut self, model: &LpModel, added_rows: &[Vec<(usize, f64)>]) {
+        let old_m = self.m;
+        let new_m = model.num_rows();
+        debug_assert_eq!(old_m + added_rows.len(), new_m);
+        if added_rows.is_empty() {
+            return;
+        }
+        let clock = Instant::now();
+        let n = self.n;
+        self.row_scale.reserve(added_rows.len());
+        self.cost.resize(n + new_m, 0.0);
+        for (offset, entries) in added_rows.iter().enumerate() {
+            let i = old_m + offset;
+            let mut lo = f64::INFINITY;
+            let mut hi = 0.0_f64;
+            for &(j, v) in entries {
+                let a = (v * self.col_scale[j]).abs();
+                if a > 0.0 {
+                    lo = lo.min(a);
+                    hi = hi.max(a);
+                }
+            }
+            let rs = if lo.is_finite() && hi > 0.0 {
+                (-(0.5 * (lo.log2() + hi.log2())).round()).exp2()
+            } else {
+                1.0
+            };
+            self.row_scale.push(rs);
+            for &(j, v) in entries {
+                if v != 0.0 {
+                    self.row_idx.push(j as u32);
+                    self.row_val.push(v * rs * self.col_scale[j]);
+                }
+            }
+            self.row_idx.push((n + i) as u32);
+            self.row_val.push(-1.0);
+            self.row_start.push(self.row_idx.len());
+        }
+        // Rebuild CSC from `model.cols` using the existing column scales and updated row scales.
+        self.col_start.clear();
+        self.col_idx.clear();
+        self.col_val.clear();
+        self.col_start.push(0);
+        for (j, col) in model.cols.iter().enumerate() {
+            let cs = self.col_scale[j];
+            for &(i, v) in col {
+                self.col_idx.push(i as u32);
+                self.col_val.push(v * self.row_scale[i] * cs);
+            }
+            self.col_start.push(self.col_idx.len());
+        }
+        self.m = new_m;
+        let ns = clock.elapsed().as_nanos() as u64;
+        stats::add(Counter::LpSetupNs, ns);
+        stats::add(Counter::LpNs, ns);
+    }
+
+    #[inline]
+    fn col_ref(&self, j: usize) -> ColRef<'_> {
+        if j >= self.n {
+            ColRef::Logical(j - self.n)
+        } else {
+            let s = self.col_start[j];
+            let e = self.col_start[j + 1];
+            ColRef::Slice(&self.col_idx[s..e], &self.col_val[s..e])
+        }
+    }
+
+    #[inline]
+    fn col_norm(&self, j: usize) -> f64 {
+        if j >= self.n {
+            1.0
+        } else {
+            self.col_val[self.col_start[j]..self.col_start[j + 1]]
+                .iter()
+                .fold(1.0_f64, |a, &v| a.max(v.abs()))
+        }
+    }
+
+    #[inline]
+    fn nnz_total(&self) -> usize {
+        self.col_val.len() + self.m
     }
 
     /// `a_j^T y`.
+    #[inline]
     fn dot_col(&self, j: usize, y: &[f64]) -> f64 {
-        self.column(j).iter().map(|&(i, v)| v * y[i]).sum()
+        if j >= self.n {
+            return -y[j - self.n];
+        }
+        let s = self.col_start[j];
+        let e = self.col_start[j + 1];
+        let mut acc = 0.0;
+        for (&i, &v) in self.col_idx[s..e].iter().zip(&self.col_val[s..e]) {
+            acc += v * y[i as usize];
+        }
+        acc
     }
 }
 
@@ -682,11 +897,51 @@ pub(crate) struct WarmStart {
     pub(crate) factor: Option<BasisFactor>,
 }
 
-struct Work<'a> {
-    model: &'a LpModel,
-    lp: &'a ScaledLp,
-    m: usize,
-    n: usize,
+/// Lazily cloned basis factorization: borrowed from `WarmStart` until the first update.
+enum FactorSlot<'w> {
+    None,
+    Borrowed(&'w BasisFactor),
+    Owned(Box<BasisFactor>),
+}
+
+impl<'w> FactorSlot<'w> {
+    #[inline]
+    fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    fn as_ref(&self) -> &BasisFactor {
+        match self {
+            Self::Borrowed(f) => f,
+            Self::Owned(f) => f,
+            Self::None => panic!("factorized"),
+        }
+    }
+
+    #[inline]
+    fn make_mut(&mut self) -> &mut BasisFactor {
+        if let Self::Borrowed(f) = *self {
+            *self = Self::Owned(Box::new(f.clone()));
+        }
+        match self {
+            Self::Owned(f) => f,
+            _ => panic!("factorized"),
+        }
+    }
+
+    fn into_owned(self) -> Option<BasisFactor> {
+        match self {
+            Self::None => None,
+            Self::Borrowed(f) => Some(f.clone()),
+            Self::Owned(f) => Some(*f),
+        }
+    }
+}
+
+/// Reusable workspace buffers for a simplex solve, eliminating per-solve allocations in
+/// strong-branching probes.
+struct SimplexScratch {
     cost: Vec<f64>,
     gamma: Vec<f64>,
     lo: Vec<f64>,
@@ -696,10 +951,59 @@ struct Work<'a> {
     status: Vec<VarStatus>,
     artificial: Vec<bool>,
     basis: Vec<usize>,
-    /// Pricing score of each basic variable, its squared bound violation over its
-    /// steepest-edge weight: 0 within the tolerance, positive outside.
     score: Vec<f64>,
-    factor: Option<BasisFactor>,
+    infeas_list: Vec<u32>,
+    infeas_pos: Vec<u32>,
+    alpha_r: Vec<f64>,
+    seen: Vec<bool>,
+    touched: Vec<usize>,
+    cands: Vec<(usize, f64, f64, f64)>,
+    flips: Vec<usize>,
+    rho: SparseVec,
+    alpha_q: SparseVec,
+    tau: SparseVec,
+    delta: SparseVec,
+    scratch: SparseVec,
+}
+
+impl Default for SimplexScratch {
+    fn default() -> Self {
+        Self {
+            cost: Vec::new(),
+            gamma: Vec::new(),
+            lo: Vec::new(),
+            up: Vec::new(),
+            x: Vec::new(),
+            d: Vec::new(),
+            status: Vec::new(),
+            artificial: Vec::new(),
+            basis: Vec::new(),
+            score: Vec::new(),
+            infeas_list: Vec::new(),
+            infeas_pos: Vec::new(),
+            alpha_r: Vec::new(),
+            seen: Vec::new(),
+            touched: Vec::new(),
+            cands: Vec::new(),
+            flips: Vec::new(),
+            rho: SparseVec::new(0),
+            alpha_q: SparseVec::new(0),
+            tau: SparseVec::new(0),
+            delta: SparseVec::new(0),
+            scratch: SparseVec::new(0),
+        }
+    }
+}
+
+const NONE_U32: u32 = u32::MAX;
+
+struct Work<'a, 's, 'w> {
+    model: &'a LpModel,
+    lp: &'a ScaledLp,
+    m: usize,
+    n: usize,
+    s: &'s mut SimplexScratch,
+    factor: FactorSlot<'w>,
     big: f64,
     tol_p: f64,
     tol_d: f64,
@@ -725,42 +1029,182 @@ const SHIFT_MIN: f64 = 1e-13;
 /// Scale of the lexicographic cost perturbation in the scaled problem.
 const PERTURBATION: f64 = 1e-7;
 
-impl<'a> Work<'a> {
-    fn new(
+#[inline]
+fn cand_lt(a: &(usize, f64, f64, f64), b: &(usize, f64, f64, f64)) -> bool {
+    match a.2.total_cmp(&b.2) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => a.0 < b.0,
+    }
+}
+
+fn sift_down(heap: &mut [(usize, f64, f64, f64)], mut pos: usize) {
+    let len = heap.len();
+    loop {
+        let left = 2 * pos + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let smallest = if right < len && cand_lt(&heap[right], &heap[left]) {
+            right
+        } else {
+            left
+        };
+        if cand_lt(&heap[smallest], &heap[pos]) {
+            heap.swap(pos, smallest);
+            pos = smallest;
+        } else {
+            break;
+        }
+    }
+}
+
+fn choose_leaving_dense_scalar(score: &[f64], basis: &[usize]) -> Option<usize> {
+    let mut best_score = 0.0_f64;
+    let mut best_r = usize::MAX;
+    let mut best_basis = usize::MAX;
+    for (r, &s) in score.iter().enumerate() {
+        if s > 0.0 && (s > best_score || (s == best_score && basis[r] < best_basis)) {
+            best_score = s;
+            best_r = r;
+            best_basis = basis[r];
+        }
+    }
+    (best_r != usize::MAX).then_some(best_r)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn choose_leaving_dense_avx2(score: &[f64], basis: &[usize]) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let m = score.len();
+    let mut best_score = 0.0_f64;
+    let mut best_r = usize::MAX;
+    let mut best_basis = usize::MAX;
+    // Smallest positive f64 (subnormal 5e-324): excludes 0.0 while catching every positive score.
+    let mut thresh = _mm256_set1_pd(f64::from_bits(1));
+    let mut i = 0usize;
+    let ptr = score.as_ptr();
+    while i + 8 <= m {
+        let v0 = unsafe { _mm256_loadu_pd(ptr.add(i)) };
+        let v1 = unsafe { _mm256_loadu_pd(ptr.add(i + 4)) };
+        let m0 = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(v0, thresh));
+        let m1 = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(v1, thresh));
+        let mut mask = (m0 as u32) | ((m1 as u32) << 4);
+        if mask != 0 {
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let r = i + lane;
+                let s = score[r];
+                if s > best_score || (s == best_score && basis[r] < best_basis) {
+                    best_score = s;
+                    best_r = r;
+                    best_basis = basis[r];
+                }
+            }
+            thresh = _mm256_set1_pd(best_score);
+        }
+        i += 8;
+    }
+    while i < m {
+        let s = score[i];
+        if s > 0.0 && (s > best_score || (s == best_score && basis[i] < best_basis)) {
+            best_score = s;
+            best_r = i;
+            best_basis = basis[i];
+        }
+        i += 1;
+    }
+    (best_r != usize::MAX).then_some(best_r)
+}
+
+#[inline]
+fn choose_leaving_dense(score: &[f64], basis: &[usize]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA verified by runtime feature detection.
+            return unsafe { choose_leaving_dense_avx2(score, basis) };
+        }
+    }
+    choose_leaving_dense_scalar(score, basis)
+}
+
+impl<'a, 's, 'w> Work<'a, 's, 'w> {
+    fn from_scratch(
+        s: &'s mut SimplexScratch,
         model: &'a LpModel,
         lp: &'a ScaledLp,
         col_lo: &[f64],
         col_up: &[f64],
+        col_override: Option<(usize, f64, f64)>,
         settings: &LpSettings,
     ) -> Self {
         let n = model.num_cols();
         let m = model.num_rows();
-        let mut lo = vec![0.0; n + m];
-        let mut up = vec![0.0; n + m];
+        let nm = n + m;
+        // Clean any leftover touched entries from an earlier solve that returned Err.
+        for j in s.touched.drain(..) {
+            if j < s.alpha_r.len() {
+                s.alpha_r[j] = 0.0;
+                s.seen[j] = false;
+            }
+        }
+        s.cost.clear();
+        s.cost.extend_from_slice(&lp.cost);
+        s.gamma.resize(m, 1.0);
+        s.lo.resize(nm, 0.0);
+        s.up.resize(nm, 0.0);
         for j in 0..n {
-            lo[j] = col_lo[j] / lp.col_scale[j];
-            up[j] = col_up[j] / lp.col_scale[j];
+            let inv_cs = 1.0 / lp.col_scale[j];
+            s.lo[j] = col_lo[j] * inv_cs;
+            s.up[j] = col_up[j] * inv_cs;
+        }
+        if let Some((j, lo_j, up_j)) = col_override {
+            let inv_cs = 1.0 / lp.col_scale[j];
+            s.lo[j] = lo_j * inv_cs;
+            s.up[j] = up_j * inv_cs;
         }
         for i in 0..m {
-            lo[n + i] = model.row_lower[i] * lp.row_scale[i];
-            up[n + i] = model.row_upper[i] * lp.row_scale[i];
+            s.lo[n + i] = model.row_lower[i] * lp.row_scale[i];
+            s.up[n + i] = model.row_upper[i] * lp.row_scale[i];
         }
+        s.x.resize(nm, 0.0);
+        s.x.fill(0.0);
+        s.d.resize(nm, 0.0);
+        s.d.fill(0.0);
+        s.status.resize(nm, VarStatus::AtLower);
+        s.artificial.resize(nm, false);
+        s.artificial.fill(false);
+        s.basis.clear();
+        s.basis.reserve(m.saturating_sub(s.basis.capacity()));
+        s.score.resize(m, 0.0);
+        s.score.fill(0.0);
+        s.infeas_list.clear();
+        s.infeas_pos.resize(m, NONE_U32);
+        s.infeas_pos.fill(NONE_U32);
+        if s.alpha_r.len() != nm {
+            s.alpha_r.resize(nm, 0.0);
+            s.alpha_r.fill(0.0);
+            s.seen.resize(nm, false);
+            s.seen.fill(false);
+        }
+        s.cands.clear();
+        s.flips.clear();
+        s.rho.resize_zeroed(m);
+        s.alpha_q.resize_zeroed(m);
+        s.tau.resize_zeroed(m);
+        s.delta.resize_zeroed(m);
+        s.scratch.resize_zeroed(m);
         Self {
             model,
             lp,
             m,
             n,
-            cost: lp.cost.clone(),
-            gamma: vec![1.0; m],
-            lo,
-            up,
-            x: vec![0.0; n + m],
-            d: vec![0.0; n + m],
-            status: vec![VarStatus::AtLower; n + m],
-            artificial: vec![false; n + m],
-            basis: Vec::with_capacity(m),
-            score: vec![0.0; m],
-            factor: None,
+            s,
+            factor: FactorSlot::None,
             big: 1e6,
             tol_p: settings.primal_tol,
             tol_d: settings.dual_tol,
@@ -770,58 +1214,61 @@ impl<'a> Work<'a> {
     }
 
     fn clamp_art_bounds(&self, j: usize) -> f64 {
-        match self.status[j] {
-            VarStatus::AtLower => (-self.big).min(self.up[j]),
-            _ => self.big.max(self.lo[j]),
+        match self.s.status[j] {
+            VarStatus::AtLower => (-self.big).min(self.s.up[j]),
+            _ => self.big.max(self.s.lo[j]),
         }
     }
 
     /// Places non-basic `j` at the dual-feasible side for reduced cost `dj`.
     fn place(&mut self, j: usize, dj: f64) {
-        let (lo, up) = (self.lo[j], self.up[j]);
-        self.artificial[j] = false;
+        let (lo, up) = (self.s.lo[j], self.s.up[j]);
+        self.s.artificial[j] = false;
         if lo == up {
-            self.status[j] = VarStatus::AtLower;
-            self.x[j] = lo;
+            self.s.status[j] = VarStatus::AtLower;
+            self.s.x[j] = lo;
         } else if dj > self.tol_d {
-            self.status[j] = VarStatus::AtLower;
+            self.s.status[j] = VarStatus::AtLower;
             if lo.is_finite() {
-                self.x[j] = lo;
+                self.s.x[j] = lo;
             } else {
-                self.artificial[j] = true;
-                self.x[j] = self.clamp_art_bounds(j);
+                self.s.artificial[j] = true;
+                self.s.x[j] = self.clamp_art_bounds(j);
             }
         } else if dj < -self.tol_d {
-            self.status[j] = VarStatus::AtUpper;
+            self.s.status[j] = VarStatus::AtUpper;
             if up.is_finite() {
-                self.x[j] = up;
+                self.s.x[j] = up;
             } else {
-                self.artificial[j] = true;
-                self.x[j] = self.clamp_art_bounds(j);
+                self.s.artificial[j] = true;
+                self.s.x[j] = self.clamp_art_bounds(j);
             }
         } else if lo.is_finite() {
-            self.status[j] = VarStatus::AtLower;
-            self.x[j] = lo;
+            self.s.status[j] = VarStatus::AtLower;
+            self.s.x[j] = lo;
         } else if up.is_finite() {
-            self.status[j] = VarStatus::AtUpper;
-            self.x[j] = up;
+            self.s.status[j] = VarStatus::AtUpper;
+            self.s.x[j] = up;
         } else {
-            self.status[j] = VarStatus::Free;
-            self.x[j] = 0.0;
+            self.s.status[j] = VarStatus::Free;
+            self.s.x[j] = 0.0;
         }
     }
 
     fn init_basis(&mut self, warm: Option<&WarmStart>) {
         let (n, m) = (self.n, self.m);
-        self.basis.clear();
+        self.s.basis.clear();
         match warm {
             Some(start) => {
-                self.gamma = start.weights.iter().map(|&g| f64::from(g)).collect();
+                for (dst, &g) in self.s.gamma.iter_mut().zip(&start.weights) {
+                    *dst = f64::from(g);
+                }
                 for j in 0..n + m {
                     match start.basis.status[j] {
                         VarStatus::Basic => {
-                            self.status[j] = VarStatus::Basic;
-                            self.basis.push(j);
+                            self.s.status[j] = VarStatus::Basic;
+                            self.s.artificial[j] = false;
+                            self.s.basis.push(j);
                         }
                         VarStatus::AtLower => self.place(j, 1.0),
                         VarStatus::AtUpper => self.place(j, -1.0),
@@ -830,44 +1277,60 @@ impl<'a> Work<'a> {
                 }
             }
             None => {
+                self.s.gamma.fill(1.0);
                 for j in 0..n {
-                    self.place(j, self.cost[j]);
+                    let cj = self.s.cost[j];
+                    self.place(j, cj);
                 }
                 for i in 0..m {
-                    self.status[n + i] = VarStatus::Basic;
-                    self.basis.push(n + i);
+                    self.s.status[n + i] = VarStatus::Basic;
+                    self.s.artificial[n + i] = false;
+                    self.s.basis.push(n + i);
                 }
             }
         }
     }
 
     /// Factorizes the basis, swapping dependent columns for logicals of unclaimed rows.
-    fn refactor(&mut self) -> Result<(), MineplanningError> {
-        stats::add(Counter::LpRefactorizations, 1);
+    fn refactor(&mut self, laps: &mut Laps) -> Result<(), MineplanningError> {
+        laps.count(Counter::LpRefactorizations);
         for _ in 0..3 {
-            let columns: Vec<&[(usize, f64)]> =
-                self.basis.iter().map(|&j| self.lp.column(j)).collect();
-            let clock = Instant::now();
+            let columns: Vec<ColRef<'_>> =
+                self.s.basis.iter().map(|&j| self.lp.col_ref(j)).collect();
+            #[cfg(target_arch = "x86_64")]
+            let t0 = stats::read_tick();
+            #[cfg(not(target_arch = "x86_64"))]
+            let t0 = Instant::now();
             let factored = BasisFactor::factor(self.m, &columns);
-            stats::add(Counter::LpFactorNs, clock.elapsed().as_nanos() as u64);
+            #[cfg(target_arch = "x86_64")]
+            laps.add_ticks(Counter::LpFactorNs, stats::read_tick().wrapping_sub(t0));
+            #[cfg(not(target_arch = "x86_64"))]
+            laps.add(Counter::LpFactorNs, t0.elapsed().as_nanos() as u64);
             match factored {
                 Ok(f) => {
-                    let basis_nonzeros: usize = columns.iter().map(|c| c.len()).sum();
-                    stats::add(Counter::LpBasisNonzeros, basis_nonzeros as u64);
-                    stats::add(Counter::LpFactorNonzeros, f.nnz() as u64);
-                    self.factor = Some(f);
+                    let basis_nonzeros: usize = columns
+                        .iter()
+                        .map(|c| match c {
+                            ColRef::Slice(idx, _) => idx.len(),
+                            ColRef::Logical(_) => 1,
+                        })
+                        .sum();
+                    laps.add(Counter::LpBasisNonzeros, basis_nonzeros as u64);
+                    laps.add(Counter::LpFactorNonzeros, f.nnz() as u64);
+                    self.factor = FactorSlot::Owned(Box::new(f));
                     return Ok(());
                 }
                 Err(def) => {
                     for (&k, &row) in def.positions.iter().zip(def.free_rows.iter()) {
-                        let out = self.basis[k];
+                        let out = self.s.basis[k];
                         let logical = self.n + row;
-                        self.place(out, self.d[out]);
+                        let dout = self.s.d[out];
+                        self.place(out, dout);
                         // The logical may already be non-basic elsewhere; it becomes basic here.
-                        self.status[logical] = VarStatus::Basic;
-                        self.artificial[logical] = false;
-                        self.basis[k] = logical;
-                        self.gamma[k] = 1.0;
+                        self.s.status[logical] = VarStatus::Basic;
+                        self.s.artificial[logical] = false;
+                        self.s.basis[k] = logical;
+                        self.s.gamma[k] = 1.0;
                     }
                 }
             }
@@ -883,49 +1346,54 @@ impl<'a> Work<'a> {
         fresh: &mut bool,
         laps: &mut Laps,
     ) -> Result<(), MineplanningError> {
-        self.refactor()?;
+        self.refactor(laps)?;
         self.recompute();
         *fresh = true;
         laps.lap(Counter::LpRefactorNs);
         Ok(())
     }
 
-    fn ftran_col(&self, j: usize, out: &mut SparseVec) {
-        out.clear();
-        for &(i, v) in self.lp.column(j) {
-            out.add(i, v);
+    #[inline]
+    fn ftran_col_into_alpha_q(&mut self, j: usize) {
+        self.s.alpha_q.clear();
+        if j >= self.n {
+            self.s.alpha_q.add(j - self.n, -1.0);
+        } else {
+            let s = self.lp.col_start[j];
+            let e = self.lp.col_start[j + 1];
+            for (&i, &v) in self.lp.col_idx[s..e].iter().zip(&self.lp.col_val[s..e]) {
+                self.s.alpha_q.add(i as usize, v);
+            }
         }
-        self.factor().ftran(out);
+        self.factor.as_ref().ftran(&mut self.s.alpha_q);
     }
 
-    fn factor(&self) -> &BasisFactor {
-        self.factor.as_ref().expect("factorized")
-    }
-
-    /// `B^{-T} c_B`.
-    fn duals(&self) -> Vec<f64> {
-        let mut y = SparseVec::new(self.m);
-        for (k, &j) in self.basis.iter().enumerate() {
-            y.add(k, self.cost[j]);
+    /// Computes `y = B^{-T} c_B` into `self.s.scratch` (zero allocations).
+    fn compute_duals_into_scratch(&mut self) {
+        self.s.scratch.clear();
+        for (k, &j) in self.s.basis.iter().enumerate() {
+            let cj = self.s.cost[j];
+            if cj != 0.0 {
+                self.s.scratch.add(k, cj);
+            }
         }
-        self.factor().btran(&mut y);
-        y.v
+        self.factor.as_ref().btran(&mut self.s.scratch);
     }
 
     /// Recomputes duals, repairs dual infeasibilities, then recomputes basic values.
     fn recompute(&mut self) {
-        let m = self.m;
-        let y = self.duals();
-        for j in 0..self.n + m {
-            if self.status[j] == VarStatus::Basic {
-                self.d[j] = 0.0;
+        let nm = self.n + self.m;
+        self.compute_duals_into_scratch();
+        for j in 0..nm {
+            if self.s.status[j] == VarStatus::Basic {
+                self.s.d[j] = 0.0;
                 continue;
             }
-            let dj = self.cost[j] - self.lp.dot_col(j, &y);
-            self.d[j] = dj;
-            let wrong = match self.status[j] {
-                VarStatus::AtLower => dj < -self.tol_d && self.lo[j] != self.up[j],
-                VarStatus::AtUpper => dj > self.tol_d && self.lo[j] != self.up[j],
+            let dj = self.s.cost[j] - self.lp.dot_col(j, &self.s.scratch.v);
+            self.s.d[j] = dj;
+            let wrong = match self.s.status[j] {
+                VarStatus::AtLower => dj < -self.tol_d && self.s.lo[j] != self.s.up[j],
+                VarStatus::AtUpper => dj > self.tol_d && self.s.lo[j] != self.s.up[j],
                 VarStatus::Free => dj.abs() > self.tol_d,
                 VarStatus::Basic => false,
             };
@@ -937,83 +1405,163 @@ impl<'a> Work<'a> {
     }
 
     fn recompute_primal(&mut self) {
-        let m = self.m;
-        let mut rhs = SparseVec::new(m);
-        for j in 0..self.n + m {
-            if self.status[j] == VarStatus::Basic {
+        let (n, m) = (self.n, self.m);
+        self.s.scratch.clear();
+        for j in 0..n {
+            if self.s.status[j] == VarStatus::Basic {
                 continue;
             }
-            let xj = self.x[j];
+            let xj = self.s.x[j];
             if xj == 0.0 {
                 continue;
             }
-            for &(i, v) in self.lp.column(j) {
-                rhs.v[i] -= v * xj;
+            let st = self.lp.col_start[j];
+            let en = self.lp.col_start[j + 1];
+            for (&i, &v) in self.lp.col_idx[st..en].iter().zip(&self.lp.col_val[st..en]) {
+                self.s.scratch.add(i as usize, -v * xj);
             }
         }
-        rhs.nz.extend(0..m);
-        self.factor().ftran(&mut rhs);
+        for i in 0..m {
+            let j = n + i;
+            if self.s.status[j] == VarStatus::Basic {
+                continue;
+            }
+            let xj = self.s.x[j];
+            if xj != 0.0 {
+                // Logical column has entry (i, -1.0), so -(-1.0) * xj = +xj.
+                self.s.scratch.add(i, xj);
+            }
+        }
+        self.factor.as_ref().ftran(&mut self.s.scratch);
         for k in 0..m {
-            self.set_basic(k, rhs.v[k]);
+            let val = self.s.scratch.v[k];
+            self.set_basic(k, val);
         }
     }
 
-    /// Gives the basic variable at position `k` the value `x` and scores it.
+    /// Gives the basic variable at position `k` the value `x`, scores it, and maintains
+    /// the $O(1)$ swap-remove infeasible-row list.
+    #[inline]
     fn set_basic(&mut self, k: usize, x: f64) {
-        let j = self.basis[k];
-        self.x[j] = x;
-        let by = if x < self.lo[j] - self.tol_p {
-            self.lo[j] - x
-        } else if x > self.up[j] + self.tol_p {
-            x - self.up[j]
+        let j = self.s.basis[k];
+        self.s.x[j] = x;
+        let lo = self.s.lo[j];
+        let up = self.s.up[j];
+        let by = if x < lo - self.tol_p {
+            lo - x
+        } else if x > up + self.tol_p {
+            x - up
         } else {
             0.0
         };
-        self.score[k] = by * by / self.gamma[k];
+        let sc = by * by / self.s.gamma[k];
+        self.s.score[k] = sc;
+        let pos = self.s.infeas_pos[k];
+        if sc > 0.0 {
+            if pos == NONE_U32 {
+                self.s.infeas_pos[k] = self.s.infeas_list.len() as u32;
+                self.s.infeas_list.push(k as u32);
+            }
+        } else if pos != NONE_U32 {
+            let last = self.s.infeas_list.pop().unwrap();
+            let p = pos as usize;
+            if p < self.s.infeas_list.len() {
+                self.s.infeas_list[p] = last;
+                self.s.infeas_pos[last as usize] = pos;
+            }
+            self.s.infeas_pos[k] = NONE_U32;
+        }
     }
 
-    /// Moves the basic values by `-step * alpha`.
-    fn move_basics(&mut self, step: f64, alpha: &SparseVec) {
-        for &k in &alpha.nz {
-            self.set_basic(k, self.x[self.basis[k]] - step * alpha.v[k]);
+    /// Moves the basic values by `-step * alpha` (where `alpha` is `self.s.delta` or `alpha_q`).
+    fn move_basics_delta(&mut self, step: f64) {
+        let len = self.s.delta.nz.len();
+        for idx in 0..len {
+            let k = self.s.delta.nz[idx];
+            let val = self.s.x[self.s.basis[k]] - step * self.s.delta.v[k];
+            self.set_basic(k, val);
+        }
+    }
+
+    fn move_basics_alpha_q(&mut self, step: f64) {
+        let len = self.s.alpha_q.nz.len();
+        for idx in 0..len {
+            let k = self.s.alpha_q.nz[idx];
+            let val = self.s.x[self.s.basis[k]] - step * self.s.alpha_q.v[k];
+            self.set_basic(k, val);
         }
     }
 
     /// Leaving row by dual steepest edge: the largest score, ties to the smaller variable
     /// index; under Bland's rule the smallest infeasible variable index.
     fn choose_leaving(&self, bland: bool) -> Option<usize> {
-        // Separate lanes let the compiler use vector instructions on the scan.
-        let mut lanes = [0.0_f64; 8];
-        let chunks = self.score.chunks_exact(8);
-        let tail = chunks.remainder().iter().fold(0.0_f64, |a, &s| a.max(s));
-        for chunk in chunks {
-            for (best, &s) in lanes.iter_mut().zip(chunk) {
-                *best = if s > *best { s } else { *best };
-            }
-        }
-        let best = lanes.iter().fold(tail, |a, &s| a.max(s));
-        if best == 0.0 {
+        if self.s.infeas_list.is_empty() {
             return None;
         }
-        let least = if bland { f64::MIN_POSITIVE } else { best };
-        (0..self.m)
-            .filter(|&r| self.score[r] >= least)
-            .min_by_key(|&r| self.basis[r])
+        if bland {
+            let mut best_r = usize::MAX;
+            let mut best_b = usize::MAX;
+            for &r32 in &self.s.infeas_list {
+                let r = r32 as usize;
+                let b = self.s.basis[r];
+                if b < best_b {
+                    best_b = b;
+                    best_r = r;
+                }
+            }
+            return (best_r != usize::MAX).then_some(best_r);
+        }
+        if self.s.infeas_list.len() * 8 <= self.m {
+            let mut best_score = 0.0_f64;
+            let mut best_r = usize::MAX;
+            let mut best_b = usize::MAX;
+            for &r32 in &self.s.infeas_list {
+                let r = r32 as usize;
+                let sc = self.s.score[r];
+                if sc > best_score || (sc == best_score && self.s.basis[r] < best_b) {
+                    best_score = sc;
+                    best_r = r;
+                    best_b = self.s.basis[r];
+                }
+            }
+            return (best_r != usize::MAX).then_some(best_r);
+        }
+        choose_leaving_dense(&self.s.score, &self.s.basis)
     }
 
-    /// `||B alpha - a_q||_inf` for the basis columns and the entering column `a_q`, with
-    /// `r` as workspace.
-    fn residual(&self, alpha: &SparseVec, q: usize, r: &mut SparseVec) -> f64 {
-        r.clear();
-        for &k in &alpha.nz {
-            for &(i, v) in self.lp.column(self.basis[k]) {
-                r.add(i, v * alpha.v[k]);
+    /// `||B alpha_q - a_q||_inf` for the basis columns and entering column `a_q`, using
+    /// `self.s.delta` as workspace.
+    fn residual_alpha_q(&mut self, q: usize) -> f64 {
+        let n = self.n;
+        self.s.delta.clear();
+        for idx in 0..self.s.alpha_q.nz.len() {
+            let k = self.s.alpha_q.nz[idx];
+            let ak = self.s.alpha_q.v[k];
+            let bk = self.s.basis[k];
+            if bk >= n {
+                self.s.delta.add(bk - n, -ak);
+            } else {
+                let st = self.lp.col_start[bk];
+                let en = self.lp.col_start[bk + 1];
+                for (&i, &v) in self.lp.col_idx[st..en].iter().zip(&self.lp.col_val[st..en]) {
+                    self.s.delta.add(i as usize, v * ak);
+                }
             }
         }
-        for &(i, v) in self.lp.column(q) {
-            r.add(i, -v);
+        if q >= n {
+            self.s.delta.add(q - n, 1.0);
+        } else {
+            let st = self.lp.col_start[q];
+            let en = self.lp.col_start[q + 1];
+            for (&i, &v) in self.lp.col_idx[st..en].iter().zip(&self.lp.col_val[st..en]) {
+                self.s.delta.add(i as usize, -v);
+            }
         }
-        r.nz.iter().fold(0.0_f64, |a, &i| a.max(r.v[i].abs()))
+        self.s
+            .delta
+            .nz
+            .iter()
+            .fold(0.0_f64, |a, &i| a.max(self.s.delta.v[i].abs()))
     }
 
     /// Lexicographic cost perturbation: every non-basic, non-fixed cost moves away from
@@ -1021,42 +1569,40 @@ impl<'a> Work<'a> {
     /// so tied dual ratios separate. Basic costs stay, so the duals do not change.
     fn perturb(&mut self) {
         for j in 0..self.n + self.m {
-            if self.status[j] == VarStatus::Basic || self.lo[j] == self.up[j] {
+            if self.s.status[j] == VarStatus::Basic || self.s.lo[j] == self.s.up[j] {
                 continue;
             }
             let h = splitmix64_unit((j as u64).wrapping_add(0x9e37_79b9_7f4a_7c15));
             let delta = PERTURBATION * (1.0 + self.lp.cost[j].abs()) * (1.0 + h);
-            let sign = match self.status[j] {
+            let sign = match self.s.status[j] {
                 VarStatus::AtLower => 1.0,
                 VarStatus::AtUpper => -1.0,
                 _ => 0.0,
             };
-            self.cost[j] += sign * delta;
-            self.d[j] += sign * delta;
+            self.s.cost[j] += sign * delta;
+            self.s.d[j] += sign * delta;
         }
     }
 
     /// Shifts the cost of non-basic `j` so that its reduced cost is zero, when it has the
-    /// wrong sign or `j` is `entering`, and returns the change of the cost. The Harris test
-    /// lets reduced costs end up to the tolerance on the wrong side. Left there, a later pivot
-    /// on such a column zeroes its reduced cost and not the duals behind it, and when the duals
-    /// are recomputed the gap comes back as bound flips that undo the progress: a cycle.
+    /// wrong sign or `j` is `entering`, and returns the change of the cost.
+    #[inline]
     fn shift(&mut self, j: usize, entering: bool) -> f64 {
-        let d = self.d[j];
-        let wrong = match self.status[j] {
+        let d = self.s.d[j];
+        let wrong = match self.s.status[j] {
             VarStatus::AtLower => d < 0.0,
             VarStatus::AtUpper => d > 0.0,
             VarStatus::Free => true,
             VarStatus::Basic => false,
         };
         if !(wrong || entering)
-            || d.abs() <= SHIFT_MIN * (1.0 + self.cost[j].abs())
-            || self.lo[j] == self.up[j]
+            || d.abs() <= SHIFT_MIN * (1.0 + self.s.cost[j].abs())
+            || self.s.lo[j] == self.s.up[j]
         {
             return 0.0;
         }
-        self.cost[j] -= d;
-        self.d[j] = 0.0;
+        self.s.cost[j] -= d;
+        self.s.d[j] = 0.0;
         -d
     }
 
@@ -1064,8 +1610,8 @@ impl<'a> Work<'a> {
     fn enlarge(&mut self) {
         self.big *= 100.0;
         for j in 0..self.n + self.m {
-            if self.artificial[j] {
-                self.x[j] = self.clamp_art_bounds(j);
+            if self.s.artificial[j] {
+                self.s.x[j] = self.clamp_art_bounds(j);
             }
         }
         self.recompute_primal();
@@ -1073,18 +1619,17 @@ impl<'a> Work<'a> {
 
     /// True when non-basic `j` can move without bound in the direction that lowers the
     /// cost, every basic variable staying feasible: a primal ray.
-    fn is_ray(&self, j: usize) -> bool {
-        let mut alpha = SparseVec::new(self.m);
-        self.ftran_col(j, &mut alpha);
+    fn is_ray(&mut self, j: usize) -> bool {
+        self.ftran_col_into_alpha_q(j);
         // Decreasing cost: x_j moves by -sign(d_j) * t, so x_B moves by sign(d_j) * t * alpha.
-        let dir = self.d[j].signum();
-        for &k in &alpha.nz {
-            let b = self.basis[k];
-            let step = dir * alpha.v[k];
-            if step > PIVOT_TOL && self.up[b].is_finite() {
+        let dir = self.s.d[j].signum();
+        for &k in &self.s.alpha_q.nz {
+            let b = self.s.basis[k];
+            let step = dir * self.s.alpha_q.v[k];
+            if step > PIVOT_TOL && self.s.up[b].is_finite() {
                 return false;
             }
-            if step < -PIVOT_TOL && self.lo[b].is_finite() {
+            if step < -PIVOT_TOL && self.s.lo[b].is_finite() {
                 return false;
             }
         }
@@ -1093,15 +1638,18 @@ impl<'a> Work<'a> {
 
     fn run(
         &mut self,
-        warm: Option<&WarmStart>,
+        warm: Option<&'w WarmStart>,
         max_iter: usize,
+        laps: &mut Laps,
     ) -> Result<(LpStatus, usize), MineplanningError> {
         let (n, m) = (self.n, self.m);
-        let mut laps = Laps::new();
         self.init_basis(warm);
-        self.factor = warm.and_then(|w| w.factor.clone());
+        self.factor = match warm.and_then(|w| w.factor.as_ref()) {
+            Some(f) => FactorSlot::Borrowed(f),
+            None => FactorSlot::None,
+        };
         if self.factor.is_none() {
-            self.refactor()?;
+            self.refactor(laps)?;
         }
         self.recompute();
         laps.lap(Counter::LpRefactorNs);
@@ -1116,28 +1664,25 @@ impl<'a> Work<'a> {
         let (mut rise, mut best) = (0.0_f64, 0.0_f64);
         let mut fresh = true;
         let mut enlargements = 0usize;
-        // The pivot row over the non-basic columns, zero outside `touched`.
-        let mut alpha_r = vec![0.0; n + m];
-        let mut seen = vec![false; n + m];
-        let mut touched: Vec<usize> = Vec::new();
-        // Row `r` of B^{-1}, the entering column, the weight update and the bound flips.
-        let [mut rho, mut alpha_q, mut tau, mut delta] = [(); 4].map(|()| SparseVec::new(m));
+        let mut used_seen = false;
         loop {
-            let rebuild = REFACTOR_DRAG * (self.lp.entries.len() + self.factor().nnz());
-            if self.factor().updates() >= self.refactor_interval || self.factor().drag() > rebuild {
-                self.refresh_basis(&mut fresh, &mut laps)?;
+            let rebuild = REFACTOR_DRAG * (self.lp.nnz_total() + self.factor.as_ref().nnz());
+            if self.factor.as_ref().updates() >= self.refactor_interval
+                || self.factor.as_ref().drag() > rebuild
+            {
+                self.refresh_basis(&mut fresh, laps)?;
             }
             let Some(r) = self.choose_leaving(bland) else {
                 if !fresh || shifted {
                     if !fresh {
-                        self.refactor()?;
+                        self.refactor(laps)?;
                         fresh = true;
                     }
                     if shifted {
                         // Optimal for the working costs: go back to the model's. Any reduced
                         // cost that now has the wrong sign moves its variable to the other
                         // bound and the dual simplex goes on.
-                        self.cost.copy_from_slice(&self.lp.cost);
+                        self.s.cost.copy_from_slice(&self.lp.cost);
                         shifted = false;
                         rounds += 1;
                         (stalled, rise, best) = (0, 0.0, 0.0);
@@ -1148,10 +1693,10 @@ impl<'a> Work<'a> {
                 }
                 let mut changed = false;
                 for j in 0..n + m {
-                    if !self.artificial[j] || self.status[j] == VarStatus::Basic {
+                    if !self.s.artificial[j] || self.s.status[j] == VarStatus::Basic {
                         continue;
                     }
-                    if self.d[j].abs() <= self.tol_d {
+                    if self.s.d[j].abs() <= self.tol_d {
                         self.place(j, 0.0);
                         changed = true;
                     } else if self.is_ray(j) {
@@ -1162,7 +1707,7 @@ impl<'a> Work<'a> {
                     self.recompute_primal();
                     continue;
                 }
-                if self.artificial.iter().any(|&a| a) {
+                if self.s.artificial.iter().any(|&a| a) {
                     enlargements += 1;
                     if enlargements > 5 {
                         return Ok((LpStatus::Unbounded, iters));
@@ -1181,52 +1726,75 @@ impl<'a> Work<'a> {
             if bland {
                 laps.count(Counter::LpBlandIterations);
             }
-            if iters & 255 == 0 {
-                laps.flush();
+
+            let p = self.s.basis[r];
+            let below = self.s.x[p] < self.s.lo[p];
+            let sigma = if below { 1.0 } else { -1.0 };
+            let target = if below { self.s.lo[p] } else { self.s.up[p] };
+            self.s.rho.clear();
+            self.s.rho.add(r, 1.0);
+            self.factor.as_ref().btran(&mut self.s.rho);
+            laps.lap(Counter::LpBtranNs);
+
+            if used_seen {
+                for j in self.s.touched.drain(..) {
+                    self.s.alpha_r[j] = 0.0;
+                    self.s.seen[j] = false;
+                }
+            } else {
+                for j in self.s.touched.drain(..) {
+                    self.s.alpha_r[j] = 0.0;
+                }
             }
 
-            let p = self.basis[r];
-            let below = self.x[p] < self.lo[p];
-            let sigma = if below { 1.0 } else { -1.0 };
-            let target = if below { self.lo[p] } else { self.up[p] };
-            rho.clear();
-            rho.add(r, 1.0);
-            self.factor().btran(&mut rho);
-            laps.lap(Counter::LpBtranNs);
-            for j in touched.drain(..) {
-                alpha_r[j] = 0.0;
-                seen[j] = false;
-            }
-            for &i in &rho.nz {
-                let y = rho.v[i];
-                for &(j, v) in &self.lp.by_row[self.lp.row_start[i]..self.lp.row_start[i + 1]] {
-                    if self.status[j] == VarStatus::Basic {
+            if self.s.rho.nz.len() == 1 {
+                used_seen = false;
+                let i = self.s.rho.nz[0];
+                let y = self.s.rho.v[i];
+                let rs = self.lp.row_start[i];
+                let re = self.lp.row_start[i + 1];
+                for (&j32, &v) in self.lp.row_idx[rs..re].iter().zip(&self.lp.row_val[rs..re]) {
+                    let j = j32 as usize;
+                    if self.s.status[j] == VarStatus::Basic {
                         continue;
                     }
-                    if !seen[j] {
-                        seen[j] = true;
-                        touched.push(j);
+                    self.s.touched.push(j);
+                    self.s.alpha_r[j] = v * y;
+                }
+            } else {
+                used_seen = true;
+                for &i in &self.s.rho.nz {
+                    let y = self.s.rho.v[i];
+                    let rs = self.lp.row_start[i];
+                    let re = self.lp.row_start[i + 1];
+                    for (&j32, &v) in self.lp.row_idx[rs..re].iter().zip(&self.lp.row_val[rs..re]) {
+                        let j = j32 as usize;
+                        if self.s.status[j] == VarStatus::Basic {
+                            continue;
+                        }
+                        if !self.s.seen[j] {
+                            self.s.seen[j] = true;
+                            self.s.touched.push(j);
+                        }
+                        self.s.alpha_r[j] += v * y;
                     }
-                    alpha_r[j] += v * y;
                 }
             }
             laps.lap(Counter::LpRowNs);
 
-            let infeasible_by = (self.x[p] - target).abs();
+            let infeasible_by = (self.s.x[p] - target).abs();
             let exact = rounds >= self.max_rounds;
-            let Some((q, t, flips)) =
-                self.ratio_test(&alpha_r, &touched, sigma, infeasible_by, exact, bland)
-            else {
+            let Some((q, t)) = self.ratio_test(sigma, infeasible_by, exact, bland) else {
                 if !fresh {
-                    self.refresh_basis(&mut fresh, &mut laps)?;
+                    self.refresh_basis(&mut fresh, laps)?;
                     continue;
                 }
                 let helps = (0..n + m).any(|j| {
-                    self.artificial[j]
-                        && self.status[j] != VarStatus::Basic
-                        && match self.status[j] {
-                            VarStatus::AtLower => sigma * alpha_r[j] > PIVOT_TOL,
-                            _ => sigma * alpha_r[j] < -PIVOT_TOL,
+                    self.s.artificial[j]
+                        && self.s.status[j] != VarStatus::Basic
+                        && match self.s.status[j] {
+                            VarStatus::AtLower => sigma * self.s.alpha_r[j] > PIVOT_TOL,
+                            _ => sigma * self.s.alpha_r[j] < -PIVOT_TOL,
                         }
                 });
                 if helps && enlargements < 5 {
@@ -1238,106 +1806,121 @@ impl<'a> Work<'a> {
             };
             laps.lap(Counter::LpRatioNs);
 
-            self.ftran_col(q, &mut alpha_q);
-            let piv = alpha_q.v[r];
-            // Row and column computations of the pivot must agree, and the column must
-            // solve B alpha = a_q, or the factors drifted.
-            let col_norm = self
-                .lp
-                .column(q)
-                .iter()
-                .fold(1.0_f64, |a, &(_, v)| a.max(v.abs()));
-            let drifted = (piv - alpha_r[q]).abs() > 1e-7 * (1.0 + piv.abs())
+            self.ftran_col_into_alpha_q(q);
+            let piv = self.s.alpha_q.v[r];
+            // Row and column computations of the pivot must agree every iteration; run the
+            // full residual check periodically or whenever pivot disagreement rises.
+            let piv_diff = (piv - self.s.alpha_r[q]).abs();
+            let check_full = !fresh
+                && (self.factor.as_ref().updates().is_multiple_of(16)
+                    || piv_diff > 1e-10 * (1.0 + piv.abs()));
+            let drifted = piv_diff > 1e-7 * (1.0 + piv.abs())
                 || piv.abs() < PIVOT_TOL
-                || (!fresh && self.residual(&alpha_q, q, &mut delta) > RESIDUAL_TOL * col_norm);
+                || (check_full && {
+                    let col_norm = self.lp.col_norm(q);
+                    self.residual_alpha_q(q) > RESIDUAL_TOL * col_norm
+                });
             if drifted {
                 if fresh {
                     return Err(MineplanningError::SolverError {
                         solver: "simplex",
                         message: format!(
                             "pivot {piv} disagrees with its row value {} on a fresh factorization",
-                            alpha_r[q]
+                            self.s.alpha_r[q]
                         ),
                     });
                 }
-                self.refresh_basis(&mut fresh, &mut laps)?;
+                self.refresh_basis(&mut fresh, laps)?;
                 continue;
             }
 
             // Bound flips of the long-step ratio test move the basic values first.
-            if !flips.is_empty() {
-                delta.clear();
-                for &j in &flips {
-                    let (new_x, new_status) = match self.status[j] {
-                        VarStatus::AtLower => (self.up[j], VarStatus::AtUpper),
-                        _ => (self.lo[j], VarStatus::AtLower),
+            if !self.s.flips.is_empty() {
+                self.s.delta.clear();
+                for fi in 0..self.s.flips.len() {
+                    let j = self.s.flips[fi];
+                    let (new_x, new_status) = match self.s.status[j] {
+                        VarStatus::AtLower => (self.s.up[j], VarStatus::AtUpper),
+                        _ => (self.s.lo[j], VarStatus::AtLower),
                     };
-                    let dx = new_x - self.x[j];
-                    rise += self.d[j] * dx;
-                    self.x[j] = new_x;
-                    self.status[j] = new_status;
-                    for &(i, v) in self.lp.column(j) {
-                        delta.add(i, v * dx);
+                    let dx = new_x - self.s.x[j];
+                    rise += self.s.d[j] * dx;
+                    self.s.x[j] = new_x;
+                    self.s.status[j] = new_status;
+                    if j >= n {
+                        self.s.delta.add(j - n, -dx);
+                    } else {
+                        let st = self.lp.col_start[j];
+                        let en = self.lp.col_start[j + 1];
+                        for (&i, &v) in self.lp.col_idx[st..en].iter().zip(&self.lp.col_val[st..en])
+                        {
+                            self.s.delta.add(i as usize, v * dx);
+                        }
                     }
                 }
-                self.factor().ftran(&mut delta);
-                self.move_basics(1.0, &delta);
+                self.factor.as_ref().ftran(&mut self.s.delta);
+                self.move_basics_delta(1.0);
             }
             laps.lap(Counter::LpFtranNs);
 
-            let theta = (self.x[p] - target) / piv;
-            rise += t * sigma * (target - self.x[p]);
-            for &j in &touched {
-                self.d[j] += sigma * t * alpha_r[j];
-                let shift = self.shift(j, j == q);
-                if shift != 0.0 {
-                    rise += shift * self.x[j];
+            let inv_piv = 1.0 / piv;
+            let theta = (self.s.x[p] - target) / piv;
+            rise += t * sigma * (target - self.s.x[p]);
+            let st_mul = sigma * t;
+            for ti in 0..self.s.touched.len() {
+                let j = self.s.touched[ti];
+                self.s.d[j] += st_mul * self.s.alpha_r[j];
+                let sh = self.shift(j, j == q);
+                if sh != 0.0 {
+                    rise += sh * self.s.x[j];
                     shifted = true;
                 }
             }
-            self.d[q] = 0.0;
-            self.d[p] = sigma * t;
+            self.s.d[q] = 0.0;
+            self.s.d[p] = st_mul;
 
             // Dual steepest-edge update (Forrest and Goldfarb), with tau = B^{-1} rho_r.
-            tau.clear();
+            self.s.tau.clear();
             let mut gamma_r = 0.0;
-            for &i in &rho.nz {
-                gamma_r += rho.v[i] * rho.v[i];
-                tau.add(i, rho.v[i]);
+            for idx in 0..self.s.rho.nz.len() {
+                let i = self.s.rho.nz[idx];
+                let ri = self.s.rho.v[i];
+                gamma_r += ri * ri;
+                self.s.tau.add(i, ri);
             }
-            self.factor().ftran(&mut tau);
-            for &k in &alpha_q.nz {
+            self.factor.as_ref().ftran(&mut self.s.tau);
+            for &k in &self.s.alpha_q.nz {
                 if k == r {
                     continue;
                 }
-                let ratio = alpha_q.v[k] / piv;
-                let g = self.gamma[k] - 2.0 * ratio * tau.v[k] + ratio * ratio * gamma_r;
-                self.gamma[k] = g.max(GAMMA_FLOOR);
+                let ratio = self.s.alpha_q.v[k] * inv_piv;
+                let g = self.s.gamma[k] - 2.0 * ratio * self.s.tau.v[k] + ratio * ratio * gamma_r;
+                self.s.gamma[k] = g.max(GAMMA_FLOOR);
             }
-            self.gamma[r] = (gamma_r / (piv * piv)).max(GAMMA_FLOOR);
+            self.s.gamma[r] = (gamma_r / (piv * piv)).max(GAMMA_FLOOR);
 
-            self.move_basics(theta, &alpha_q);
-            self.x[p] = target;
-            self.status[p] = if sigma > 0.0 {
+            self.move_basics_alpha_q(theta);
+            self.s.x[p] = target;
+            self.s.status[p] = if sigma > 0.0 {
                 VarStatus::AtLower
             } else {
                 VarStatus::AtUpper
             };
-            self.artificial[p] = false;
-            self.status[q] = VarStatus::Basic;
-            self.artificial[q] = false;
-            self.basis[r] = q;
-            self.set_basic(r, self.x[q] + theta);
+            self.s.artificial[p] = false;
+            self.s.status[q] = VarStatus::Basic;
+            self.s.artificial[q] = false;
+            self.s.basis[r] = q;
+            let new_xq = self.s.x[q] + theta;
+            self.set_basic(r, new_xq);
             laps.lap(Counter::LpUpdateNs);
             if self
                 .factor
-                .as_mut()
-                .expect("factorized")
-                .replace(r, self.lp.column(q))
+                .make_mut()
+                .replace(r, self.lp.col_ref(q), &mut self.s.delta)
             {
                 fresh = false;
             } else {
-                self.refresh_basis(&mut fresh, &mut laps)?;
+                self.refresh_basis(&mut fresh, laps)?;
             }
             laps.lap(Counter::LpReplaceNs);
 
@@ -1362,32 +1945,32 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// Entering variable, dual step length, and bound flips for leaving direction `sigma`
-    /// and primal infeasibility `infeasible_by` of the leaving variable. The pivot row
-    /// `alpha_r` is zero outside the non-basic columns `touched`.
-    ///
-    /// Long-step (bound-flipping) pass: breakpoints are taken by increasing ratio; a boxed
-    /// candidate whose flip leaves the dual objective slope positive is flipped to its other
-    /// bound instead of entering. The entering variable comes from a Harris two-pass test
-    /// over the remaining candidates, or without tolerance when `exact`.
+    /// Entering variable and dual step length (storing bound flips in `self.s.flips`) for
+    /// leaving direction `sigma` and primal infeasibility `infeasible_by` of the leaving
+    /// variable. Uses reused scratch buffers, a zero-sort $O(k)$ fast path when 0 flips occur,
+    /// and Floyd min-heapify + pop when flips occur, preserving exact `(ratio, j)` tie-breaking.
     fn ratio_test(
-        &self,
-        alpha_r: &[f64],
-        touched: &[usize],
+        &mut self,
         sigma: f64,
         infeasible_by: f64,
         exact: bool,
         bland: bool,
-    ) -> Option<(usize, f64, Vec<usize>)> {
-        // (j, |alpha|, ratio, harris bound)
-        let mut cands: Vec<(usize, f64, f64, f64)> = Vec::new();
-        for &j in touched {
-            let st = self.status[j];
-            if self.lo[j] == self.up[j] {
+    ) -> Option<(usize, f64)> {
+        let s = &mut *self.s;
+        s.cands.clear();
+        s.flips.clear();
+        let mut min_idx = 0usize;
+        let mut min_ratio = f64::INFINITY;
+        let mut min_j = usize::MAX;
+        let mut min_harris = f64::INFINITY;
+
+        for &j in &s.touched {
+            let st = s.status[j];
+            if s.lo[j] == s.up[j] {
                 continue;
             }
-            let a = sigma * alpha_r[j];
-            let dj = self.d[j];
+            let a = sigma * s.alpha_r[j];
+            let dj = s.d[j];
             let (ok, slack) = match st {
                 VarStatus::AtLower => (a < -PIVOT_TOL, dj.max(0.0)),
                 VarStatus::AtUpper => (a > PIVOT_TOL, (-dj).max(0.0)),
@@ -1398,50 +1981,81 @@ impl<'a> Work<'a> {
                 continue;
             }
             let aa = a.abs();
+            let ratio = slack / aa;
             let room = match st {
                 VarStatus::AtLower => dj + self.tol_d,
                 VarStatus::AtUpper => -dj + self.tol_d,
                 _ => self.tol_d,
             };
-            cands.push((j, aa, slack / aa, room.max(0.0) / aa));
+            let harris = room.max(0.0) / aa;
+            let idx = s.cands.len();
+            s.cands.push((j, aa, ratio, harris));
+            if ratio < min_ratio || (ratio == min_ratio && j < min_j) {
+                min_ratio = ratio;
+                min_j = j;
+                min_idx = idx;
+            }
+            if harris < min_harris {
+                min_harris = harris;
+            }
         }
-        if cands.is_empty() {
+        if s.cands.is_empty() {
             return None;
         }
         if bland {
-            let min_ratio = cands.iter().map(|c| c.2).fold(f64::INFINITY, f64::min);
-            let c = cands
+            let limit = min_ratio + 1e-12 * (1.0 + min_ratio);
+            let c = s
+                .cands
                 .iter()
-                .filter(|c| c.2 <= min_ratio + 1e-12 * (1.0 + min_ratio))
+                .filter(|c| c.2 <= limit)
                 .min_by_key(|c| c.0)?;
-            return Some((c.0, c.2, Vec::new()));
+            return Some((c.0, c.2));
         }
-        cands.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
-        let mut slope = infeasible_by;
-        let mut start = 0;
-        let mut flips = Vec::new();
-        while start + 1 < cands.len() {
-            let (j, aa, _, _) = cands[start];
-            let range = self.up[j] - self.lo[j];
-            if self.artificial[j] || self.status[j] == VarStatus::Free || !range.is_finite() {
-                break;
+
+        // Fast O(k) path when the minimum-ratio candidate cannot flip (0 flips, zero sorting).
+        let (j0, aa0, r0, _) = s.cands[min_idx];
+        let can_flip_first =
+            s.cands.len() > 1 && !s.artificial[j0] && s.status[j0] != VarStatus::Free && {
+                let range = s.up[j0] - s.lo[j0];
+                range.is_finite() && infeasible_by - aa0 * range > 0.0
+            };
+
+        let bound = if !can_flip_first {
+            if exact {
+                r0 + 1e-12 * (1.0 + r0)
+            } else {
+                min_harris
             }
-            let next = slope - aa * range;
-            if next <= 0.0 {
-                break;
-            }
-            slope = next;
-            flips.push(j);
-            start += 1;
-        }
-        let rest = &cands[start..];
-        let bound = if exact {
-            rest[0].2 + 1e-12 * (1.0 + rest[0].2)
         } else {
-            rest.iter().map(|c| c.3).fold(f64::INFINITY, f64::min)
+            // Floyd heapify in O(k) and pop flipped breakpoints in O(flips * log k).
+            for i in (0..s.cands.len() / 2).rev() {
+                sift_down(&mut s.cands, i);
+            }
+            let mut slope = infeasible_by;
+            while s.cands.len() > 1 {
+                let (j, aa, _, _) = s.cands[0];
+                let range = s.up[j] - s.lo[j];
+                if s.artificial[j] || s.status[j] == VarStatus::Free || !range.is_finite() {
+                    break;
+                }
+                let next = slope - aa * range;
+                if next <= 0.0 {
+                    break;
+                }
+                slope = next;
+                s.flips.push(j);
+                s.cands.swap_remove(0);
+                sift_down(&mut s.cands, 0);
+            }
+            if exact {
+                s.cands[0].2 + 1e-12 * (1.0 + s.cands[0].2)
+            } else {
+                s.cands.iter().map(|c| c.3).fold(f64::INFINITY, f64::min)
+            }
         };
+
         let mut best: Option<(usize, f64, f64)> = None;
-        for &(j, aa, ratio, _) in rest {
+        for &(j, aa, ratio, _) in &s.cands {
             if ratio <= bound {
                 let better = match best {
                     None => true,
@@ -1453,35 +2067,72 @@ impl<'a> Work<'a> {
             }
         }
         let (q, _, t) = best?;
-        Some((q, t, flips))
+        Some((q, t))
+    }
+
+    /// Objective value `c^T x` in the model's sense, without allocating `LpSolution`.
+    fn objective_only(&self) -> f64 {
+        let mut obj = 0.0;
+        for j in 0..self.n {
+            obj += self.model.obj[j] * (self.s.x[j] * self.lp.col_scale[j]);
+        }
+        obj
+    }
+
+    /// Valid Lagrangian dual bound in the model's sense from the current basis duals
+    /// `y = B^{-T} c_B`, using the original unperturbed costs. Always valid by weak duality
+    /// when every non-zero reduced cost faces a finite bound.
+    fn dual_bound_in_model_sense(&mut self) -> Option<f64> {
+        let nm = self.n + self.m;
+        self.compute_duals_into_scratch();
+        let y = &self.s.scratch.v;
+        let mut dual_sum = 0.0_f64;
+        for j in 0..nm {
+            let dj = self.lp.cost[j] - self.lp.dot_col(j, y);
+            if dj > 0.0 {
+                if !self.s.lo[j].is_finite() {
+                    return None;
+                }
+                dual_sum += dj * self.s.lo[j];
+            } else if dj < 0.0 {
+                if !self.s.up[j].is_finite() {
+                    return None;
+                }
+                dual_sum += dj * self.s.up[j];
+            }
+        }
+        Some(self.model.sense.sign() * dual_sum)
     }
 
     /// The final basis with its steepest-edge weights and factors.
-    fn warm_start(mut self) -> WarmStart {
+    fn warm_start(self) -> WarmStart {
         let mut sorted: Vec<usize> = (0..self.m).collect();
-        sorted.sort_unstable_by_key(|&k| self.basis[k]);
-        if let Some(f) = self.factor.as_mut() {
+        sorted.sort_unstable_by_key(|&k| self.s.basis[k]);
+        let mut factor = self.factor.into_owned();
+        if let Some(f) = factor.as_mut() {
             f.reorder(&sorted);
         }
         WarmStart {
             basis: Basis {
-                status: self.status,
+                status: self.s.status.clone(),
             },
             weights: sorted
                 .iter()
-                .map(|&k| self.gamma[k].min(f64::from(f32::MAX)) as f32)
+                .map(|&k| self.s.gamma[k].min(f64::from(f32::MAX)) as f32)
                 .collect(),
-            factor: self.factor,
+            factor,
         }
     }
 
-    fn solution(&self, iterations: usize) -> LpSolution {
+    fn solution(&mut self, iterations: usize) -> LpSolution {
         let (n, m) = (self.n, self.m);
         let model = self.model;
         let sign = model.sense.sign();
-        let x: Vec<f64> = (0..n).map(|j| self.x[j] * self.lp.col_scale[j]).collect();
-        let y = self.duals();
-        let row_duals: Vec<f64> = (0..m).map(|i| sign * y[i] * self.lp.row_scale[i]).collect();
+        let x: Vec<f64> = (0..n).map(|j| self.s.x[j] * self.lp.col_scale[j]).collect();
+        self.compute_duals_into_scratch();
+        let row_duals: Vec<f64> = (0..m)
+            .map(|i| sign * self.s.scratch.v[i] * self.lp.row_scale[i])
+            .collect();
         let reduced_costs: Vec<f64> = (0..n)
             .map(|j| {
                 model.obj[j]
@@ -2151,9 +2802,19 @@ pub(crate) mod tests {
         let solve = |lp: &LpModel, max_rounds: usize| {
             let scaled = ScaledLp::new(lp);
             let settings = LpSettings::default();
-            let mut work = Work::new(lp, &scaled, lp.col_lower(), lp.col_upper(), &settings);
+            let mut scratch = SimplexScratch::default();
+            let mut laps = Laps::new();
+            let mut work = Work::from_scratch(
+                &mut scratch,
+                lp,
+                &scaled,
+                lp.col_lower(),
+                lp.col_upper(),
+                None,
+                &settings,
+            );
             work.max_rounds = max_rounds;
-            let (status, iterations) = work.run(None, 100_000).unwrap();
+            let (status, iterations) = work.run(None, 100_000, &mut laps).unwrap();
             (status, work.solution(iterations).objective)
         };
         for trial in 0..60 {
@@ -2178,5 +2839,106 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn choose_leaving_dense_simd_matches_scalar() {
+        let mut rng = Rng::new(0xA7E2_F4A0);
+        // Edge cases: empty, all zero, single element, subnormal, ties.
+        assert_eq!(choose_leaving_dense(&[], &[]), None);
+        assert_eq!(
+            choose_leaving_dense(&[0.0; 17], &(0..17).collect::<Vec<_>>()),
+            None
+        );
+        assert_eq!(choose_leaving_dense(&[f64::from_bits(1)], &[42]), Some(0));
+        let tied = vec![0.0, 2.5, 2.5, 0.0, 2.5, 1.0, 2.5, 0.0, 2.5];
+        let basis_tied = vec![9, 7, 3, 1, 5, 2, 3, 0, 1];
+        assert_eq!(
+            choose_leaving_dense(&tied, &basis_tied),
+            choose_leaving_dense_scalar(&tied, &basis_tied)
+        );
+        for m in 1..=97 {
+            let mut score = vec![0.0; m];
+            let mut basis: Vec<usize> = (0..m).collect();
+            for i in (1..m).rev() {
+                basis.swap(i, rng.int(0, i as i64) as usize);
+            }
+            for s in &mut score {
+                let r = rng.int(0, 6);
+                *s = match r {
+                    0..=2 => 0.0,
+                    3 => 1.5, // frequent ties
+                    4 => f64::from_bits(1),
+                    _ => rng.range(0.0, 100.0),
+                };
+            }
+            let got = choose_leaving_dense(&score, &basis);
+            let want = choose_leaving_dense_scalar(&score, &basis);
+            assert_eq!(got, want, "m={m}");
+        }
+    }
+
+    #[test]
+    fn dual_bound_probe_returns_valid_bound_on_iteration_limit() {
+        let mut rng = Rng::new(1337);
+        let full = SimplexSolver::default();
+        let capped = SimplexSolver::new(LpSettings {
+            max_iterations: Some(3),
+            ..LpSettings::default()
+        });
+        let mut checked_capped = 0;
+        for trial in 0..40 {
+            let sense = if trial % 2 == 0 {
+                Sense::Maximize
+            } else {
+                Sense::Minimize
+            };
+            let lp = random_lp(&mut rng, 25, 18, sense);
+            let scaled = ScaledLp::new(&lp);
+            let (root, warm) = full.solve_node(&lp, &scaled, None, None).unwrap();
+            if root.status != LpStatus::Optimal {
+                continue;
+            }
+            let lo = lp.col_lower().to_vec();
+            let up = lp.col_upper().to_vec();
+            let j = trial % 25;
+            let mid = 0.5 * (lo[j] + up[j]);
+            let mut clo = lo.clone();
+            let mut cup = up.clone();
+            if trial % 3 == 0 {
+                cup[j] = mid;
+            } else {
+                clo[j] = mid;
+            }
+            let (exact_child, _) = full
+                .solve_node(&lp, &scaled, Some((&clo, &cup)), warm.as_ref())
+                .unwrap();
+            let probe = capped
+                .solve_dual_bound_probe(
+                    &lp,
+                    &scaled,
+                    (&lo, &up),
+                    (j, clo[j], cup[j]),
+                    warm.as_ref(),
+                )
+                .unwrap();
+            if exact_child.status == LpStatus::Optimal
+                && let Some(b) = probe.objective_or_bound
+            {
+                let sign = sense.sign();
+                // Minimize (sign = +1): bound <= opt. Maximize (sign = -1): bound >= opt.
+                assert!(
+                    sign * b
+                        <= sign * exact_child.objective
+                            + 1e-6 * (1.0 + exact_child.objective.abs()),
+                    "trial {trial} ({sense:?}): invalid bound {b} vs opt {}",
+                    exact_child.objective
+                );
+                if probe.status == LpStatus::IterationLimit {
+                    checked_capped += 1;
+                }
+            }
+        }
+        assert!(checked_capped > 0, "expected at least one capped probe");
     }
 }

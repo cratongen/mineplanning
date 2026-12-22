@@ -1,12 +1,17 @@
 //! Process-wide counters of the LP and MIP solvers and an opt-in log of top-level solves,
 //! read by scale probes. The counters are always on: the simplex keeps a local tally and
-//! flushes it with relaxed atomic adds, and nothing here feeds back into a solve. Time
-//! counters add up over the threads of a parallel branch-and-bound, so they can exceed the
-//! wall time.
+//! flushes it with relaxed atomic adds once per solve, and nothing here feeds back into a
+//! solve. Time counters add up over the threads of a parallel branch-and-bound, so they can
+//! exceed the wall time.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+#[cfg(not(target_arch = "x86_64"))]
 use std::time::Instant;
+
+#[cfg(target_arch = "x86_64")]
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -162,35 +167,139 @@ pub(crate) fn record(entry: impl FnOnce() -> SolveLog) {
     }
 }
 
-/// Local tally of one simplex run: `lap` charges the time since the last lap to a counter.
+#[cfg(target_arch = "x86_64")]
+static TSC_MULT_SHIFT32: OnceLock<u64> = OnceLock::new();
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn read_tick() -> u64 {
+    // SAFETY: RDTSC is always available on x86_64.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn calibrate_tsc_mult() -> u64 {
+    let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+    let mut tsc_hz = 0u64;
+    if max_leaf >= 0x15 {
+        let r = core::arch::x86_64::__cpuid(0x15);
+        if r.eax != 0 && r.ebx != 0 && r.ecx != 0 {
+            tsc_hz = (r.ecx as u64)
+                .saturating_mul(r.ebx as u64)
+                .checked_div(r.eax as u64)
+                .unwrap_or(0);
+        }
+    }
+    if tsc_hz == 0 && max_leaf >= 0x16 {
+        let r = core::arch::x86_64::__cpuid(0x16);
+        let mhz = u64::from(r.eax & 0xFFFF);
+        if mhz > 0 {
+            tsc_hz = mhz * 1_000_000;
+        }
+    }
+    let hz = if tsc_hz >= 100_000_000 {
+        tsc_hz
+    } else {
+        // Fallback: measure TSC ticks over 1 ms wall time once per process.
+        let t0 = std::time::Instant::now();
+        let c0 = read_tick();
+        while t0.elapsed().as_nanos() < 1_000_000 {
+            core::hint::spin_loop();
+        }
+        let elapsed_ns = t0.elapsed().as_nanos() as u64;
+        let dc = read_tick().wrapping_sub(c0);
+        ((u128::from(dc) * 1_000_000_000) / u128::from(elapsed_ns.max(1))) as u64
+    };
+    ((1_000_000_000u128 << 32) / u128::from(hz.max(1))) as u64
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn ticks_to_ns(ticks: u64) -> u64 {
+    if ticks == 0 {
+        return 0;
+    }
+    let mult = *TSC_MULT_SHIFT32.get_or_init(calibrate_tsc_mult);
+    ((u128::from(ticks) * u128::from(mult)) >> 32) as u64
+}
+
+/// Local tally of one simplex run: `lap` charges the time since the last lap to a counter,
+/// and all counters are flushed once on drop to avoid cross-core atomic contention.
 pub(crate) struct Laps {
+    #[cfg(target_arch = "x86_64")]
+    last: u64,
+    #[cfg(not(target_arch = "x86_64"))]
     last: Instant,
     acc: [u64; N],
+    #[cfg(target_arch = "x86_64")]
+    acc_ticks: [u64; N],
 }
 
 impl Laps {
+    #[inline]
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(target_arch = "x86_64")]
+            last: read_tick(),
+            #[cfg(not(target_arch = "x86_64"))]
             last: Instant::now(),
             acc: [0; N],
+            #[cfg(target_arch = "x86_64")]
+            acc_ticks: [0; N],
         }
     }
 
+    #[inline]
     pub(crate) fn lap(&mut self, c: Counter) {
-        let now = Instant::now();
-        self.acc[c as usize] += (now - self.last).as_nanos() as u64;
-        self.last = now;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let now = read_tick();
+            self.acc_ticks[c as usize] += now.wrapping_sub(self.last);
+            self.last = now;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let now = Instant::now();
+            self.acc[c as usize] += (now - self.last).as_nanos() as u64;
+            self.last = now;
+        }
     }
 
+    #[inline]
     pub(crate) fn count(&mut self, c: Counter) {
         self.acc[c as usize] += 1;
     }
 
+    #[inline]
+    pub(crate) fn add(&mut self, c: Counter, v: u64) {
+        self.acc[c as usize] += v;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn add_ticks(&mut self, c: Counter, ticks: u64) {
+        self.acc_ticks[c as usize] += ticks;
+    }
+
     pub(crate) fn flush(&mut self) {
-        for (k, v) in self.acc.iter_mut().enumerate() {
-            if *v > 0 {
-                COUNTERS[k].fetch_add(*v, Relaxed);
-                *v = 0;
+        #[cfg(target_arch = "x86_64")]
+        {
+            for k in 0..N {
+                let v = self.acc[k] + ticks_to_ns(self.acc_ticks[k]);
+                if v > 0 {
+                    COUNTERS[k].fetch_add(v, Relaxed);
+                    self.acc[k] = 0;
+                    self.acc_ticks[k] = 0;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            for (k, v) in self.acc.iter_mut().enumerate() {
+                if *v > 0 {
+                    COUNTERS[k].fetch_add(*v, Relaxed);
+                    *v = 0;
+                }
             }
         }
     }

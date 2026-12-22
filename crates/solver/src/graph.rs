@@ -1,6 +1,13 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use mineplanning_core::{MineplanningError, from_json_str, to_json_string};
+
+const PAR_NODES_THRESHOLD: usize = 4096;
+const PAR_ARCS_SORT_THRESHOLD: usize = 16384;
+const PAR_ARCS_TRANSPOSE_THRESHOLD: usize = 32768;
 
 /// Directed precedence. An arc `(from, to)` means `from` cannot be mined until
 /// `to` is mined. Slope cones point `to` at the block above.
@@ -37,53 +44,259 @@ fn check_arc_count(arcs: usize) -> Result<(), MineplanningError> {
     Ok(())
 }
 
+/// Builds `(in_offsets, in_sources)` from validated CSR `(out_offsets, out_targets)`.
+/// Every node's `in_sources` slice is strictly increasing.
+fn build_in_csr(n: usize, out_offsets: &[u32], out_targets: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let n_arcs = out_targets.len();
+    let in_offsets = if n >= PAR_NODES_THRESHOLD && n_arcs >= PAR_ARCS_TRANSPOSE_THRESHOLD {
+        let mut deg = Vec::with_capacity(n);
+        deg.resize_with(n, || AtomicU32::new(0));
+        out_targets.par_chunks(65536).for_each(|chunk| {
+            for &to in chunk {
+                deg[to as usize].fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0u32);
+        let mut acc = 0u32;
+        for d in deg {
+            acc += d.into_inner();
+            offsets.push(acc);
+        }
+        offsets
+    } else {
+        let mut offsets = vec![0u32; n + 1];
+        for &to in out_targets {
+            offsets[to as usize + 1] += 1;
+        }
+        for i in 0..n {
+            offsets[i + 1] += offsets[i];
+        }
+        offsets
+    };
+    let in_sources = scatter_in_sources(n, out_offsets, out_targets, &in_offsets);
+    (in_offsets, in_sources)
+}
+
+/// Scatters `in_sources` given precomputed `in_offsets`, producing strictly increasing slices
+/// per target node.
+fn scatter_in_sources(
+    n: usize,
+    out_offsets: &[u32],
+    out_targets: &[u32],
+    in_offsets: &[u32],
+) -> Vec<u32> {
+    let n_arcs = out_targets.len();
+    if n >= PAR_NODES_THRESHOLD && n_arcs >= PAR_ARCS_TRANSPOSE_THRESHOLD {
+        let in_at: Vec<AtomicU32> = in_offsets[..n].iter().map(|&o| AtomicU32::new(o)).collect();
+        let mut in_sources_atomic = Vec::with_capacity(n_arcs);
+        in_sources_atomic.resize_with(n_arcs, || AtomicU32::new(0));
+
+        let chunk_nodes = (n / (rayon::current_num_threads() * 4).max(1)).clamp(256, 4096);
+        let n_chunks = n.div_ceil(chunk_nodes);
+        (0..n_chunks).into_par_iter().for_each(|c| {
+            let start = c * chunk_nodes;
+            let end = (start + chunk_nodes).min(n);
+            for u in start..end {
+                let a = out_offsets[u] as usize;
+                let b = out_offsets[u + 1] as usize;
+                let u32_u = u as u32;
+                for &to in &out_targets[a..b] {
+                    let pos = in_at[to as usize].fetch_add(1, Ordering::Relaxed) as usize;
+                    in_sources_atomic[pos].store(u32_u, Ordering::Relaxed);
+                }
+            }
+        });
+
+        let mut in_sources: Vec<u32> = in_sources_atomic
+            .into_iter()
+            .map(AtomicU32::into_inner)
+            .collect();
+
+        // Sort each target's incoming slice in parallel so `in_sources` is strictly increasing.
+        let mut rem: &mut [u32] = &mut in_sources;
+        let mut ranges: Vec<(usize, usize, &mut [u32])> = Vec::with_capacity(n_chunks);
+        for c in 0..n_chunks {
+            let start = c * chunk_nodes;
+            let end = (start + chunk_nodes).min(n);
+            let count = (in_offsets[end] - in_offsets[start]) as usize;
+            let (head, tail) = rem.split_at_mut(count);
+            rem = tail;
+            ranges.push((start, end, head));
+        }
+        ranges.into_par_iter().for_each(|(start, end, slice)| {
+            let base = in_offsets[start] as usize;
+            for v in start..end {
+                let a = in_offsets[v] as usize - base;
+                let b = in_offsets[v + 1] as usize - base;
+                if b - a > 1 {
+                    slice[a..b].sort_unstable();
+                }
+            }
+        });
+        in_sources
+    } else {
+        let mut in_at = in_offsets[..n].to_vec();
+        let mut in_sources = vec![0u32; n_arcs];
+        for u in 0..n {
+            let a = out_offsets[u] as usize;
+            let b = out_offsets[u + 1] as usize;
+            let u32_u = u as u32;
+            for &to in &out_targets[a..b] {
+                let q = &mut in_at[to as usize];
+                in_sources[*q as usize] = u32_u;
+                *q += 1;
+            }
+        }
+        in_sources
+    }
+}
+
 impl PrecedenceGraph {
     /// Build from `(from, predecessor)` arcs. Duplicate arcs are dropped.
     /// A cycle, including a self-loop, is `PrecedenceCycle`, and more than `u32::MAX`
     /// distinct arcs is `InvalidInput`.
     pub fn from_arcs(n_nodes: u32, arcs: Vec<(u32, u32)>) -> Result<Self, MineplanningError> {
         let n = n_nodes as usize;
-        let mut arcs = arcs;
-        arcs.sort_unstable();
-        arcs.dedup();
-        check_arc_count(arcs.len())?;
-        let mut out_deg = vec![0u32; n];
-        let mut in_deg = vec![0u32; n];
+        let mut raw_offsets = vec![0usize; n + 1];
+        let mut self_loop = u32::MAX;
         for &(from, to) in &arcs {
             if from >= n_nodes || to >= n_nodes {
                 return Err(MineplanningError::InvalidInput(format!(
                     "arc ({from}, {to}) is outside a graph of {n_nodes} nodes"
                 )));
             }
-            out_deg[from as usize] += 1;
-            in_deg[to as usize] += 1;
+            if from == to && from < self_loop {
+                self_loop = from;
+            }
+            raw_offsets[from as usize + 1] += 1;
         }
-        let mut out_offsets = vec![0u32; n + 1];
-        let mut in_offsets = vec![0u32; n + 1];
+        if self_loop != u32::MAX {
+            return Err(MineplanningError::PrecedenceCycle {
+                count: 1,
+                cycle: vec![self_loop],
+            });
+        }
         for i in 0..n {
-            out_offsets[i + 1] = out_offsets[i] + out_deg[i];
-            in_offsets[i + 1] = in_offsets[i] + in_deg[i];
+            raw_offsets[i + 1] += raw_offsets[i];
         }
-        let mut out_targets = vec![0u32; arcs.len()];
-        let mut in_sources = vec![0u32; arcs.len()];
-        let mut out_at = out_offsets.clone();
-        let mut in_at = in_offsets.clone();
+        let raw_len = raw_offsets[n];
+        let mut out_targets = vec![0u32; raw_len];
+        let mut cursor = raw_offsets[..n].to_vec();
         for (from, to) in arcs {
-            let p = out_at[from as usize] as usize;
+            let p = cursor[from as usize];
             out_targets[p] = to;
-            out_at[from as usize] += 1;
-            let q = in_at[to as usize] as usize;
-            in_sources[q] = from;
-            in_at[to as usize] += 1;
+            cursor[from as usize] = p + 1;
         }
-        for i in 0..n {
-            let a = out_offsets[i] as usize;
-            let b = out_offsets[i + 1] as usize;
-            out_targets[a..b].sort_unstable();
-            let c = in_offsets[i] as usize;
-            let d = in_offsets[i + 1] as usize;
-            in_sources[c..d].sort_unstable();
-        }
+        drop(cursor);
+
+        let out_offsets = if n >= PAR_NODES_THRESHOLD && raw_len >= PAR_ARCS_SORT_THRESHOLD {
+            let chunk_nodes = (n / (rayon::current_num_threads() * 4).max(1)).clamp(256, 4096);
+            let n_chunks = n.div_ceil(chunk_nodes);
+            let mut new_lens = vec![0usize; n];
+            let mut chunks: Vec<(usize, usize, &mut [u32], &mut [usize])> =
+                Vec::with_capacity(n_chunks);
+            let mut rem_targets: &mut [u32] = &mut out_targets;
+            let mut rem_lens: &mut [usize] = &mut new_lens;
+            for c in 0..n_chunks {
+                let start = c * chunk_nodes;
+                let end = (start + chunk_nodes).min(n);
+                let count = raw_offsets[end] - raw_offsets[start];
+                let (t_head, t_tail) = rem_targets.split_at_mut(count);
+                rem_targets = t_tail;
+                let (l_head, l_tail) = rem_lens.split_at_mut(end - start);
+                rem_lens = l_tail;
+                chunks.push((start, end, t_head, l_head));
+            }
+            let raw_offsets_ref = &raw_offsets;
+            let chunk_spans: Vec<(usize, usize)> = chunks
+                .into_par_iter()
+                .map(|(start, end, target_slice, len_slice)| {
+                    let base = raw_offsets_ref[start];
+                    let mut w = 0usize;
+                    for (local, u) in (start..end).enumerate() {
+                        let a = raw_offsets_ref[u] - base;
+                        let b = raw_offsets_ref[u + 1] - base;
+                        let len = b - a;
+                        if len == 0 {
+                            len_slice[local] = 0;
+                            continue;
+                        }
+                        if len > 1 {
+                            target_slice[a..b].sort_unstable();
+                        }
+                        let w_start = w;
+                        let mut prev = target_slice[a];
+                        target_slice[w] = prev;
+                        w += 1;
+                        for k in (a + 1)..b {
+                            let v = target_slice[k];
+                            if v != prev {
+                                target_slice[w] = v;
+                                w += 1;
+                                prev = v;
+                            }
+                        }
+                        len_slice[local] = w - w_start;
+                    }
+                    (base, w)
+                })
+                .collect();
+
+            let total_unique: usize = chunk_spans.iter().map(|&(_, w)| w).sum();
+            check_arc_count(total_unique)?;
+            let mut offsets = Vec::with_capacity(n + 1);
+            offsets.push(0u32);
+            let mut acc = 0u32;
+            for len in new_lens {
+                acc += len as u32;
+                offsets.push(acc);
+            }
+            if total_unique < raw_len {
+                let mut dst = 0usize;
+                for (base, w) in chunk_spans {
+                    if dst != base {
+                        out_targets.copy_within(base..base + w, dst);
+                    }
+                    dst += w;
+                }
+                out_targets.truncate(total_unique);
+            }
+            offsets
+        } else {
+            let mut offsets = vec![0u32; n + 1];
+            let mut write = 0usize;
+            for i in 0..n {
+                let a = raw_offsets[i];
+                let b = raw_offsets[i + 1];
+                let len = b - a;
+                if len == 0 {
+                    offsets[i + 1] = write as u32;
+                    continue;
+                }
+                if len > 1 {
+                    out_targets[a..b].sort_unstable();
+                }
+                let mut prev = out_targets[a];
+                out_targets[write] = prev;
+                write += 1;
+                for k in (a + 1)..b {
+                    let v = out_targets[k];
+                    if v != prev {
+                        out_targets[write] = v;
+                        write += 1;
+                        prev = v;
+                    }
+                }
+                offsets[i + 1] = write as u32;
+            }
+            check_arc_count(write)?;
+            out_targets.truncate(write);
+            offsets
+        };
+        drop(raw_offsets);
+
+        let (in_offsets, in_sources) = build_in_csr(n, &out_offsets, &out_targets);
         let graph = Self {
             n_nodes,
             out_offsets,
@@ -146,15 +359,7 @@ impl PrecedenceGraph {
         for i in 0..n {
             in_offsets[i + 1] += in_offsets[i];
         }
-        let mut in_at = in_offsets.clone();
-        let mut in_sources = vec![0u32; n_arcs];
-        for node in 0..n {
-            for &to in &out_targets[out_offsets[node] as usize..out_offsets[node + 1] as usize] {
-                let q = &mut in_at[to as usize];
-                in_sources[*q as usize] = node as u32;
-                *q += 1;
-            }
-        }
+        let in_sources = scatter_in_sources(n, &out_offsets, &out_targets, &in_offsets);
         Ok(Self {
             n_nodes,
             out_offsets,
@@ -315,6 +520,37 @@ impl PrecedenceGraph {
     }
 
     fn reject_cycles(&self) -> Result<(), MineplanningError> {
+        let n = self.n_nodes as usize;
+        let mut in_deg = vec![0u32; n];
+        let mut queue = Vec::with_capacity(n);
+        for i in 0..n {
+            let d = self.in_offsets[i + 1] - self.in_offsets[i];
+            in_deg[i] = d;
+            if d == 0 {
+                queue.push(i as u32);
+            }
+        }
+        let mut head = 0;
+        while head < queue.len() {
+            let u = queue[head] as usize;
+            head += 1;
+            let a = self.out_offsets[u] as usize;
+            let b = self.out_offsets[u + 1] as usize;
+            for &to in &self.out_targets[a..b] {
+                let t = to as usize;
+                in_deg[t] -= 1;
+                if in_deg[t] == 0 {
+                    queue.push(to);
+                }
+            }
+        }
+        if head == n {
+            return Ok(());
+        }
+        self.tarjan_find_cycle()
+    }
+
+    fn tarjan_find_cycle(&self) -> Result<(), MineplanningError> {
         let n = self.n_nodes as usize;
         const UNSEEN: u32 = u32::MAX;
         let mut index = vec![UNSEEN; n];
@@ -487,5 +723,42 @@ mod tests {
             vec![true, true, true]
         );
         assert!(graph.is_closed(&graph.closure_of(&[true, false, false])));
+    }
+
+    #[test]
+    fn parallel_from_arcs_and_ascending_lists_match_and_dedup() {
+        // Exceed PAR_NODES_THRESHOLD and PAR_ARCS_TRANSPOSE_THRESHOLD to exercise parallel paths.
+        let n = 5000usize;
+        let mut arcs = Vec::with_capacity(n * 10);
+        let mut lengths = vec![0u32; n];
+        let mut targets = Vec::with_capacity(n * 8);
+        for u in 0..n {
+            let mut preds = Vec::new();
+            for step in 1..=8 {
+                let v = u + step;
+                if v < n {
+                    preds.push(v as u32);
+                    arcs.push((u as u32, v as u32));
+                }
+            }
+            // Add duplicates in reverse order to test parallel sort+dedup+compaction.
+            for &v in preds.iter().rev().take(2) {
+                arcs.push((u as u32, v));
+            }
+            lengths[u] = preds.len() as u32;
+            targets.extend(preds);
+        }
+        let g1 = PrecedenceGraph::from_arcs(n as u32, arcs).unwrap();
+        let g2 = PrecedenceGraph::from_ascending_lists(n as u32, vec![(lengths, targets)], None)
+            .unwrap();
+        assert_eq!(g1.n_arcs(), g2.n_arcs());
+        assert_eq!(g1.out_offsets(), g2.out_offsets());
+        assert_eq!(g1.out_targets(), g2.out_targets());
+        assert_eq!(g1.in_offsets(), g2.in_offsets());
+        assert_eq!(g1.in_sources(), g2.in_sources());
+        for v in 0..n as u32 {
+            assert!(g1.predecessors(v).windows(2).all(|w| w[0] < w[1]));
+            assert!(g1.successors(v).windows(2).all(|w| w[0] < w[1]));
+        }
     }
 }

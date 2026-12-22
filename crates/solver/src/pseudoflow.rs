@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -70,7 +71,9 @@ pub struct PseudoflowWorkspace {
     pub tie_threshold: f64,
     label_count: Vec<u32>,
     restarts: u64,
-    in_arc_idx: Vec<u32>,
+    in_edges: Arc<[(u32, u32)]>,
+    cur_arc: Vec<u32>,
+    in_flow_count: Vec<u32>,
     scan: Vec<u32>,
     bucket_head: Vec<u32>,
     bucket_tail: Vec<u32>,
@@ -79,6 +82,7 @@ pub struct PseudoflowWorkspace {
     in_bucket: Vec<bool>,
     lowest_active: usize,
     highest_active: usize,
+    max_bucket_label: usize,
     path_buf: Vec<u32>,
     path_arcs: Vec<u32>,
 }
@@ -108,20 +112,33 @@ fn validate_weights(graph: &PrecedenceGraph, weights: &[f64]) -> Result<(), Mine
     graph.check_covers(|i| weights[i] > 0.0)
 }
 
-fn build_in_arc_idx(graph: &PrecedenceGraph) -> Vec<u32> {
+fn build_in_edges(graph: &PrecedenceGraph) -> Arc<[(u32, u32)]> {
     let n = graph.n_nodes() as usize;
     let out_offsets = graph.out_offsets();
     let out_targets = graph.out_targets();
-    let mut in_at = graph.in_offsets().to_vec();
-    let mut in_arc_idx = vec![0u32; graph.n_arcs()];
+    let mut in_at = graph.in_offsets()[..n].to_vec();
+    let mut in_edges = vec![(0u32, 0u32); graph.n_arcs()];
     for u in 0..n {
+        let u32_u = u as u32;
         for e in out_offsets[u] as usize..out_offsets[u + 1] as usize {
             let v = out_targets[e] as usize;
-            in_arc_idx[in_at[v] as usize] = e as u32;
-            in_at[v] += 1;
+            let pos = in_at[v] as usize;
+            in_edges[pos] = (u32_u, e as u32);
+            in_at[v] = (pos + 1) as u32;
         }
     }
-    in_arc_idx
+    Arc::from(in_edges)
+}
+
+#[inline]
+fn neumaier_add(sum: &mut f64, comp: &mut f64, x: f64) {
+    let t = *sum + x;
+    if sum.abs() >= x.abs() {
+        *comp += (*sum - t) + x;
+    } else {
+        *comp += (x - t) + *sum;
+    }
+    *sum = t;
 }
 
 impl PseudoflowWorkspace {
@@ -159,7 +176,9 @@ impl PseudoflowWorkspace {
             tie_threshold,
             label_count: vec![0u32; n + 1],
             restarts: 0,
-            in_arc_idx: build_in_arc_idx(graph),
+            in_edges: build_in_edges(graph),
+            cur_arc: vec![0u32; n],
+            in_flow_count: vec![0u32; n],
             scan: vec![NONE; n],
             bucket_head: vec![NONE; n + 1],
             bucket_tail: vec![NONE; n + 1],
@@ -168,11 +187,20 @@ impl PseudoflowWorkspace {
             in_bucket: vec![false; n],
             lowest_active: n,
             highest_active: 0,
+            max_bucket_label: 0,
             path_buf: Vec::new(),
             path_arcs: Vec::new(),
         };
-        ws.reset_labels();
-        ws.rebuild_buckets();
+        // Cold start: every node is its own root, so label and bucket setup need no tree walk.
+        for u in 0..n {
+            if ws.excess[u] > tie_threshold {
+                ws.label[u] = 1;
+                ws.label_count[1] += 1;
+                ws.bucket_insert(u as u32);
+            } else {
+                ws.label_count[0] += 1;
+            }
+        }
         Ok(ws)
     }
 
@@ -211,32 +239,149 @@ impl PseudoflowWorkspace {
     }
 
     fn set_label(&mut self, u: u32, l: u32) {
-        self.label_count[self.label[u as usize] as usize] -= 1;
-        self.label[u as usize] = l;
+        let idx = u as usize;
+        self.label_count[self.label[idx] as usize] -= 1;
+        self.label[idx] = l;
         self.label_count[l as usize] += 1;
+        self.cur_arc[idx] = 0;
     }
 
     /// Label 1 on strong trees and 0 on weak ones, the labels of a fresh start. They are valid
     /// for any flow: a residual arc never leaves a label by more than one.
     fn reset_labels(&mut self) {
-        let mask = self.strong_tree_mask();
+        let n = self.n_nodes;
+        // 0 unknown, 1 strong, 2 weak.
+        let mut state = vec![0u8; n];
+        self.path_buf.clear();
         self.label_count.fill(0);
-        for (u, &strong) in mask.iter().enumerate() {
-            self.label[u] = u32::from(strong);
-            self.label_count[self.label[u] as usize] += 1;
+        for i in 0..n {
+            let mut u = i;
+            while state[u] == 0 && self.parent[u] != NONE {
+                self.path_buf.push(u as u32);
+                u = self.parent[u] as usize;
+            }
+            if state[u] == 0 {
+                state[u] = if self.excess[u] > self.tie_threshold {
+                    1
+                } else {
+                    2
+                };
+            }
+            let s = state[u];
+            for v in self.path_buf.drain(..) {
+                state[v as usize] = s;
+            }
+            let lbl = u32::from(s == 1);
+            self.label[i] = lbl;
+            self.label_count[lbl as usize] += 1;
         }
+        self.cur_arc.fill(0);
+    }
+
+    /// Reverse BFS in the tree-contracted residual graph from deficit trees, setting exact
+    /// shortest-path labels for all reachable trees and retiring unreachable strong trees to `n`.
+    /// Every node in a tree receives the same label, preserving `label[child] >= label[parent]`
+    /// and distance-label validity `label[x] <= label[y] + 1` on every residual arc.
+    fn global_relabel(&mut self, graph: &PrecedenceGraph) {
+        let n = self.n_nodes;
+        if n == 0 {
+            return;
+        }
+        let n32 = n as u32;
+        let eps = self.tie_threshold;
+        let mut root_of = vec![NONE; n];
+        let mut queue = Vec::with_capacity(n);
+        self.label.fill(n32);
+        self.path_buf.clear();
+
+        for r in 0..n {
+            if self.parent[r] != NONE {
+                continue;
+            }
+            let r32 = r as u32;
+            let is_deficit = self.excess[r] < -eps;
+            self.path_buf.push(r32);
+            while let Some(u) = self.path_buf.pop() {
+                let ui = u as usize;
+                root_of[ui] = r32;
+                if is_deficit {
+                    self.label[ui] = 0;
+                    queue.push(u);
+                }
+                let mut c = self.first_child[ui];
+                while c != NONE {
+                    self.path_buf.push(c);
+                    c = self.next_sibling[c as usize];
+                }
+            }
+        }
+
+        let out_off = graph.out_offsets();
+        let out_targets = graph.out_targets();
+        let in_off = graph.in_offsets();
+        let in_edges = &self.in_edges;
+        let mut head = 0usize;
+        while head < queue.len() {
+            let y = queue[head] as usize;
+            head += 1;
+            let next_d = self.label[y] + 1;
+            if next_d >= n32 {
+                continue;
+            }
+            for &(x, _) in &in_edges[in_off[y] as usize..in_off[y + 1] as usize] {
+                if self.label[x as usize] == n32 {
+                    let rx = root_of[x as usize];
+                    self.path_buf.push(rx);
+                    while let Some(z) = self.path_buf.pop() {
+                        self.label[z as usize] = next_d;
+                        queue.push(z);
+                        let mut c = self.first_child[z as usize];
+                        while c != NONE {
+                            self.path_buf.push(c);
+                            c = self.next_sibling[c as usize];
+                        }
+                    }
+                }
+            }
+            for e in out_off[y] as usize..out_off[y + 1] as usize {
+                if self.arc_flow[e] > eps {
+                    let x = out_targets[e];
+                    if self.label[x as usize] == n32 {
+                        let rx = root_of[x as usize];
+                        self.path_buf.push(rx);
+                        while let Some(z) = self.path_buf.pop() {
+                            self.label[z as usize] = next_d;
+                            queue.push(z);
+                            let mut c = self.first_child[z as usize];
+                            while c != NONE {
+                                self.path_buf.push(c);
+                                c = self.next_sibling[c as usize];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.label_count.fill(0);
+        for &l in &self.label {
+            self.label_count[l as usize] += 1;
+        }
+        self.cur_arc.fill(0);
+        self.rebuild_buckets();
     }
 
     /// Retire T(r) at label n: a gap below its label means no residual path leaves it toward a
     /// lower label.
     fn lift_tree(&mut self, r: u32) {
         let n = self.n_nodes as u32;
-        let mut stack = vec![r];
-        while let Some(u) = stack.pop() {
+        self.path_buf.clear();
+        self.path_buf.push(r);
+        while let Some(u) = self.path_buf.pop() {
             self.set_label(u, n);
             let mut c = self.first_child[u as usize];
             while c != NONE {
-                stack.push(c);
+                self.path_buf.push(c);
                 c = self.next_sibling[c as usize];
             }
         }
@@ -266,6 +411,7 @@ impl PseudoflowWorkspace {
         self.bucket_tail[d] = r;
         self.lowest_active = self.lowest_active.min(d);
         self.highest_active = self.highest_active.max(d);
+        self.max_bucket_label = self.max_bucket_label.max(d);
     }
 
     fn bucket_remove(&mut self, r: u32) {
@@ -292,13 +438,26 @@ impl PseudoflowWorkspace {
     }
 
     fn rebuild_buckets(&mut self) {
-        self.bucket_head.fill(NONE);
-        self.bucket_tail.fill(NONE);
-        self.bucket_next.fill(NONE);
-        self.bucket_prev.fill(NONE);
-        self.in_bucket.fill(false);
+        let limit = self.max_bucket_label.min(self.n_nodes);
+        for d in 0..=limit {
+            let mut u = self.bucket_head[d];
+            if u == NONE {
+                continue;
+            }
+            self.bucket_head[d] = NONE;
+            self.bucket_tail[d] = NONE;
+            while u != NONE {
+                let ui = u as usize;
+                let next = self.bucket_next[ui];
+                self.bucket_next[ui] = NONE;
+                self.bucket_prev[ui] = NONE;
+                self.in_bucket[ui] = false;
+                u = next;
+            }
+        }
         self.lowest_active = self.n_nodes;
         self.highest_active = 0;
+        self.max_bucket_label = 0;
         for r in 0..self.n_nodes {
             self.bucket_insert(r as u32);
         }
@@ -346,15 +505,21 @@ impl PseudoflowWorkspace {
             let p = self.parent[curr as usize];
             let code = self.parent_arc[curr as usize];
             let e = (code & ARC_MASK) as usize;
-            if (code & BACK_BIT != 0) == PULL {
-                self.arc_flow[e] += rem;
+            let old_f = self.arc_flow[e];
+            let new_f = if (code & BACK_BIT != 0) == PULL {
+                let nf = old_f + rem;
+                self.arc_flow[e] = nf;
+                nf
             } else {
-                let cap = self.arc_flow[e];
+                let cap = old_f;
                 if rem < cap - eps {
-                    self.arc_flow[e] = cap - rem;
+                    let nf = cap - rem;
+                    self.arc_flow[e] = nf;
+                    nf
                 } else {
                     let moved = rem.min(cap.max(0.0));
-                    self.arc_flow[e] = (cap - moved).max(0.0);
+                    let nf = (cap - moved).max(0.0);
+                    self.arc_flow[e] = nf;
                     self.detach_from_parent(curr);
                     if PULL {
                         self.excess[curr as usize] -= rem - moved;
@@ -363,6 +528,17 @@ impl PseudoflowWorkspace {
                     }
                     self.refresh_root(curr);
                     rem = moved;
+                    nf
+                }
+            };
+            let was_pos = old_f > eps;
+            let now_pos = new_f > eps;
+            if was_pos != now_pos {
+                let head = if code & BACK_BIT == 0 { p } else { curr } as usize;
+                if now_pos {
+                    self.in_flow_count[head] += 1;
+                } else {
+                    self.in_flow_count[head] -= 1;
                 }
             }
             curr = p;
@@ -408,25 +584,52 @@ impl PseudoflowWorkspace {
         self.adjust_to_root::<false>(r, delta);
     }
 
-    /// A residual arc from `u` to a node labelled `target`.
-    fn find_admissible(&self, graph: &PrecedenceGraph, u: u32, target: u32) -> Option<(u32, u32)> {
+    /// A residual arc from `u` to a node labelled `target`, resuming from `cur_arc[u]`.
+    fn find_admissible(
+        &mut self,
+        graph: &PrecedenceGraph,
+        u: u32,
+        target: u32,
+    ) -> Option<(u32, u32)> {
         let u_idx = u as usize;
-        let out_targets = graph.out_targets();
-        let out = graph.out_offsets()[u_idx] as usize..graph.out_offsets()[u_idx + 1] as usize;
-        for e in out {
-            let v = out_targets[e];
-            if self.label[v as usize] == target {
-                return Some((v, e as u32));
+        let out_start = graph.out_offsets()[u_idx] as usize;
+        let out_end = graph.out_offsets()[u_idx + 1] as usize;
+        let out_deg = out_end - out_start;
+        let mut cur = self.cur_arc[u_idx] as usize;
+        if cur < out_deg {
+            let out_targets = graph.out_targets();
+            let mut e = out_start + cur;
+            while e < out_end {
+                let v = out_targets[e];
+                if self.label[v as usize] == target {
+                    self.cur_arc[u_idx] = (e - out_start) as u32;
+                    return Some((v, e as u32));
+                }
+                e += 1;
             }
+            cur = out_deg;
         }
-        let in_sources = graph.in_sources();
-        let inn = graph.in_offsets()[u_idx] as usize..graph.in_offsets()[u_idx + 1] as usize;
-        for pos in inn {
-            let v = in_sources[pos];
-            let e = self.in_arc_idx[pos];
-            if self.label[v as usize] == target && self.arc_flow[e as usize] > self.tie_threshold {
-                return Some((v, e | BACK_BIT));
+        let in_start = graph.in_offsets()[u_idx] as usize;
+        let in_end = graph.in_offsets()[u_idx + 1] as usize;
+        let in_deg = in_end - in_start;
+        if self.in_flow_count[u_idx] == 0 {
+            self.cur_arc[u_idx] = (out_deg + in_deg) as u32;
+            return None;
+        }
+        let in_idx = cur - out_deg;
+        if in_idx < in_deg {
+            let in_edges = &self.in_edges[in_start..in_end];
+            let eps = self.tie_threshold;
+            let mut k = in_idx;
+            while k < in_deg {
+                let (v, e) = in_edges[k];
+                if self.label[v as usize] == target && self.arc_flow[e as usize] > eps {
+                    self.cur_arc[u_idx] = (out_deg + k) as u32;
+                    return Some((v, e | BACK_BIT));
+                }
+                k += 1;
             }
+            self.cur_arc[u_idx] = (out_deg + in_deg) as u32;
         }
         None
     }
@@ -435,14 +638,16 @@ impl PseudoflowWorkspace {
     /// T(r) depth first for a residual arc to a node labelled `l - 1` and merge on the first
     /// one. Without one, each scanned node moves to `l + 1` after its children, so labels never
     /// decrease toward the leaves and T(r) holds no node labelled below `l`.
-    fn process_root(&mut self, graph: &PrecedenceGraph, r: u32, l: u32) -> bool {
+    /// Returns `(merged, relabels)`.
+    fn process_root(&mut self, graph: &PrecedenceGraph, r: u32, l: u32) -> (bool, usize) {
         let mut u = r;
+        let mut relabels = 0usize;
         self.scan[u as usize] = self.first_child[u as usize];
         if l > 0
             && let Some((v, code)) = self.find_admissible(graph, u, l - 1)
         {
             self.merger(r, u, v, code);
-            return true;
+            return (true, relabels);
         }
         loop {
             let c = self.scan[u as usize];
@@ -455,14 +660,15 @@ impl PseudoflowWorkspace {
                         && let Some((v, code)) = self.find_admissible(graph, u, l - 1)
                     {
                         self.merger(r, u, v, code);
-                        return true;
+                        return (true, relabels);
                     }
                 }
                 continue;
             }
             self.set_label(u, l + 1);
+            relabels += 1;
             if u == r {
-                return false;
+                return (false, relabels);
             }
             u = self.parent[u as usize];
         }
@@ -472,6 +678,7 @@ impl PseudoflowWorkspace {
     fn check_invariants(&self, graph: &PrecedenceGraph, what: &str) {
         let n = self.n_nodes;
         let mut bal: Vec<f64> = self.weights.clone();
+        let mut expected_in_flow = vec![0u32; n];
         for u in 0..n {
             for e in graph.out_offsets()[u] as usize..graph.out_offsets()[u + 1] as usize {
                 let v = graph.out_targets()[e] as usize;
@@ -479,9 +686,16 @@ impl PseudoflowWorkspace {
                 assert!(f >= -1e-9, "{what}: negative flow {f} on arc {u}->{v}");
                 bal[u] -= f;
                 bal[v] += f;
+                if f > self.tie_threshold {
+                    expected_in_flow[v] += 1;
+                }
             }
         }
         for u in 0..n {
+            assert_eq!(
+                self.in_flow_count[u], expected_in_flow[u],
+                "{what}: in_flow_count mismatch at {u}"
+            );
             let want = if self.parent[u] == NONE {
                 self.excess[u]
             } else {
@@ -526,26 +740,30 @@ impl PseudoflowWorkspace {
             .all(|u| !mask[u] || self.parent[u] != NONE || self.excess[u] >= -self.tie_threshold)
     }
 
-    /// Run the pseudoflow loop to an optimality-certified finish, or `Ok(None)` once `stop` is set.
-    pub fn solve_with_rule(
+    /// Run the pseudoflow loop to an optimality-certified finish, returning the solve record
+    /// and the certified minimal closure mask, or `Ok(None)` once `stop` is set.
+    fn solve_with_rule_inner(
         &mut self,
         graph: &PrecedenceGraph,
         rule: SelectionRule,
         warm_started: bool,
         stop: Option<&AtomicBool>,
-    ) -> Result<Option<SolveRecord>, MineplanningError> {
+    ) -> Result<Option<(SolveRecord, Vec<bool>)>, MineplanningError> {
         let t0 = Instant::now();
         let highest = rule == SelectionRule::HighestLabel;
         let mut mergers: u64 = 0;
         let mut restarts = 0usize;
-        loop {
+        let mut relabels_since_global = 0usize;
+        let global_threshold = (2 * self.n_nodes).max(1);
+        let mask = loop {
             while let Some((r, l)) = self.next_active_root(highest) {
                 self.bucket_remove(r);
                 if l > 0 && self.label_count[l as usize - 1] == 0 {
                     self.lift_tree(r);
                     continue;
                 }
-                let merged = self.process_root(graph, r, l);
+                let (merged, relabels) = self.process_root(graph, r, l);
+                relabels_since_global += relabels;
                 #[cfg(test)]
                 self.check_invariants(graph, "process_root");
                 if merged {
@@ -555,10 +773,17 @@ impl PseudoflowWorkspace {
                     }
                 } else {
                     self.bucket_insert(r);
+                    if relabels_since_global >= global_threshold {
+                        self.global_relabel(graph);
+                        relabels_since_global = 0;
+                        #[cfg(test)]
+                        self.check_invariants(graph, "global_relabel");
+                    }
                 }
             }
-            if self.certified(&self.closure_mask(graph)) {
-                break;
+            let mask = self.closure_mask(graph);
+            if self.certified(&mask) {
+                break mask;
             }
             // A tree retired at label n still has a residual arc to a weak tree. Fresh labels
             // keep the flow; the first pass after them merges along that arc, so every restart
@@ -573,17 +798,34 @@ impl PseudoflowWorkspace {
             self.restarts += 1;
             self.reset_labels();
             self.rebuild_buckets();
-        }
-        Ok(Some(SolveRecord {
-            variant_used: if highest {
-                SelectionRule::HighestLabel
-            } else {
-                SelectionRule::LowestLabel
+            relabels_since_global = 0;
+        };
+        Ok(Some((
+            SolveRecord {
+                variant_used: if highest {
+                    SelectionRule::HighestLabel
+                } else {
+                    SelectionRule::LowestLabel
+                },
+                solve_time_s: t0.elapsed().as_secs_f64(),
+                warm_started,
+                mergers,
             },
-            solve_time_s: t0.elapsed().as_secs_f64(),
-            warm_started,
-            mergers,
-        }))
+            mask,
+        )))
+    }
+
+    /// Run the pseudoflow loop to an optimality-certified finish, or `Ok(None)` once `stop` is set.
+    pub fn solve_with_rule(
+        &mut self,
+        graph: &PrecedenceGraph,
+        rule: SelectionRule,
+        warm_started: bool,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Option<SolveRecord>, MineplanningError> {
+        Ok(self
+            .solve_with_rule_inner(graph, rule, warm_started, stop)?
+            .map(|(rec, _)| rec))
     }
 
     /// Move the forest to `new_weights`, keeping every flow and invariant.
@@ -611,7 +853,16 @@ impl PseudoflowWorkspace {
             .iter()
             .zip(&self.weights)
             .all(|(&w_new, &w_old)| w_new >= w_old);
-        self.tie_threshold = tie_threshold;
+        if tie_threshold != self.tie_threshold {
+            self.tie_threshold = tie_threshold;
+            self.in_flow_count.fill(0);
+            let out_targets = graph.out_targets();
+            for (e, &f) in self.arc_flow.iter().enumerate() {
+                if f > tie_threshold {
+                    self.in_flow_count[out_targets[e] as usize] += 1;
+                }
+            }
+        }
         for (i, &w_new) in new_weights.iter().enumerate() {
             let delta = w_new - self.weights[i];
             self.weights[i] = w_new;
@@ -623,36 +874,12 @@ impl PseudoflowWorkspace {
         }
         if !monotone_increasing {
             self.reset_labels();
+        } else {
+            // Flow pushes during warm update may make previously empty incoming arcs residual.
+            self.cur_arc.fill(0);
         }
         self.rebuild_buckets();
         Ok(())
-    }
-
-    /// Nodes whose tree root holds excess above the tie threshold; each tree path is walked once.
-    fn strong_tree_mask(&self) -> Vec<bool> {
-        // 0 unknown, 1 strong, 2 weak.
-        let mut state = vec![0u8; self.n_nodes];
-        let mut path = Vec::new();
-        for i in 0..self.n_nodes {
-            let mut u = i;
-            while state[u] == 0 && self.parent[u] != NONE {
-                path.push(u);
-                u = self.parent[u] as usize;
-            }
-            if state[u] == 0 {
-                state[u] = if self.excess[u] > self.tie_threshold {
-                    1
-                } else {
-                    2
-                };
-            }
-            let s = state[u];
-            for &v in &path {
-                state[v] = s;
-            }
-            path.clear();
-        }
-        state.into_iter().map(|s| s == 1).collect()
     }
 
     /// The minimal maximum closure: every node a residual path reaches from a root with excess
@@ -660,10 +887,12 @@ impl PseudoflowWorkspace {
     /// it contains this set; the nodes of a strong tree that no residual arc reaches stay out.
     pub fn closure_mask(&self, graph: &PrecedenceGraph) -> Vec<bool> {
         let (out_off, out_targets) = (graph.out_offsets(), graph.out_targets());
-        let (in_off, in_sources) = (graph.in_offsets(), graph.in_sources());
+        let in_off = graph.in_offsets();
+        let in_edges = &self.in_edges;
+        let eps = self.tie_threshold;
         let mut mask = vec![false; self.n_nodes];
         let mut stack: Vec<usize> = (0..self.n_nodes)
-            .filter(|&u| self.parent[u] == NONE && self.excess[u] > self.tie_threshold)
+            .filter(|&u| self.parent[u] == NONE && self.excess[u] > eps)
             .collect();
         for &u in &stack {
             mask[u] = true;
@@ -675,11 +904,14 @@ impl PseudoflowWorkspace {
                     stack.push(v as usize);
                 }
             }
-            for pos in in_off[u] as usize..in_off[u + 1] as usize {
-                let v = in_sources[pos] as usize;
-                if !mask[v] && self.arc_flow[self.in_arc_idx[pos] as usize] > self.tie_threshold {
-                    mask[v] = true;
-                    stack.push(v);
+            if self.in_flow_count[u] == 0 {
+                continue;
+            }
+            for &(v, e) in &in_edges[in_off[u] as usize..in_off[u + 1] as usize] {
+                let vi = v as usize;
+                if !mask[vi] && self.arc_flow[e as usize] > eps {
+                    mask[vi] = true;
+                    stack.push(vi);
                 }
             }
         }
@@ -692,21 +924,21 @@ impl PseudoflowWorkspace {
     /// `sum_v max(0, e(v))`. It needs no forest invariant, so it stays valid for a flow that
     /// drifted over many warm starts, and it is tight at a maximum closure.
     pub fn flow_bound(&self, graph: &PrecedenceGraph) -> f64 {
-        let (out_off, in_off) = (graph.out_offsets(), graph.in_offsets());
-        NeumaierSum::sum((0..self.n_nodes).map(|u| {
-            let out_flows = self.arc_flow[out_off[u] as usize..out_off[u + 1] as usize]
-                .iter()
-                .map(|&f| -f);
-            let in_flows = self.in_arc_idx[in_off[u] as usize..in_off[u + 1] as usize]
-                .iter()
-                .map(|&a| self.arc_flow[a as usize]);
-            NeumaierSum::sum(
-                std::iter::once(self.weights[u])
-                    .chain(out_flows)
-                    .chain(in_flows),
-            )
-            .max(0.0)
-        }))
+        let n = self.n_nodes;
+        let (out_off, out_targets) = (graph.out_offsets(), graph.out_targets());
+        let mut sum = self.weights.clone();
+        let mut comp = vec![0.0_f64; n];
+        for u in 0..n {
+            for e in out_off[u] as usize..out_off[u + 1] as usize {
+                let f = self.arc_flow[e];
+                if f != 0.0 {
+                    neumaier_add(&mut sum[u], &mut comp[u], -f);
+                    let v = out_targets[e] as usize;
+                    neumaier_add(&mut sum[v], &mut comp[v], f);
+                }
+            }
+        }
+        NeumaierSum::sum((0..n).map(|u| (sum[u] + comp[u]).max(0.0)))
     }
 
     /// Total weight of the nodes in `mask`.
@@ -726,8 +958,7 @@ pub fn solve_max_closure(
     rule: SelectionRule,
 ) -> Result<(Vec<bool>, f64, SolveRecord), MineplanningError> {
     let mut ws = PseudoflowWorkspace::new(graph, weights)?;
-    let record = run_workspace(graph, &mut ws, rule, false)?;
-    let mask = ws.closure_mask(graph);
+    let (record, mask) = run_workspace_with_mask(graph, &mut ws, rule, false)?;
     let total = ws.closure_weight(&mask);
     Ok((mask, total, record))
 }
@@ -741,17 +972,15 @@ pub fn pseudoflow_max_closure(
     solve_max_closure(graph, weights, rule)
 }
 
-/// Run `ws` to completion with `rule`. `Race` runs both label rules on two threads and keeps
-/// the first to finish; both reach the same certified minimal closure.
-pub fn run_workspace(
+fn run_workspace_with_mask(
     graph: &PrecedenceGraph,
     ws: &mut PseudoflowWorkspace,
     rule: SelectionRule,
     warm_started: bool,
-) -> Result<SolveRecord, MineplanningError> {
+) -> Result<(SolveRecord, Vec<bool>), MineplanningError> {
     let single = |ws: &mut PseudoflowWorkspace, rule| {
-        ws.solve_with_rule(graph, rule, warm_started, None)
-            .map(|rec| rec.expect("a solve without a stop flag runs to the end"))
+        ws.solve_with_rule_inner(graph, rule, warm_started, None)
+            .map(|res| res.expect("a solve without a stop flag runs to the end"))
     };
     match rule {
         SelectionRule::LowestLabel | SelectionRule::HighestLabel => single(ws, rule),
@@ -760,7 +989,7 @@ pub fn run_workspace(
             let stop = AtomicBool::new(false);
             let mut ws_high = ws.clone();
             let run = |w: &mut PseudoflowWorkspace, r| {
-                let rec = w.solve_with_rule(graph, r, warm_started, Some(&stop));
+                let rec = w.solve_with_rule_inner(graph, r, warm_started, Some(&stop));
                 if !matches!(rec, Ok(None)) {
                     stop.store(true, Ordering::Relaxed);
                 }
@@ -775,15 +1004,26 @@ pub fn run_workspace(
                 )
             });
             match (res_low?, res_high?) {
-                (Some(rec_low), _) => Ok(rec_low),
-                (None, Some(rec_high)) => {
+                (Some(low), _) => Ok(low),
+                (None, Some(high)) => {
                     *ws = ws_high;
-                    Ok(rec_high)
+                    Ok(high)
                 }
                 (None, None) => unreachable!("the stop flag is set only by a finished thread"),
             }
         }
     }
+}
+
+/// Run `ws` to completion with `rule`. `Race` runs both label rules on two threads and keeps
+/// the first to finish; both reach the same certified minimal closure.
+pub fn run_workspace(
+    graph: &PrecedenceGraph,
+    ws: &mut PseudoflowWorkspace,
+    rule: SelectionRule,
+    warm_started: bool,
+) -> Result<SolveRecord, MineplanningError> {
+    run_workspace_with_mask(graph, ws, rule, warm_started).map(|(rec, _)| rec)
 }
 
 #[cfg(test)]

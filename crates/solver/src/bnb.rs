@@ -34,12 +34,14 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use mineplanning_core::{MineplanningError, splitmix64_mix};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::lu::BasisFactor;
 use crate::simplex::{
     LpModel, LpSettings, LpSolution, LpStatus, ScaledLp, Sense, SimplexSolver, VarStatus, WarmStart,
 };
@@ -765,75 +767,120 @@ impl Packing {
         &self,
         x: &[f64],
         seen: &mut HashSet<Vec<usize>>,
+        pool: &ExecPool,
     ) -> Vec<(Vec<(usize, f64)>, f64)> {
         let n = self.adj.len();
-        let weight = |a: usize, b: usize| (1.0 - x[a] - x[b]).max(0.0);
-        let mut dist = vec![f64::INFINITY; 2 * n];
-        let mut pred = vec![usize::MAX; 2 * n];
-        let mut touched: Vec<usize> = Vec::new();
-        let mut cuts = Vec::new();
-        for s in 0..n {
-            if self.adj[s].is_empty() || x[s] <= 1e-6 || x[s] >= 1.0 - 1e-6 {
-                continue;
-            }
-            for &t in &touched {
-                dist[t] = f64::INFINITY;
-                pred[t] = usize::MAX;
-            }
-            touched.clear();
-            let (start, goal) = (2 * s, 2 * s + 1);
-            dist[start] = 0.0;
-            touched.push(start);
-            let mut heap = BinaryHeap::new();
-            heap.push(std::cmp::Reverse(WalkKey(0.0, start)));
-            while let Some(std::cmp::Reverse(WalkKey(d, node))) = heap.pop() {
-                if d > dist[node] {
-                    continue;
-                }
-                if node == goal {
-                    break;
-                }
-                let (v, side) = (node / 2, node % 2);
-                for &u in &self.adj[v] {
-                    let nd = d + weight(v, u);
-                    let next = 2 * u + (1 - side);
-                    if nd < ODD_CYCLE_LIMIT && nd < dist[next] {
-                        if dist[next].is_infinite() {
-                            touched.push(next);
-                        }
-                        dist[next] = nd;
-                        pred[next] = node;
-                        heap.push(std::cmp::Reverse(WalkKey(nd, next)));
-                    }
-                }
-            }
-            if !(dist[goal] < ODD_CYCLE_LIMIT) {
-                continue;
-            }
-            let mut walk = vec![s];
-            let mut node = goal;
-            while node != start {
-                node = pred[node];
-                walk.push(node / 2);
-            }
-            let cycle = simple_odd_cycle(walk);
-            let lhs: f64 = cycle.iter().map(|&v| x[v]).sum();
-            let aggregated: Vec<(usize, f64)> = cycle.iter().map(|&v| (v, 2.0)).collect();
-            let Some((entries, rhs)) = mir_round(&aggregated, cycle.len() as f64, 2.0) else {
-                continue;
+        let frac: Vec<usize> = (0..n)
+            .filter(|&s| !self.adj[s].is_empty() && x[s] > 1e-6 && x[s] < 1.0 - 1e-6)
+            .collect();
+        if frac.is_empty() {
+            return Vec::new();
+        }
+        let found: Vec<Option<(Vec<usize>, Vec<(usize, f64)>, f64)>> =
+            if pool.is_parallel() && frac.len() >= 4 {
+                pool.install(|| {
+                    frac.par_iter()
+                        .map_init(
+                            || OddCycleScratch::new(n),
+                            |sc, &s| self.odd_cycle_from(s, x, sc),
+                        )
+                        .collect()
+                })
+            } else {
+                let mut sc = OddCycleScratch::new(n);
+                frac.iter()
+                    .map(|&s| self.odd_cycle_from(s, x, &mut sc))
+                    .collect()
             };
-            if lhs <= rhs + 1e-6 {
-                continue;
-            }
-            let mut key = cycle;
-            key.sort_unstable();
+        let mut cuts = Vec::new();
+        for (key, entries, rhs) in found.into_iter().flatten() {
             if seen.insert(key) {
-                let mut entries = entries;
-                entries.sort_unstable_by_key(|e| e.0);
                 cuts.push((entries, rhs));
             }
         }
         cuts
+    }
+
+    fn odd_cycle_from(
+        &self,
+        s: usize,
+        x: &[f64],
+        sc: &mut OddCycleScratch,
+    ) -> Option<(Vec<usize>, Vec<(usize, f64)>, f64)> {
+        for &t in &sc.touched {
+            sc.dist[t] = f64::INFINITY;
+            sc.pred[t] = usize::MAX;
+        }
+        sc.touched.clear();
+        sc.heap.clear();
+        let (start, goal) = (2 * s, 2 * s + 1);
+        sc.dist[start] = 0.0;
+        sc.touched.push(start);
+        sc.heap.push(std::cmp::Reverse(WalkKey(0.0, start)));
+        while let Some(std::cmp::Reverse(WalkKey(d, node))) = sc.heap.pop() {
+            if d > sc.dist[node] {
+                continue;
+            }
+            if node == goal {
+                break;
+            }
+            let (v, side) = (node / 2, node % 2);
+            let xv = x[v];
+            let next_side = 1 - side;
+            for &u in &self.adj[v] {
+                let w = (1.0 - xv - x[u]).max(0.0);
+                let nd = d + w;
+                let next = 2 * u + next_side;
+                if nd < ODD_CYCLE_LIMIT && nd < sc.dist[next] {
+                    if sc.dist[next].is_infinite() {
+                        sc.touched.push(next);
+                    }
+                    sc.dist[next] = nd;
+                    sc.pred[next] = node;
+                    sc.heap.push(std::cmp::Reverse(WalkKey(nd, next)));
+                }
+            }
+        }
+        if !(sc.dist[goal] < ODD_CYCLE_LIMIT) {
+            return None;
+        }
+        let mut walk = vec![s];
+        let mut node = goal;
+        while node != start {
+            node = sc.pred[node];
+            walk.push(node / 2);
+        }
+        let cycle = simple_odd_cycle_with_buf(walk, &mut sc.first_pos);
+        let lhs: f64 = cycle.iter().map(|&v| x[v]).sum();
+        let aggregated: Vec<(usize, f64)> = cycle.iter().map(|&v| (v, 2.0)).collect();
+        let (mut entries, rhs) = mir_round(&aggregated, cycle.len() as f64, 2.0)?;
+        if lhs <= rhs + 1e-6 {
+            return None;
+        }
+        let mut key = cycle;
+        key.sort_unstable();
+        entries.sort_unstable_by_key(|e| e.0);
+        Some((key, entries, rhs))
+    }
+}
+
+struct OddCycleScratch {
+    dist: Vec<f64>,
+    pred: Vec<usize>,
+    touched: Vec<usize>,
+    heap: BinaryHeap<std::cmp::Reverse<WalkKey>>,
+    first_pos: Vec<usize>,
+}
+
+impl OddCycleScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            dist: vec![f64::INFINITY; 2 * n],
+            pred: vec![usize::MAX; 2 * n],
+            touched: Vec::new(),
+            heap: BinaryHeap::new(),
+            first_pos: vec![usize::MAX; n],
+        }
     }
 }
 
@@ -857,17 +904,22 @@ impl Ord for WalkKey {
 
 /// A simple odd cycle inside an odd closed walk `walk[0] == walk[last]`. A repeated vertex
 /// splits the walk into two closed walks, one of them odd; keep it and repeat.
-fn simple_odd_cycle(mut walk: Vec<usize>) -> Vec<usize> {
+fn simple_odd_cycle_with_buf(mut walk: Vec<usize>, first: &mut [usize]) -> Vec<usize> {
     loop {
         let edges = walk.len() - 1;
-        let mut first = std::collections::HashMap::new();
         let mut repeat = None;
+        let mut marked = 0usize;
         for (i, &v) in walk[..edges].iter().enumerate() {
-            if let Some(&j) = first.get(&v) {
-                repeat = Some((j, i));
+            let prev = first[v];
+            if prev != usize::MAX {
+                repeat = Some((prev, i));
                 break;
             }
-            first.insert(v, i);
+            first[v] = i;
+            marked = i + 1;
+        }
+        for &v in &walk[..marked] {
+            first[v] = usize::MAX;
         }
         let Some((i, j)) = repeat else {
             walk.pop();
@@ -879,6 +931,13 @@ fn simple_odd_cycle(mut walk: Vec<usize>) -> Vec<usize> {
             walk.drain(i..j);
         }
     }
+}
+
+#[cfg(test)]
+fn simple_odd_cycle(walk: Vec<usize>) -> Vec<usize> {
+    let max_v = walk.iter().copied().max().map_or(0, |v| v + 1);
+    let mut buf = vec![usize::MAX; max_v];
+    simple_odd_cycle_with_buf(walk, &mut buf)
 }
 
 /// Mixed-integer rounding of `sum a_j x_j <= b` over integer columns `x_j >= 0` at divisor
@@ -917,19 +976,18 @@ fn round_and_swap(
     let (rl, ru) = (lp.row_lower(), lp.row_upper());
     let tol = |b: f64| 1e-7 * (1.0 + b.abs());
     let within = |i: usize, v: f64| v >= rl[i] - tol(rl[i]) && v <= ru[i] + tol(ru[i]);
-    let mut x: Option<Vec<f64>> = None;
+    let mut init: Option<(Vec<f64>, Vec<f64>)> = None;
     for rounding in [f64::floor, f64::round, f64::ceil] {
         let cand: Vec<f64> = (0..n)
             .map(|j| rounding(x_lp[j] + 1e-9).clamp(lo[j], up[j]))
             .collect();
         let act = lp.row_activity(&cand);
         if act.iter().enumerate().all(|(i, &v)| within(i, v)) {
-            x = Some(cand);
+            init = Some((cand, act));
             break;
         }
     }
-    let mut x = x?;
-    let mut act = lp.row_activity(&x);
+    let (mut x, mut act) = init?;
     let gain: Vec<f64> = lp.objective().iter().map(|&c| to_score * c).collect();
     let fits = |act: &[f64], j: usize, delta: f64| {
         lp.column(j)
@@ -1000,7 +1058,8 @@ fn round_and_swap(
                 }
                 let net = gain[k] * dk + gain[j] * dj;
                 if net <= 1e-9 * (1.0 + gain[k].abs()) {
-                    continue;
+                    // `outs` is sorted by least loss, so no subsequent `j` can yield a better net.
+                    break;
                 }
                 apply(&mut act, &mut x, j, dj);
                 if fits(&act, k, dk) {
@@ -1038,6 +1097,8 @@ struct Solved {
     /// LP objective as a score of the original model.
     score: f64,
     warm: Option<Arc<WarmStart>>,
+    /// Basis factorization kept only for the dive child so heap nodes stay small.
+    dive_factor: Option<BasisFactor>,
     /// Branching column and its LP value.
     branch: Option<(usize, f64)>,
     /// Candidate incumbents in the reduced space.
@@ -1051,7 +1112,7 @@ enum Outcome {
     Unbounded,
     /// No LP solution, not even from the slack basis.
     Failed,
-    Solved(Solved),
+    Solved(Box<Solved>),
 }
 
 struct Eval {
@@ -1089,7 +1150,12 @@ impl Ctx<'_> {
     }
 }
 
-fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, MineplanningError> {
+fn eval_node(
+    ctx: &Ctx,
+    pc: &Pseudocosts,
+    node: &Node,
+    parallel_strong: bool,
+) -> Result<Eval, MineplanningError> {
     let n = ctx.lp.num_cols();
     let mut lo = ctx.root_lo.to_vec();
     let mut up = ctx.root_up.to_vec();
@@ -1104,7 +1170,7 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
             outcome,
         })
     };
-    let Some((sol, warm)) = solved else {
+    let Some((sol, mut warm)) = solved else {
         return outcome(Outcome::Failed);
     };
     match sol.status {
@@ -1179,84 +1245,166 @@ fn eval_node(ctx: &Ctx, pc: &Pseudocosts, node: &Node) -> Result<Eval, Mineplann
         b.2.total_cmp(&a.2)
             .then(mix(ctx.seed, a.0).cmp(&mix(ctx.seed, b.0)))
     });
-    for (k, &(j, v, s)) in unreliable.iter().enumerate() {
-        if k >= STRONG_CANDIDATES {
-            consider(&mut branch, j, v, s);
-            continue;
-        }
-        let mut gains = [0.0; 2];
-        for (d, gain) in gains.iter_mut().enumerate() {
-            let (mut clo, mut cup) = (lo.clone(), up.clone());
-            if d == 0 {
-                cup[j] = v.floor();
+    let num_strong = unreliable.len().min(STRONG_CANDIDATES);
+    if num_strong > 0 {
+        let warm_ref = warm.as_ref();
+        let run_probe = |probe_idx: usize| -> (u64, f64, Option<(usize, bool, f64)>) {
+            let k = probe_idx / 2;
+            let d = probe_idx % 2;
+            let (j, v, _) = unreliable[k];
+            let (clo_j, cup_j) = if d == 0 {
+                (lo[j], v.floor())
             } else {
-                clo[j] = v.ceil();
-            }
+                (v.ceil(), up[j])
+            };
             let dist = if d == 0 { v - v.floor() } else { v.ceil() - v };
             let guess = dist * pc.value(j, d == 1);
-            let child =
-                ctx.strong
-                    .solve_node(ctx.lp, &ctx.scaled, Some((&clo, &cup)), warm.as_ref());
+            let probe = ctx.strong.solve_dual_bound_probe(
+                ctx.lp,
+                &ctx.scaled,
+                (&lo, &up),
+                (j, clo_j, cup_j),
+                warm_ref,
+            );
             // The child LP only ranks the candidate, so a failure costs no more than a guess.
-            let Ok((child, _)) = child else {
-                *gain = guess;
-                continue;
+            let Ok(probe) = probe else {
+                return (0, guess, None);
             };
-            iterations += child.iterations as u64;
-            *gain = match child.status {
+            let spent = probe.iterations as u64;
+            match probe.status {
                 LpStatus::Optimal => {
-                    let g = (score - (ctx.to_score * child.objective + ctx.offset_score)).max(0.0);
-                    strong.push((j, d == 1, g / dist));
-                    g
+                    let obj = probe.objective_or_bound.expect("optimal probe objective");
+                    let g = (score - (ctx.to_score * obj + ctx.offset_score)).max(0.0);
+                    (spent, g, Some((j, d == 1, g / dist)))
                 }
-                LpStatus::Infeasible => f64::INFINITY,
-                _ => guess,
-            };
+                LpStatus::Infeasible => (spent, f64::INFINITY, None),
+                LpStatus::IterationLimit => {
+                    let g = match probe.objective_or_bound {
+                        Some(bound) => (score - (ctx.to_score * bound + ctx.offset_score)).max(0.0),
+                        None => guess,
+                    };
+                    (spent, g, None)
+                }
+                _ => (spent, guess, None),
+            }
+        };
+        let total_probes = 2 * num_strong;
+        let use_par = parallel_strong && num_strong >= 2 && (ctx.lp.num_rows() + n) >= 16;
+        let probe_results: Vec<(u64, f64, Option<(usize, bool, f64)>)> = if use_par {
+            (0..total_probes).into_par_iter().map(run_probe).collect()
+        } else {
+            (0..total_probes).map(run_probe).collect()
+        };
+        for k in 0..num_strong {
+            let (j, v, _) = unreliable[k];
+            let (it0, g0, obs0) = probe_results[2 * k];
+            let (it1, g1, obs1) = probe_results[2 * k + 1];
+            iterations += it0 + it1;
+            if let Some(obs) = obs0 {
+                strong.push(obs);
+            }
+            if let Some(obs) = obs1 {
+                strong.push(obs);
+            }
+            consider(&mut branch, j, v, product_score(g0, g1));
         }
-        consider(&mut branch, j, v, product_score(gains[0], gains[1]));
     }
-    // An open node keeps the basis and weights of its parent, not the factors.
-    let warm = warm.map(|w| Arc::new(WarmStart { factor: None, ..w }));
+    for &(j, v, s) in &unreliable[num_strong..] {
+        consider(&mut branch, j, v, s);
+    }
+    // Keep the parent's basis factorization separately for the dive child; open heap nodes
+    // store only the compact basis and steepest-edge weights.
+    let dive_factor = warm.as_mut().and_then(|w| w.factor.take());
+    let warm = warm.map(Arc::new);
     Ok(Eval {
         iterations,
-        outcome: Outcome::Solved(Solved {
+        outcome: Outcome::Solved(Box::new(Solved {
             score,
             warm,
+            dive_factor,
             branch: branch.map(|(j, v, _)| (j, v)),
             candidates,
             strong,
-        }),
+        })),
     })
 }
 
-/// Evaluates a batch of nodes, split into contiguous chunks across threads. The result is
-/// in batch order whatever the thread count.
+static CUSTOM_POOLS: Mutex<Vec<(usize, Arc<rayon::ThreadPool>)>> = Mutex::new(Vec::new());
+
+/// Execution pool for a branch-and-bound solve: avoids OS thread creation per batch or per
+/// solve by reusing Rayon's global pool (when `threads == 0` or matching global count) or a
+/// cached per-thread-count Rayon pool.
+enum ExecPool {
+    Sequential,
+    Global,
+    Custom(Arc<rayon::ThreadPool>),
+}
+
+impl ExecPool {
+    fn for_threads(threads: usize) -> Self {
+        if threads == 1 {
+            return Self::Sequential;
+        }
+        if threads == 0 || threads == rayon::current_num_threads() {
+            return if rayon::current_num_threads() <= 1 {
+                Self::Sequential
+            } else {
+                Self::Global
+            };
+        }
+        if let Ok(mut guard) = CUSTOM_POOLS.lock() {
+            if let Some((_, pool)) = guard.iter().find(|&&(t, _)| t == threads) {
+                return Self::Custom(Arc::clone(pool));
+            }
+            if let Ok(built) = rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+                let arc = Arc::new(built);
+                guard.push((threads, Arc::clone(&arc)));
+                return Self::Custom(arc);
+            }
+        }
+        Self::Sequential
+    }
+
+    #[inline]
+    fn is_parallel(&self) -> bool {
+        !matches!(self, Self::Sequential)
+    }
+
+    #[inline]
+    fn install<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        match self {
+            Self::Sequential | Self::Global => f(),
+            Self::Custom(pool) => pool.install(f),
+        }
+    }
+}
+
+/// Evaluates a batch of nodes on the execution pool. Results are returned in exact batch
+/// order whatever the thread count.
 fn evaluate(
     ctx: &Ctx,
     pc: &Pseudocosts,
     batch: &[Node],
-    threads: usize,
+    pool: &ExecPool,
 ) -> Result<Vec<Eval>, MineplanningError> {
-    if threads <= 1 || batch.len() <= 1 {
-        return batch.iter().map(|nd| eval_node(ctx, pc, nd)).collect();
-    }
-    let chunk = batch.len().div_ceil(threads.min(batch.len()));
-    std::thread::scope(|s| {
-        let handles: Vec<_> = batch
-            .chunks(chunk)
-            .map(|c| {
-                s.spawn(move || {
-                    c.iter()
-                        .map(|nd| eval_node(ctx, pc, nd))
-                        .collect::<Result<Vec<_>, _>>()
-                })
-            })
+    if !pool.is_parallel() {
+        return batch
+            .iter()
+            .map(|nd| eval_node(ctx, pc, nd, false))
             .collect();
-        let mut out = Vec::with_capacity(batch.len());
-        for h in handles {
-            out.extend(h.join().expect("a node worker panicked")?);
+    }
+    pool.install(|| {
+        if batch.len() <= 1 {
+            batch
+                .iter()
+                .map(|nd| eval_node(ctx, pc, nd, true))
+                .collect()
+        } else {
+            batch
+                .par_iter()
+                .map(|nd| eval_node(ctx, pc, nd, true))
+                .collect()
         }
-        Ok(out)
     })
 }
 
@@ -1318,16 +1466,19 @@ impl BranchAndBoundSolver {
         let orig = model.lp();
         let to_score = -orig.sense().sign();
         let feas_tol = 1e-6;
-        // True when `x` is feasible, whether it improves the incumbent or not.
-        let offer = |inc: &mut Option<(f64, Vec<f64>)>, x: Vec<f64>| {
+        // True when `x` is feasible (checked only if `x` improves the incumbent or a leaf
+        // node needs feasibility confirmation).
+        let offer = |inc: &mut Option<(f64, Vec<f64>)>, x: Vec<f64>, need_feasible: bool| {
+            let score = to_score * orig.objective_value(&x);
+            let improves = inc.as_ref().is_none_or(|(best, _)| score > *best);
+            if !improves && !need_feasible {
+                return false;
+            }
             let feasible = model.is_feasible(&x, feas_tol);
-            if feasible {
-                let score = to_score * orig.objective_value(&x);
-                if inc.as_ref().is_none_or(|(best, _)| score > *best) {
-                    *inc = Some((score, x));
-                    stats::add(Counter::MipIncumbents, 1);
-                    stats::set(Counter::MipIncumbentNode, stats::get(Counter::MipNodes));
-                }
+            if feasible && improves {
+                *inc = Some((score, x));
+                stats::add(Counter::MipIncumbents, 1);
+                stats::set(Counter::MipIncumbentNode, stats::get(Counter::MipNodes));
             }
             feasible
         };
@@ -1344,7 +1495,7 @@ impl BranchAndBoundSolver {
                     }
                 })
                 .collect();
-            offer(&mut incumbent, x);
+            offer(&mut incumbent, x, true);
         }
         let mut nodes = 0u64;
         let mut failed = 0u64;
@@ -1408,7 +1559,7 @@ impl BranchAndBoundSolver {
             x
         };
         if pre.cols.is_empty() {
-            offer(&mut incumbent, pre.fixed.clone());
+            offer(&mut incumbent, pre.fixed.clone(), true);
             let status = closed(&incumbent);
             return Ok(finish(status, incumbent, f64::NEG_INFINITY, 0, 0, 0));
         }
@@ -1418,27 +1569,25 @@ impl BranchAndBoundSolver {
         let mut wlp = mip.lp().clone();
         let n = wlp.num_cols();
         let simplex = SimplexSolver::new(st.lp);
+        let pool = ExecPool::for_threads(st.threads);
 
         // Root clique, odd-cycle Chvatal-Gomory and MIR cuts on the set-packing structure.
         let packing = Packing::new(mip, &rows_of(&wlp));
         let mut root: Option<WarmStart> = None;
-        let mut last_scaled: Option<ScaledLp> = None;
+        let mut scaled = ScaledLp::new(&wlp);
         if !packing.is_empty() {
             let mut seen = HashSet::new();
             let mut seen_odd = HashSet::new();
             for _ in 0..CUT_ROUNDS {
                 // Without an LP solution there is nothing to cut; the root node tries again.
-                let s = ScaledLp::new(&wlp);
-                let solved = simplex.solve_node(&wlp, &s, None, root.as_ref());
+                let solved = simplex.solve_node(&wlp, &scaled, None, root.as_ref());
                 let Ok((sol, end)) = solved else {
                     root = None;
-                    last_scaled = Some(s);
                     break;
                 };
                 lp_iters += sol.iterations as u64;
                 if sol.status != LpStatus::Optimal {
                     root = None;
-                    last_scaled = Some(s);
                     break;
                 }
                 let mut cuts: Vec<(Vec<(usize, f64)>, f64)> = packing
@@ -1447,21 +1596,23 @@ impl BranchAndBoundSolver {
                     .map(|k| (k.into_iter().map(|j| (j, 1.0)).collect(), 1.0))
                     .collect();
                 if cuts.is_empty() {
-                    cuts = packing.separate_odd_cycles(&sol.x, &mut seen_odd);
+                    cuts = packing.separate_odd_cycles(&sol.x, &mut seen_odd, &pool);
                 }
                 root = end;
                 if cuts.is_empty() {
-                    last_scaled = Some(s);
                     break;
                 }
+                let mut added_rows = Vec::with_capacity(cuts.len());
                 for (entries, rhs) in cuts {
                     wlp.add_row(f64::NEG_INFINITY, rhs, &entries)?;
+                    added_rows.push(entries);
                     if let Some(w) = root.as_mut() {
                         w.basis.status.push(VarStatus::Basic);
                         w.weights.push(1.0);
                         w.factor = None;
                     }
                 }
+                scaled.append_rows(&wlp, &added_rows);
             }
         }
 
@@ -1470,7 +1621,7 @@ impl BranchAndBoundSolver {
         let integer: Vec<bool> = (0..n).map(|j| mip.is_integer(j)).collect();
         let ctx = Ctx {
             lp: &wlp,
-            scaled: last_scaled.unwrap_or_else(|| ScaledLp::new(&wlp)),
+            scaled,
             pure_integer: integer.iter().all(|&b| b),
             integer,
             root_lo: &root_lo,
@@ -1484,11 +1635,6 @@ impl BranchAndBoundSolver {
             to_score,
             offset_score: to_score * pre.offset,
             seed: st.seed,
-        };
-        let threads = if st.threads == 0 {
-            std::thread::available_parallelism().map_or(1, |p| p.get())
-        } else {
-            st.threads
         };
 
         let mut pc = Pseudocosts::new(n);
@@ -1564,7 +1710,7 @@ impl BranchAndBoundSolver {
             if batch.is_empty() {
                 continue;
             }
-            let evals = evaluate(&ctx, &pc, &batch, threads)?;
+            let evals = evaluate(&ctx, &pc, &batch, &pool)?;
             stats::add(Counter::MipNodes, batch.len() as u64);
             for (node, ev) in batch.into_iter().zip(evals) {
                 nodes += 1;
@@ -1594,9 +1740,10 @@ impl BranchAndBoundSolver {
                 for &(j, up_branch, g) in &solved.strong {
                     pc.record(j, up_branch, g);
                 }
+                let need_feasible = solved.branch.is_none();
                 let mut feasible = false;
                 for xr in &solved.candidates {
-                    feasible |= offer(&mut incumbent, expand(xr));
+                    feasible |= offer(&mut incumbent, expand(xr), need_feasible);
                 }
                 let bound = node.bound.min(solved.score);
                 if prunable(&incumbent, bound) {
@@ -1620,27 +1767,44 @@ impl BranchAndBoundSolver {
                 down.push((j, lo_j, v.floor()));
                 let mut upc = node.changes;
                 upc.push((j, v.ceil(), up_j));
-                let child = |changes, id, up_branch: bool| Node {
-                    id,
-                    bound,
-                    changes,
-                    warm: solved.warm.clone(),
-                    origin: Some((
-                        j,
-                        up_branch,
-                        if up_branch {
-                            v.ceil() - v
-                        } else {
-                            v - v.floor()
-                        },
-                        solved.score,
-                    )),
+                let mut dive_factor = solved.dive_factor;
+                let will_dive = incumbent.is_none() && dive.is_none();
+                let dive_up = v - v.floor() >= 0.5;
+                let mut child = |changes, id, up_branch: bool, take_factor: bool| {
+                    let warm = if take_factor {
+                        match (solved.warm.as_deref(), dive_factor.take()) {
+                            (Some(w), Some(f)) => Some(Arc::new(WarmStart {
+                                basis: w.basis.clone(),
+                                weights: w.weights.clone(),
+                                factor: Some(f),
+                            })),
+                            _ => solved.warm.clone(),
+                        }
+                    } else {
+                        solved.warm.clone()
+                    };
+                    Node {
+                        id,
+                        bound,
+                        changes,
+                        warm,
+                        origin: Some((
+                            j,
+                            up_branch,
+                            if up_branch {
+                                v.ceil() - v
+                            } else {
+                                v - v.floor()
+                            },
+                            solved.score,
+                        )),
+                    }
                 };
-                let down_node = child(down, next_id, false);
-                let up_node = child(upc, next_id + 1, true);
+                let down_node = child(down, next_id, false, will_dive && !dive_up);
+                let up_node = child(upc, next_id + 1, true, will_dive && dive_up);
                 next_id += 2;
-                if incumbent.is_none() && dive.is_none() {
-                    if v - v.floor() >= 0.5 {
+                if will_dive {
+                    if dive_up {
                         dive = Some(up_node);
                         heap.push(down_node);
                     } else {
