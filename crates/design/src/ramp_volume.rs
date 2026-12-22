@@ -129,20 +129,20 @@ pub fn pappus_ramp_volume(
         }
     }
     // cot(90 deg) is 6e-17 in floating point, not 0: a vertical wall is exact.
-    let cot = |b: f64| {
-        if b == 90.0 {
+    let mut overlap = Vec::with_capacity(n);
+    let mut integrand = Vec::with_capacity(n);
+    for i in 0..n {
+        let b = wall_angle_deg[i];
+        let c = if b == 90.0 {
             0.0
         } else {
             1.0 / b.to_radians().tan()
-        }
-    };
-    let overlap: Vec<bool> = (0..n)
-        .map(|i| 1.0 + curvature[i] * (w_eff[i] + wall_height[i] * cot(wall_angle_deg[i])) <= 0.0)
-        .collect();
-    let integrand = |i: usize| {
-        let (w, h) = (w_eff[i], wall_height[i]);
-        w * h * (1.0 + curvature[i] * (0.5 * w + 0.5 * h * cot(wall_angle_deg[i])))
-    };
+        };
+        let (w, h, k) = (w_eff[i], wall_height[i], curvature[i]);
+        let h_cot = h * c;
+        overlap.push(1.0 + k * (w + h_cot) <= 0.0);
+        integrand.push(w * h * (1.0 + k * (0.5 * w + 0.5 * h_cot)));
+    }
     let mut pappus = 0.0;
     let mut crossed: Vec<u32> = Vec::new();
     for i in 0..n - 1 {
@@ -160,7 +160,7 @@ pub fn pappus_ramp_volume(
             }
             crossed.extend([bench[i], bench[i + 1]]);
         } else {
-            pappus += 0.5 * (integrand(i) + integrand(i + 1)) * (chainage[i + 1] - chainage[i]);
+            pappus += 0.5 * (integrand[i] + integrand[i + 1]) * (chainage[i + 1] - chainage[i]);
         }
     }
     crossed.sort_unstable();

@@ -5,17 +5,17 @@
 //! The topography is a triangulated surface whose triangles do not overlap in plan,
 //! so the ground elevation is a single-valued piecewise-linear function of (x, y).
 
-use std::collections::HashMap;
-
 use mineplanning_core::MineplanningError;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::geom2d::{
     BoolOp, FillRule, P2, Region, Ring, add, bbox_contains, bbox_of_pts, bbox_overlaps, boolean,
-    clip_linear, clip_to_convex, cross, dist, dot, line_hit, region_area, scale, sub, union_all,
+    clip_linear_stack, cross, dist, dist_sq, dot, line_hit, region_area, scale, sub, union_all,
 };
 use crate::util::{
-    UnionFind, check_finite, cross3, dot3, invalid, solver_err, sub3, trace_boundary_loops,
+    FastBuildHasher, FastMap, UnionFind, check_finite, cross3, dot3, invalid, solver_err, sub3,
+    trace_boundary_loops,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,6 +68,350 @@ impl Facet {
 
     fn zmax(&self) -> f64 {
         self.z[0].max(self.z[1]).max(self.z[2])
+    }
+
+    #[inline]
+    fn contains_plan(&self, p: P2) -> bool {
+        cross(sub(self.p[1], self.p[0]), sub(p, self.p[0])) >= 0.0
+            && cross(sub(self.p[2], self.p[1]), sub(p, self.p[1])) >= 0.0
+            && cross(sub(self.p[0], self.p[2]), sub(p, self.p[2])) >= 0.0
+    }
+}
+
+/// Clips `f` to `bbox` (when given) and to `f.at(q) >= z` using stack buffers,
+/// pushing the resulting polygon into `parts` if it has at least 3 vertices.
+fn push_ground_facet(f: &Facet, z: f64, bbox: Option<[f64; 4]>, parts: &mut Vec<Ring>) {
+    if f.zmax() < z || bbox.is_some_and(|b| !bbox_overlaps(&b, &f.bb)) {
+        return;
+    }
+    let mut a = [[0.0; 2]; 8];
+    let mut b = [[0.0; 2]; 8];
+    a[..3].copy_from_slice(&f.p);
+    let mut len = 3usize;
+    if let Some(bb) = bbox {
+        if f.bb[0] < bb[0] {
+            len = clip_linear_stack(&a[..len], &mut b, |q| q[0] - bb[0]);
+            std::mem::swap(&mut a, &mut b);
+            if len < 3 {
+                return;
+            }
+        }
+        if f.bb[2] > bb[2] {
+            len = clip_linear_stack(&a[..len], &mut b, |q| bb[2] - q[0]);
+            std::mem::swap(&mut a, &mut b);
+            if len < 3 {
+                return;
+            }
+        }
+        if f.bb[1] < bb[1] {
+            len = clip_linear_stack(&a[..len], &mut b, |q| q[1] - bb[1]);
+            std::mem::swap(&mut a, &mut b);
+            if len < 3 {
+                return;
+            }
+        }
+        if f.bb[3] > bb[3] {
+            len = clip_linear_stack(&a[..len], &mut b, |q| bb[3] - q[1]);
+            std::mem::swap(&mut a, &mut b);
+            if len < 3 {
+                return;
+            }
+        }
+    }
+    if f.zmin() < z {
+        len = clip_linear_stack(&a[..len], &mut b, |q| f.at(q) - z);
+        std::mem::swap(&mut a, &mut b);
+    }
+    if len >= 3 {
+        parts.push(a[..len].to_vec());
+    }
+}
+
+/// Clips triangle `pit` against counter-clockwise triangle `f` using stack buffers.
+fn clip_tri_to_tri(pit: &[P2; 3], f: &[P2; 3], a: &mut [P2; 8], b: &mut [P2; 8]) -> usize {
+    a[..3].copy_from_slice(pit);
+    let mut len = 3usize;
+    for i in 0..3 {
+        let (p, q) = (f[i], f[(i + 1) % 3]);
+        let e = sub(q, p);
+        len = clip_linear_stack(&a[..len], b, |r| cross(e, sub(r, p)));
+        std::mem::swap(a, b);
+        if len < 3 {
+            return 0;
+        }
+    }
+    len
+}
+
+/// Spatial index over a topography's non-vertical facets using a flat CSR 2D uniform grid.
+pub(crate) struct TopoIndex {
+    facets: Vec<Facet>,
+    bb: [f64; 4],
+    cy: f64,
+    inv_cx: f64,
+    inv_cy: f64,
+    nx: usize,
+    ny: usize,
+    offsets: Vec<u32>,
+    entries: Vec<u32>,
+}
+
+impl TopoIndex {
+    pub(crate) fn new(topo: &Topography) -> Self {
+        let facets = topo.facets();
+        if facets.is_empty() {
+            return Self {
+                facets,
+                bb: [
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ],
+                cy: 1.0,
+                inv_cx: 1.0,
+                inv_cy: 1.0,
+                nx: 1,
+                ny: 1,
+                offsets: vec![0, 0],
+                entries: Vec::new(),
+            };
+        }
+        let mut bb = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for f in &facets {
+            bb[0] = bb[0].min(f.bb[0]);
+            bb[1] = bb[1].min(f.bb[1]);
+            bb[2] = bb[2].max(f.bb[2]);
+            bb[3] = bb[3].max(f.bb[3]);
+        }
+        let w = (bb[2] - bb[0]).max(1e-9);
+        let h = (bb[3] - bb[1]).max(1e-9);
+        let n = facets.len();
+        let cell = ((w * h / (n as f64)).sqrt())
+            .max(w / 256.0)
+            .max(h / 256.0)
+            .max(1e-9);
+        let nx = ((w / cell).ceil() as usize).clamp(1, 256);
+        let ny = ((h / cell).ceil() as usize).clamp(1, 256);
+        let cy = h / ny as f64;
+        let inv_cx = nx as f64 / w;
+        let inv_cy = ny as f64 / h;
+
+        let span = |b: &[f64; 4]| {
+            let x0 =
+                (((b[0] - bb[0]) * inv_cx).floor() as isize).clamp(0, nx as isize - 1) as usize;
+            let x1 =
+                (((b[2] - bb[0]) * inv_cx).floor() as isize).clamp(0, nx as isize - 1) as usize;
+            let y0 =
+                (((b[1] - bb[1]) * inv_cy).floor() as isize).clamp(0, ny as isize - 1) as usize;
+            let y1 =
+                (((b[3] - bb[1]) * inv_cy).floor() as isize).clamp(0, ny as isize - 1) as usize;
+            (x0, y0, x1, y1)
+        };
+
+        let mut offsets = vec![0u32; nx * ny + 1];
+        for f in &facets {
+            let (x0, y0, x1, y1) = span(&f.bb);
+            for y in y0..=y1 {
+                let row = y * nx;
+                for x in x0..=x1 {
+                    offsets[row + x + 1] += 1;
+                }
+            }
+        }
+        for i in 0..nx * ny {
+            offsets[i + 1] += offsets[i];
+        }
+        let mut entries = vec![0u32; offsets[nx * ny] as usize];
+        let mut cursor = offsets[..nx * ny].to_vec();
+        for (fi, f) in facets.iter().enumerate() {
+            let (x0, y0, x1, y1) = span(&f.bb);
+            for y in y0..=y1 {
+                let row = y * nx;
+                for x in x0..=x1 {
+                    let ci = row + x;
+                    entries[cursor[ci] as usize] = fi as u32;
+                    cursor[ci] += 1;
+                }
+            }
+        }
+
+        Self {
+            facets,
+            bb,
+            cy,
+            inv_cx,
+            inv_cy,
+            nx,
+            ny,
+            offsets,
+            entries,
+        }
+    }
+
+    pub(crate) fn height(&self, p: P2) -> Option<f64> {
+        if !bbox_contains(&self.bb, p) {
+            return None;
+        }
+        let ix = (((p[0] - self.bb[0]) * self.inv_cx).floor() as isize)
+            .clamp(0, self.nx as isize - 1) as usize;
+        let iy = (((p[1] - self.bb[1]) * self.inv_cy).floor() as isize)
+            .clamp(0, self.ny as isize - 1) as usize;
+        let ci = iy * self.nx + ix;
+        let start = self.offsets[ci] as usize;
+        let end = self.offsets[ci + 1] as usize;
+        for &fi in &self.entries[start..end] {
+            let f = &self.facets[fi as usize];
+            if bbox_contains(&f.bb, p) && f.contains_plan(p) {
+                return Some(f.at(p));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn query_bbox(&self, bb: &[f64; 4], out: &mut Vec<u32>) {
+        out.clear();
+        if !bbox_overlaps(&self.bb, bb) {
+            return;
+        }
+        let x0 = (((bb[0] - self.bb[0]) * self.inv_cx).floor() as isize)
+            .clamp(0, self.nx as isize - 1) as usize;
+        let x1 = (((bb[2] - self.bb[0]) * self.inv_cx).floor() as isize)
+            .clamp(0, self.nx as isize - 1) as usize;
+        let y0 = (((bb[1] - self.bb[1]) * self.inv_cy).floor() as isize)
+            .clamp(0, self.ny as isize - 1) as usize;
+        let y1 = (((bb[3] - self.bb[1]) * self.inv_cy).floor() as isize)
+            .clamp(0, self.ny as isize - 1) as usize;
+        if x0 == x1 && y0 == y1 {
+            let ci = y0 * self.nx + x0;
+            out.extend_from_slice(
+                &self.entries[self.offsets[ci] as usize..self.offsets[ci + 1] as usize],
+            );
+            return;
+        }
+        for y in y0..=y1 {
+            let row = y * self.nx;
+            for x in x0..=x1 {
+                let ci = row + x;
+                out.extend_from_slice(
+                    &self.entries[self.offsets[ci] as usize..self.offsets[ci + 1] as usize],
+                );
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    pub(crate) fn crossings(&self, a: P2, b: P2) -> Vec<f64> {
+        let seg_len = dist(a, b);
+        if seg_len == 0.0 {
+            return Vec::new();
+        }
+        let pad = 1e-9 * seg_len.max(1.0);
+        let sbb = [
+            a[0].min(b[0]) - pad,
+            a[1].min(b[1]) - pad,
+            a[0].max(b[0]) + pad,
+            a[1].max(b[1]) + pad,
+        ];
+        if !bbox_overlaps(&self.bb, &sbb) {
+            return Vec::new();
+        }
+        let x0 = (((sbb[0] - self.bb[0]) * self.inv_cx).floor() as isize)
+            .clamp(0, self.nx as isize - 1) as usize;
+        let x1 = (((sbb[2] - self.bb[0]) * self.inv_cx).floor() as isize)
+            .clamp(0, self.nx as isize - 1) as usize;
+        let y0 = (((sbb[1] - self.bb[1]) * self.inv_cy).floor() as isize)
+            .clamp(0, self.ny as isize - 1) as usize;
+        let y1 = (((sbb[3] - self.bb[1]) * self.inv_cy).floor() as isize)
+            .clamp(0, self.ny as isize - 1) as usize;
+        let mut cands: Vec<u32> = Vec::new();
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        if (x1 - x0 + 1) * (y1 - y0 + 1) <= 16 || dy.abs() <= 1e-12 * seg_len {
+            for y in y0..=y1 {
+                let row = y * self.nx;
+                for x in x0..=x1 {
+                    let ci = row + x;
+                    cands.extend_from_slice(
+                        &self.entries[self.offsets[ci] as usize..self.offsets[ci + 1] as usize],
+                    );
+                }
+            }
+        } else {
+            for y in y0..=y1 {
+                let ry0 = self.bb[1] + y as f64 * self.cy - pad;
+                let ry1 = self.bb[1] + (y + 1) as f64 * self.cy + pad;
+                let t0 = ((ry0 - a[1]) / dy).clamp(0.0, 1.0);
+                let t1 = ((ry1 - a[1]) / dy).clamp(0.0, 1.0);
+                let xa = a[0] + t0 * dx;
+                let xb = a[0] + t1 * dx;
+                let sx0 = xa.min(xb) - pad;
+                let sx1 = xa.max(xb) + pad;
+                let cx0 = (((sx0 - self.bb[0]) * self.inv_cx).floor() as isize)
+                    .clamp(x0 as isize, x1 as isize) as usize;
+                let cx1 = (((sx1 - self.bb[0]) * self.inv_cx).floor() as isize)
+                    .clamp(x0 as isize, x1 as isize) as usize;
+                let row = y * self.nx;
+                for x in cx0..=cx1 {
+                    let ci = row + x;
+                    cands.extend_from_slice(
+                        &self.entries[self.offsets[ci] as usize..self.offsets[ci + 1] as usize],
+                    );
+                }
+            }
+        }
+        cands.sort_unstable();
+        cands.dedup();
+        let mut ts = Vec::new();
+        for fi in cands {
+            let f = &self.facets[fi as usize];
+            if !bbox_overlaps(&sbb, &f.bb) {
+                continue;
+            }
+            for i in 0..3 {
+                let (p, q) = (f.p[i], f.p[(i + 1) % 3]);
+                if let Some((t, u)) = line_hit(a, b, p, q)
+                    && t > 1e-12
+                    && t < 1.0 - 1e-12
+                    && (-1e-12..=1.0 + 1e-12).contains(&u)
+                {
+                    ts.push(t);
+                }
+            }
+        }
+        ts.sort_by(f64::total_cmp);
+        ts.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+        ts
+    }
+
+    pub(crate) fn ground_at_or_above(&self, z: f64, bbox: Option<[f64; 4]>) -> Region {
+        let mut parts: Vec<Ring> = Vec::new();
+        match bbox {
+            Some(b) => {
+                let mut cands = Vec::new();
+                self.query_bbox(&b, &mut cands);
+                for fi in cands {
+                    push_ground_facet(&self.facets[fi as usize], z, Some(b), &mut parts);
+                }
+            }
+            None => {
+                for f in &self.facets {
+                    push_ground_facet(f, z, None, &mut parts);
+                }
+            }
+        }
+        union_all(&parts)
+    }
+
+    pub(crate) fn coverage(&self) -> Region {
+        let parts: Vec<Ring> = self.facets.iter().map(|f| f.p.to_vec()).collect();
+        union_all(&parts)
     }
 }
 
@@ -134,25 +478,26 @@ impl Topography {
     /// Plan region where the ground is at or above `z`, inside `bbox` when given.
     pub fn ground_at_or_above(&self, z: f64, bbox: Option<[f64; 4]>) -> Region {
         let mut parts: Vec<Ring> = Vec::new();
-        for f in self.facets() {
-            if f.zmax() < z || bbox.is_some_and(|b| !bbox_overlaps(&b, &f.bb)) {
+        for t in &self.triangles {
+            let a = self.vertices[t[0] as usize];
+            let b = self.vertices[t[1] as usize];
+            let c = self.vertices[t[2] as usize];
+            if a[2].max(b[2]).max(c[2]) < z {
                 continue;
             }
-            let mut poly: Vec<P2> = match bbox {
-                Some(b) => clip_to_convex(
-                    &f.p,
-                    &[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]],
-                ),
-                None => f.p.to_vec(),
-            };
-            if poly.len() < 3 {
-                continue;
+            if let Some(bb) = bbox {
+                let tbb = [
+                    a[0].min(b[0]).min(c[0]),
+                    a[1].min(b[1]).min(c[1]),
+                    a[0].max(b[0]).max(c[0]),
+                    a[1].max(b[1]).max(c[1]),
+                ];
+                if !bbox_overlaps(&bb, &tbb) {
+                    continue;
+                }
             }
-            if f.zmin() < z {
-                poly = clip_linear(&poly, |q| f.at(q) - z);
-            }
-            if poly.len() >= 3 {
-                parts.push(poly);
+            if let Some(f) = Facet::new(a, b, c) {
+                push_ground_facet(&f, z, bbox, &mut parts);
             }
         }
         union_all(&parts)
@@ -160,13 +505,24 @@ impl Topography {
 
     /// Ground elevation at `p`, or `None` outside the surface.
     pub fn height(&self, p: P2) -> Option<f64> {
-        for f in self.facets() {
-            if !bbox_contains(&f.bb, p) {
+        for t in &self.triangles {
+            let a = self.vertices[t[0] as usize];
+            let b = self.vertices[t[1] as usize];
+            let c = self.vertices[t[2] as usize];
+            let min_x = a[0].min(b[0]).min(c[0]);
+            let max_x = a[0].max(b[0]).max(c[0]);
+            if p[0] < min_x || p[0] > max_x {
                 continue;
             }
-            let inside =
-                (0..3).all(|i| cross(sub(f.p[(i + 1) % 3], f.p[i]), sub(p, f.p[i])) >= 0.0);
-            if inside {
+            let min_y = a[1].min(b[1]).min(c[1]);
+            let max_y = a[1].max(b[1]).max(c[1]);
+            if p[1] < min_y || p[1] > max_y {
+                continue;
+            }
+            let Some(f) = Facet::new(a, b, c) else {
+                continue;
+            };
+            if f.contains_plan(p) {
                 return Some(f.at(p));
             }
         }
@@ -175,8 +531,34 @@ impl Topography {
 
     /// Plan parameters `t` in (0, 1) where segment `a b` crosses a topography edge.
     pub fn crossings(&self, a: P2, b: P2) -> Vec<f64> {
+        let seg_len = dist(a, b);
+        if seg_len == 0.0 {
+            return Vec::new();
+        }
+        let pad = 1e-9 * seg_len.max(1.0);
+        let sbb = [
+            a[0].min(b[0]) - pad,
+            a[1].min(b[1]) - pad,
+            a[0].max(b[0]) + pad,
+            a[1].max(b[1]) + pad,
+        ];
         let mut ts = Vec::new();
-        for f in self.facets() {
+        for tr in &self.triangles {
+            let va = self.vertices[tr[0] as usize];
+            let vb = self.vertices[tr[1] as usize];
+            let vc = self.vertices[tr[2] as usize];
+            let tbb = [
+                va[0].min(vb[0]).min(vc[0]),
+                va[1].min(vb[1]).min(vc[1]),
+                va[0].max(vb[0]).max(vc[0]),
+                va[1].max(vb[1]).max(vc[1]),
+            ];
+            if !bbox_overlaps(&sbb, &tbb) {
+                continue;
+            }
+            let Some(f) = Facet::new(va, vb, vc) else {
+                continue;
+            };
             for i in 0..3 {
                 let (p, q) = (f.p[i], f.p[(i + 1) % 3]);
                 if let Some((t, u)) = line_hit(a, b, p, q)
@@ -205,7 +587,7 @@ impl Topography {
 /// Vertex welding on a 3D grid of cell `eps`, looking in the 27 neighbouring cells.
 struct Welder {
     eps: f64,
-    cells: HashMap<[i64; 3], Vec<u32>>,
+    cells: FastMap<[i64; 3], Vec<u32>>,
     coords: Vec<[f64; 3]>,
 }
 
@@ -233,16 +615,18 @@ impl Welder {
     }
 }
 
-/// Deduplicates consecutive and wrapping vertex ids into a ring and appends
+/// Deduplicates consecutive and wrapping vertex ids into a stack ring and appends
 /// its fan triangulation to `out` (reversing winding when `flip` is true).
 fn push_fan(ids: impl IntoIterator<Item = u32>, flip: bool, out: &mut Vec<[u32; 3]>) {
-    let mut ring: Vec<u32> = Vec::new();
+    let mut ring = [0u32; 8];
+    let mut len = 0usize;
     for i in ids {
-        if ring.last() != Some(&i) && ring.first() != Some(&i) {
-            ring.push(i);
+        if (len == 0 || (ring[len - 1] != i && ring[0] != i)) && len < 8 {
+            ring[len] = i;
+            len += 1;
         }
     }
-    for i in 1..ring.len().saturating_sub(1) {
+    for i in 1..len.saturating_sub(1) {
         if flip {
             out.push([ring[0], ring[i + 1], ring[i]]);
         } else {
@@ -262,6 +646,66 @@ pub struct Void {
     pub daylight: Vec<Vec<[f64; 3]>>,
 }
 
+struct ClippedPiece {
+    poly: [P2; 8],
+    len: u8,
+    facet_idx: u32,
+}
+
+fn clip_pit_triangle(
+    pit: &Facet,
+    up: bool,
+    index: &TopoIndex,
+    extent: f64,
+    cands: &mut Vec<u32>,
+) -> Result<Vec<ClippedPiece>, MineplanningError> {
+    index.query_bbox(&pit.bb, cands);
+    let mut pieces = Vec::new();
+    let mut buf_a = [[0.0; 2]; 8];
+    let mut buf_b = [[0.0; 2]; 8];
+    for &fi in cands.iter() {
+        let f = &index.facets[fi as usize];
+        if !bbox_overlaps(&pit.bb, &f.bb) {
+            continue;
+        }
+        let np = clip_tri_to_tri(&pit.p, &f.p, &mut buf_a, &mut buf_b);
+        if np < 3 {
+            continue;
+        }
+        let nq = clip_linear_stack(&buf_a[..np], &mut buf_b, |q| f.at(q) - pit.at(q));
+        if nq < 3 {
+            continue;
+        }
+        let q = &buf_b[..nq];
+        // A pit piece lying on the ground bounds no void.
+        let thick = q
+            .iter()
+            .map(|&p| f.at(p) - pit.at(p))
+            .fold(0.0f64, f64::max);
+        if thick <= 1e-12 * extent {
+            continue;
+        }
+        if up {
+            let area: f64 = (1..nq - 1)
+                .map(|i| cross(sub(q[i], q[0]), sub(q[i + 1], q[0])))
+                .sum::<f64>();
+            if area > 1e-9 * extent.max(1.0) {
+                return Err(solver_err(
+                    "pit_surface",
+                    "the ground stands above the pit rim inside the pit opening; the walls do not daylight",
+                ));
+            }
+            continue;
+        }
+        pieces.push(ClippedPiece {
+            poly: buf_b,
+            len: nq as u8,
+            facet_idx: fi,
+        });
+    }
+    Ok(pieces)
+}
+
 /// Clips the closed, outward-oriented pit solid `(coords, tris)` (floor, walls and a
 /// flat cap above the ground) to the part below the topography: the pit-surface
 /// pieces where the surface lies below the ground, closed by the ground pieces above
@@ -276,21 +720,23 @@ pub fn void_below(
     coords: &[[f64; 3]],
     tris: &[[u32; 3]],
 ) -> Result<Void, MineplanningError> {
-    let facets = topo.facets();
+    let index = TopoIndex::new(topo);
     let extent = coords
         .iter()
         .flat_map(|p| [p[0].abs(), p[1].abs(), p[2].abs()])
         .fold(1.0f64, f64::max);
     let mut weld = Welder {
         eps: 1e-9 * extent.max(1000.0),
-        cells: HashMap::new(),
+        cells: FastMap::with_hasher(FastBuildHasher),
         coords: Vec::new(),
     };
     let mut lower: Vec<[u32; 3]> = Vec::new();
     let mut upper: Vec<[u32; 3]> = Vec::new();
     // Vertical triangles (cut walls), grouped by the plan segment they stand on.
-    let mut walls: HashMap<[[u64; 2]; 2], ([P2; 2], Vec<[[f64; 3]; 3]>)> = HashMap::new();
+    let mut walls: FastMap<[[u64; 2]; 2], ([P2; 2], Vec<[[f64; 3]; 3]>)> =
+        FastMap::with_hasher(FastBuildHasher);
     let mut order: Vec<[[u64; 2]; 2]> = Vec::new();
+    let mut pit_facets: Vec<(Facet, bool)> = Vec::with_capacity(tris.len());
     for t in tris {
         let v = t.map(|i| coords[i as usize]);
         let plan = [[v[0][0], v[0][1]], [v[1][0], v[1][1]], [v[2][0], v[2][1]]];
@@ -318,39 +764,30 @@ pub fn void_below(
         let Some(pit) = Facet::new(v[0], v[1], v[2]) else {
             continue;
         };
-        let up = a2 > 0.0;
-        for f in &facets {
-            if !bbox_overlaps(&pit.bb, &f.bb) {
-                continue;
-            }
-            let piece = clip_to_convex(&pit.p, &f.p);
-            if piece.is_empty() {
-                continue;
-            }
-            let q = clip_linear(&piece, |q| f.at(q) - pit.at(q));
-            if q.len() < 3 {
-                continue;
-            }
-            // A pit piece lying on the ground bounds no void.
-            let thick = q
-                .iter()
-                .map(|&p| f.at(p) - pit.at(p))
-                .fold(0.0f64, f64::max);
-            if thick <= 1e-12 * extent {
-                continue;
-            }
-            if up {
-                let area: f64 = (1..q.len() - 1)
-                    .map(|i| cross(sub(q[i], q[0]), sub(q[i + 1], q[0])))
-                    .sum::<f64>();
-                if area > 1e-9 * extent.max(1.0) {
-                    return Err(solver_err(
-                        "pit_surface",
-                        "the ground stands above the pit rim inside the pit opening; the walls do not daylight",
-                    ));
-                }
-                continue;
-            }
+        pit_facets.push((pit, a2 > 0.0));
+    }
+
+    let clipped: Vec<Result<Vec<ClippedPiece>, MineplanningError>> = if pit_facets.len() >= 64 {
+        pit_facets
+            .par_iter()
+            .map_init(
+                || Vec::with_capacity(16),
+                |cands, (pit, up)| clip_pit_triangle(pit, *up, &index, extent, cands),
+            )
+            .collect()
+    } else {
+        let mut cands = Vec::with_capacity(16);
+        pit_facets
+            .iter()
+            .map(|(pit, up)| clip_pit_triangle(pit, *up, &index, extent, &mut cands))
+            .collect()
+    };
+
+    for ((pit, _), res) in pit_facets.iter().zip(clipped) {
+        let pieces = res?;
+        for piece in pieces {
+            let f = &index.facets[piece.facet_idx as usize];
+            let q = &piece.poly[..piece.len as usize];
             // `q` runs counter-clockwise in plan; pit pieces keep the downward
             // orientation of their triangle, ground pieces face up.
             push_fan(
@@ -365,9 +802,10 @@ pub fn void_below(
             );
         }
     }
+    let mut wall_cands = Vec::new();
     for k in &order {
         let (seg, group) = &walls[k];
-        wall_below(&facets, *seg, group, &mut weld, &mut lower);
+        wall_below(&index, *seg, group, &mut wall_cands, &mut weld, &mut lower);
     }
     let n_pit = lower.len();
     lower.extend(upper);
@@ -375,13 +813,14 @@ pub fn void_below(
     split_pinches(&mut coords, &mut lower);
     // Daylight: directed edges of the pit pieces with no reversed partner among them.
     let pit_tris = &lower[..n_pit];
-    let mut edges: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut edges: FastMap<(u32, u32), usize> =
+        FastMap::with_capacity_and_hasher(3 * pit_tris.len(), FastBuildHasher);
     for t in pit_tris {
         for k in 0..3 {
             *edges.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
         }
     }
-    let mut next: HashMap<u32, u32> = HashMap::new();
+    let mut next: FastMap<u32, u32> = FastMap::with_hasher(FastBuildHasher);
     let mut starts: Vec<u32> = Vec::new();
     for t in pit_tris {
         for k in 0..3 {
@@ -411,7 +850,7 @@ fn wall_segment(v: &[[f64; 3]; 3]) -> (P2, P2) {
     let p: [P2; 3] = v.map(|q| [q[0], q[1]]);
     let (i, j) = [(0, 1), (1, 2), (0, 2)]
         .into_iter()
-        .max_by(|x, y| dist(p[x.0], p[x.1]).total_cmp(&dist(p[y.0], p[y.1])))
+        .max_by(|x, y| dist_sq(p[x.0], p[x.1]).total_cmp(&dist_sq(p[y.0], p[y.1])))
         .expect("three pairs");
     (p[i], p[j])
 }
@@ -423,9 +862,10 @@ fn wall_segment(v: &[[f64; 3]; 3]) -> (P2, P2) {
 /// split only where the ground pieces beside it are. Pieces keep the orientation
 /// of the triangles.
 fn wall_below(
-    facets: &[Facet],
+    index: &TopoIndex,
     seg: [P2; 2],
     group: &[[[f64; 3]; 3]],
+    cands: &mut Vec<u32>,
     weld: &mut Welder,
     out: &mut Vec<[u32; 3]>,
 ) {
@@ -451,18 +891,20 @@ fn wall_below(
             }
         }
     }
-    let mut hull: Vec<P2> = Vec::with_capacity(4);
+    let mut hull = [[0.0; 2]; 4];
+    let mut hull_len = 0usize;
     for p in [[0.0, lo0], [1.0, lo1], [1.0, hi1], [0.0, hi0]] {
-        if p[1].is_finite() && hull.last() != Some(&p) && hull.first() != Some(&p) {
-            hull.push(p);
+        if p[1].is_finite() && (hull_len == 0 || (hull[hull_len - 1] != p && hull[0] != p)) {
+            hull[hull_len] = p;
+            hull_len += 1;
         }
     }
-    if hull.len() < 3 {
+    if hull_len < 3 {
         return;
     }
     let first = group[0].map(tz);
     if cross(sub(first[1], first[0]), sub(first[2], first[0])) < 0.0 {
-        hull.reverse();
+        hull[..hull_len].reverse();
     }
     let bb = [
         s[0].min(e[0]),
@@ -470,7 +912,11 @@ fn wall_below(
         s[0].max(e[0]),
         s[1].max(e[1]),
     ];
-    for f in facets {
+    index.query_bbox(&bb, cands);
+    let mut buf_a = [[0.0; 2]; 8];
+    let mut buf_b = [[0.0; 2]; 8];
+    for &fi in cands.iter() {
+        let f = &index.facets[fi as usize];
         if !bbox_overlaps(&bb, &f.bb) {
             continue;
         }
@@ -492,11 +938,20 @@ fn wall_below(
             continue;
         }
         let (g0, g1) = (f.at(s), f.at(e));
-        let poly = clip_linear(&hull, |q| q[0] - lo);
-        let poly = clip_linear(&poly, |q| hi - q[0]);
-        let poly = clip_linear(&poly, |q| g0 + q[0] * (g1 - g0) - q[1]);
+        let n1 = clip_linear_stack(&hull[..hull_len], &mut buf_a, |q| q[0] - lo);
+        if n1 < 3 {
+            continue;
+        }
+        let n2 = clip_linear_stack(&buf_a[..n1], &mut buf_b, |q| hi - q[0]);
+        if n2 < 3 {
+            continue;
+        }
+        let n3 = clip_linear_stack(&buf_b[..n2], &mut buf_a, |q| g0 + q[0] * (g1 - g0) - q[1]);
+        if n3 < 3 {
+            continue;
+        }
         push_fan(
-            poly.iter().map(|q| {
+            buf_a[..n3].iter().map(|q| {
                 let xy = add(s, scale(d, q[0]));
                 weld.id([xy[0], xy[1], q[1]])
             }),
@@ -514,27 +969,32 @@ fn wall_below(
 /// vertex is then duplicated (same coordinates) once per extra fan of faces joined
 /// through the paired edges; the first fan keeps the vertex. Nothing moves.
 pub(crate) fn split_pinches(coords: &mut Vec<[f64; 3]>, tris: &mut [[u32; 3]]) {
-    let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let n_half = 3 * tris.len();
+    let mut by_edge: Vec<((u32, u32), usize)> = Vec::with_capacity(n_half);
     for (f, t) in tris.iter().enumerate() {
         for k in 0..3 {
             let (a, b) = (t[k], t[(k + 1) % 3]);
-            by_edge
-                .entry((a.min(b), a.max(b)))
-                .or_default()
-                .push(3 * f + k);
+            by_edge.push(((a.min(b), a.max(b)), 3 * f + k));
         }
     }
-    let mut keys: Vec<(u32, u32)> = by_edge.keys().copied().collect();
-    keys.sort_unstable();
+    by_edge.sort_unstable();
     // Partner half-edge of every half-edge (usize::MAX: none).
-    let mut partner = vec![usize::MAX; 3 * tris.len()];
-    for key in keys {
-        let hs = &by_edge[&key];
+    let mut partner = vec![usize::MAX; n_half];
+    let mut around: Vec<(f64, usize)> = Vec::new();
+    let mut idx = 0;
+    while idx < by_edge.len() {
+        let key = by_edge[idx].0;
+        let start = idx;
+        while idx < by_edge.len() && by_edge[idx].0 == key {
+            idx += 1;
+        }
+        let run = &by_edge[start..idx];
         let forward = |h: usize| tris[h / 3][h % 3] == key.0;
-        if hs.len() == 2 {
-            if forward(hs[0]) != forward(hs[1]) {
-                partner[hs[0]] = hs[1];
-                partner[hs[1]] = hs[0];
+        if run.len() == 2 {
+            let (h0, h1) = (run[0].1, run[1].1);
+            if forward(h0) != forward(h1) {
+                partner[h0] = h1;
+                partner[h1] = h0;
             }
             continue;
         }
@@ -550,14 +1010,12 @@ pub(crate) fn split_pinches(coords: &mut Vec<[f64; 3]>, tris: &mut [[u32; 3]]) {
         };
         let a = cross3(e, pick);
         let b = cross3(e, a);
-        let mut around: Vec<(f64, usize)> = hs
-            .iter()
-            .map(|&h| {
-                let w = coords[tris[h / 3][(h % 3 + 2) % 3] as usize];
-                let d = sub3(w, u);
-                (dot3(d, b).atan2(dot3(d, a)), h)
-            })
-            .collect();
+        around.clear();
+        for &(_, h) in run {
+            let w = coords[tris[h / 3][(h % 3 + 2) % 3] as usize];
+            let d = sub3(w, u);
+            around.push((dot3(d, b).atan2(dot3(d, a)), h));
+        }
         around.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
         // With the edge running u to v, a face holding v to u has the solid on its
         // larger-angle side and one holding u to v on its smaller-angle side.
@@ -571,8 +1029,8 @@ pub(crate) fn split_pinches(coords: &mut Vec<[f64; 3]>, tris: &mut [[u32; 3]]) {
         }
     }
     // Corners (3 f + c at vertex tris[f][c]) joined through the paired edges.
-    let mut uf = UnionFind::new(3 * tris.len());
-    for h in 0..3 * tris.len() {
+    let mut uf = UnionFind::new(n_half);
+    for h in 0..n_half {
         let g = partner[h];
         if g == usize::MAX {
             continue;
@@ -583,17 +1041,23 @@ pub(crate) fn split_pinches(coords: &mut Vec<[f64; 3]>, tris: &mut [[u32; 3]]) {
             uf.union(3 * f + c, 3 * fg + cg);
         }
     }
-    let mut owner: HashMap<u32, usize> = HashMap::new();
-    let mut copy: HashMap<usize, u32> = HashMap::new();
-    for corner in 0..3 * tris.len() {
+    let mut owner = vec![usize::MAX; coords.len()];
+    let mut copy = vec![u32::MAX; n_half];
+    for corner in 0..n_half {
         let r = uf.root(corner);
         let v = tris[corner / 3][corner % 3];
-        let first = *owner.entry(v).or_insert(r);
-        if first != r {
-            let id = *copy.entry(r).or_insert_with(|| {
-                coords.push(coords[v as usize]);
-                (coords.len() - 1) as u32
-            });
+        let v_idx = v as usize;
+        if owner[v_idx] == usize::MAX {
+            owner[v_idx] = r;
+        } else if owner[v_idx] != r {
+            let id = if copy[r] != u32::MAX {
+                copy[r]
+            } else {
+                let id = coords.len() as u32;
+                coords.push(coords[v_idx]);
+                copy[r] = id;
+                id
+            };
             tris[corner / 3][corner % 3] = id;
         }
     }
@@ -680,5 +1144,53 @@ mod tests {
             [10.0, 10.0, 0.0],
         ];
         assert!(Topography::new(v, vec![[0, 1, 2], [0, 1, 3]]).is_err());
+    }
+
+    #[test]
+    fn topo_index_matches_streaming_topography_queries() {
+        let nx = 10usize;
+        let ny = 10usize;
+        let mut verts = Vec::with_capacity((nx + 1) * (ny + 1));
+        for j in 0..=ny {
+            for i in 0..=nx {
+                let x = i as f64 * 10.0;
+                let y = j as f64 * 10.0;
+                let z = 0.15 * x - 0.1 * y + 3.0 * (x * 0.05).sin() * (y * 0.05).cos();
+                verts.push([x, y, z]);
+            }
+        }
+        let mut tris = Vec::with_capacity(2 * nx * ny);
+        for j in 0..ny {
+            for i in 0..nx {
+                let v00 = (j * (nx + 1) + i) as u32;
+                let v10 = v00 + 1;
+                let v01 = v00 + (nx + 1) as u32;
+                let v11 = v01 + 1;
+                tris.push([v00, v10, v11]);
+                tris.push([v00, v11, v01]);
+            }
+        }
+        let topo = Topography::new(verts, tris).unwrap();
+        let idx = TopoIndex::new(&topo);
+        for k in 0..50 {
+            let p = [k as f64 * 2.1 - 3.0, (k * 7 % 50) as f64 * 2.1 - 3.0];
+            assert_eq!(idx.height(p), topo.height(p), "height mismatch at {p:?}");
+        }
+        for (a, b) in [
+            ([5.0, 5.0], [95.0, 85.0]),
+            ([12.3, 88.7], [87.1, 14.2]),
+            ([0.0, 50.0], [100.0, 50.0]),
+        ] {
+            let c1 = idx.crossings(a, b);
+            let c2 = topo.crossings(a, b);
+            assert_eq!(c1.len(), c2.len(), "crossings count for {a:?}->{b:?}");
+            for (x, y) in c1.iter().zip(&c2) {
+                assert!((x - y).abs() < 1e-12);
+            }
+        }
+        let bb = Some([15.0, 15.0, 85.0, 85.0]);
+        let g1 = idx.ground_at_or_above(2.0, bb);
+        let g2 = topo.ground_at_or_above(2.0, bb);
+        assert!((region_area(&g1) - region_area(&g2)).abs() < 1e-9);
     }
 }

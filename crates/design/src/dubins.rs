@@ -135,15 +135,17 @@ pub fn azimuth_of(psi: f64) -> f64 {
 /// State after `s` plan metres along `seg` from `(x, y, z, psi)`.
 pub fn advance(p: [f64; 3], psi: f64, seg: &Segment, s: f64) -> ([f64; 3], f64) {
     let z = p[2] + seg.gradient * s;
+    let (sp, cp) = psi.sin_cos();
     let dir = match seg.turn {
-        Turn::S => return ([p[0] + s * psi.cos(), p[1] + s * psi.sin(), z], psi),
+        Turn::S => return ([p[0] + s * cp, p[1] + s * sp, z], psi),
         Turn::L => 1.0,
         Turn::R => -1.0,
     };
     let r = seg.radius;
-    let (cx, cy) = (p[0] - dir * r * psi.sin(), p[1] + dir * r * psi.cos());
+    let (cx, cy) = (p[0] - dir * r * sp, p[1] + dir * r * cp);
     let q = psi + dir * s / r;
-    ([cx + dir * r * q.sin(), cy - dir * r * q.cos(), z], q)
+    let (sq, cq) = q.sin_cos();
+    ([cx + dir * r * sq, cy - dir * r * cq, z], q)
 }
 
 impl Centreline {
@@ -182,18 +184,10 @@ impl Centreline {
     pub fn sample(&self, step: f64) -> Vec<State> {
         let mut p = [self.start[0], self.start[1], self.start[2]];
         let mut psi = heading_of(self.start[3]);
-        let mut out = vec![State {
-            p,
-            psi,
-            gradient: self.segments.first().map_or(0.0, |s| s.gradient),
-        }];
         let valid_step = step.is_finite() && step > 0.0;
-        for seg in &self.segments {
-            if !(seg.plan_length > 0.0) {
-                continue;
-            }
-            let n = if valid_step {
-                let count = (seg.plan_length / step).ceil();
+        let seg_count = |len: f64| -> usize {
+            if valid_step {
+                let count = (len / step).ceil();
                 if count.is_finite() && count >= 1.0 {
                     count as usize
                 } else {
@@ -201,17 +195,70 @@ impl Centreline {
                 }
             } else {
                 1
-            };
-            for i in 1..=n {
-                let s = seg.plan_length * i as f64 / n as f64;
-                let (q, h) = advance(p, psi, seg, s);
-                out.push(State {
-                    p: q,
-                    psi: h,
-                    gradient: seg.gradient,
-                });
             }
-            (p, psi) = advance(p, psi, seg, seg.plan_length);
+        };
+        let total: usize = 1 + self
+            .segments
+            .iter()
+            .filter(|s| s.plan_length > 0.0)
+            .map(|s| seg_count(s.plan_length))
+            .sum::<usize>();
+        let mut out = Vec::with_capacity(total);
+        out.push(State {
+            p,
+            psi,
+            gradient: self.segments.first().map_or(0.0, |s| s.gradient),
+        });
+        for seg in &self.segments {
+            if !(seg.plan_length > 0.0) {
+                continue;
+            }
+            let n = seg_count(seg.plan_length);
+            let inv_n = 1.0 / n as f64;
+            let (sp, cp) = psi.sin_cos();
+            match seg.turn {
+                Turn::S => {
+                    for i in 1..=n {
+                        let s = seg.plan_length * (i as f64 * inv_n);
+                        out.push(State {
+                            p: [p[0] + s * cp, p[1] + s * sp, p[2] + seg.gradient * s],
+                            psi,
+                            gradient: seg.gradient,
+                        });
+                    }
+                    p = [
+                        p[0] + seg.plan_length * cp,
+                        p[1] + seg.plan_length * sp,
+                        p[2] + seg.gradient * seg.plan_length,
+                    ];
+                }
+                Turn::L | Turn::R => {
+                    let dir = if seg.turn == Turn::L { 1.0 } else { -1.0 };
+                    let r = seg.radius;
+                    let dr = dir * r;
+                    let cx = p[0] - dr * sp;
+                    let cy = p[1] + dr * cp;
+                    let inv_r = dir / r;
+                    for i in 1..=n {
+                        let s = seg.plan_length * (i as f64 * inv_n);
+                        let q = psi + s * inv_r;
+                        let (sq, cq) = q.sin_cos();
+                        out.push(State {
+                            p: [cx + dr * sq, cy - dr * cq, p[2] + seg.gradient * s],
+                            psi: q,
+                            gradient: seg.gradient,
+                        });
+                    }
+                    let q = psi + seg.plan_length * inv_r;
+                    let (sq, cq) = q.sin_cos();
+                    p = [
+                        cx + dr * sq,
+                        cy - dr * cq,
+                        p[2] + seg.gradient * seg.plan_length,
+                    ];
+                    psi = q;
+                }
+            }
         }
         out
     }
@@ -247,13 +294,46 @@ fn mod2pi(x: f64) -> f64 {
 /// Discriminants in `[-1e-10, 0)` are boundary roundoff and count as zero.
 const DISC_TOL: f64 = 1e-10;
 
-/// Normalized `(t, p, q)` of `word` for local headings `alpha`, `beta` and chord `d`
-/// in turning radii, or None when the word does not exist. Every angle comes from a
-/// four-quadrant `atan2`, so no word is dropped on the sign of a denominator.
-pub fn word_params(word: Word, alpha: f64, beta: f64, d: f64) -> Option<(f64, f64, f64)> {
-    let (sa, ca) = alpha.sin_cos();
-    let (sb, cb) = beta.sin_cos();
-    let c_ab = (alpha - beta).cos();
+#[derive(Clone, Copy)]
+struct TrigCache {
+    alpha: f64,
+    beta: f64,
+    sa: f64,
+    ca: f64,
+    sb: f64,
+    cb: f64,
+    c_ab: f64,
+}
+
+impl TrigCache {
+    #[inline]
+    fn new(alpha: f64, beta: f64) -> Self {
+        let (sa, ca) = alpha.sin_cos();
+        let (sb, cb) = beta.sin_cos();
+        let c_ab = (alpha - beta).cos();
+        Self {
+            alpha,
+            beta,
+            sa,
+            ca,
+            sb,
+            cb,
+            c_ab,
+        }
+    }
+}
+
+#[inline]
+fn word_params_cached(word: Word, trig: &TrigCache, d: f64) -> Option<(f64, f64, f64)> {
+    let TrigCache {
+        alpha,
+        beta,
+        sa,
+        ca,
+        sb,
+        cb,
+        c_ab,
+    } = *trig;
     let root = |p2: f64| {
         if p2 >= 0.0 {
             Some(p2.sqrt())
@@ -304,6 +384,14 @@ pub fn word_params(word: Word, alpha: f64, beta: f64, d: f64) -> Option<(f64, f6
             Some((t, p, mod2pi(beta - alpha - t + p)))
         }
     }
+}
+
+/// Normalized `(t, p, q)` of `word` for local headings `alpha`, `beta` and chord `d`
+/// in turning radii, or None when the word does not exist. Every angle comes from a
+/// four-quadrant `atan2`, so no word is dropped on the sign of a denominator.
+pub fn word_params(word: Word, alpha: f64, beta: f64, d: f64) -> Option<(f64, f64, f64)> {
+    let trig = TrigCache::new(alpha, beta);
+    word_params_cached(word, &trig, d)
 }
 
 /// A planar word evaluated at one turning radius.
@@ -358,39 +446,47 @@ fn local(start: [f64; 4], end: [f64; 4]) -> (f64, f64, f64) {
     )
 }
 
-/// Every admissible planar word at `radius`, in `Word::ALL` order.
-pub fn planar_words(start: [f64; 4], end: [f64; 4], radius: f64) -> Vec<PlanarWord> {
+fn planar_words_stack(start: [f64; 4], end: [f64; 4], radius: f64) -> [Option<PlanarWord>; 6] {
     if !(radius.is_finite() && radius > 0.0)
         || !start.iter().all(|v| v.is_finite())
         || !end.iter().all(|v| v.is_finite())
     {
-        return Vec::new();
+        return [None; 6];
     }
     let (alpha, beta, chord) = local(start, end);
-    Word::ALL
-        .iter()
-        .filter_map(|&word| {
-            word_params(word, alpha, beta, chord / radius).map(|(t, p, q)| PlanarWord {
-                word,
-                radius,
-                t,
-                p,
-                q,
-            })
-        })
+    let trig = TrigCache::new(alpha, beta);
+    let d = chord / radius;
+    let mut out = [None; 6];
+    for (i, &word) in Word::ALL.iter().enumerate() {
+        out[i] = word_params_cached(word, &trig, d).map(|(t, p, q)| PlanarWord {
+            word,
+            radius,
+            t,
+            p,
+            q,
+        });
+    }
+    out
+}
+
+/// Every admissible planar word at `radius`, in `Word::ALL` order.
+pub fn planar_words(start: [f64; 4], end: [f64; 4], radius: f64) -> Vec<PlanarWord> {
+    planar_words_stack(start, end, radius)
+        .into_iter()
+        .flatten()
         .collect()
 }
 
 /// Shortest planar Dubins word at `radius`; ties keep the first word in `Word::ALL`.
 pub fn shortest_planar(start: [f64; 4], end: [f64; 4], radius: f64) -> PlanarWord {
-    let words = planar_words(start, end, radius);
-    let mut best = words[0];
-    for w in &words[1..] {
-        if w.length() < best.length() {
-            best = *w;
+    let words = planar_words_stack(start, end, radius);
+    let mut best: Option<PlanarWord> = None;
+    for w in words.into_iter().flatten() {
+        if best.is_none_or(|b| w.length() < b.length()) {
+            best = Some(w);
         }
     }
-    best
+    best.expect("at least one planar Dubins word exists for finite poses and positive radius")
 }
 
 /// Options of a graded path.
@@ -472,9 +568,10 @@ fn medium_radius(
     adz: f64,
 ) -> Option<PlanarWord> {
     let (alpha, beta, chord) = local(start, end);
+    let trig = TrigCache::new(alpha, beta);
     let r = opts.min_radius;
     let eval = |word: Word, radius: f64| {
-        word_params(word, alpha, beta, chord / radius).map(|(t, p, q)| PlanarWord {
+        word_params_cached(word, &trig, chord / radius).map(|(t, p, q)| PlanarWord {
             word,
             radius,
             t,

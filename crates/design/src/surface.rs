@@ -16,18 +16,20 @@
 //! plan splits into faces bounded by string pieces and road edges, and each face is
 //! a constrained Delaunay triangulation of its boundary rings.
 
-use std::collections::{HashMap, HashSet};
-
 use mineplanning_core::MineplanningError;
+use rayon::prelude::*;
 
 use crate::cdt;
 use crate::geom2d::{
     BoolOp, FillRule, P2, Region, Ring, add, angle_about, bbox_contains, bbox_of_pts, boolean,
-    closest_on_segment, contains, cross, dist, dot, line_hit, norm, region_area, scale,
+    closest_on_segment, contains, cross, dist, dist_sq, dot, line_hit, norm, region_area, scale,
     signed_area, sub, winding,
 };
 use crate::pit_design::{PitDesign, RampStation, StringKind};
-use crate::util::{UnionFind, assign_holes_to_outers, invalid, solver_err, trace_boundary_loops};
+use crate::util::{
+    FastBuildHasher, FastMap, FastSet, UnionFind, assign_holes_to_outers, invalid, solver_err,
+    trace_boundary_loops,
+};
 
 fn fail(message: impl Into<String>) -> MineplanningError {
     solver_err("to_surface", message)
@@ -36,8 +38,9 @@ fn fail(message: impl Into<String>) -> MineplanningError {
 fn directed_edges(
     tris: &[[u32; 3]],
     repeat_msg: &str,
-) -> Result<HashSet<(u32, u32)>, MineplanningError> {
-    let mut edges: HashSet<(u32, u32)> = HashSet::with_capacity(3 * tris.len());
+) -> Result<FastSet<(u32, u32)>, MineplanningError> {
+    let mut edges: FastSet<(u32, u32)> =
+        FastSet::with_capacity_and_hasher(3 * tris.len(), FastBuildHasher);
     for t in tris {
         for k in 0..3 {
             if !edges.insert((t[k], t[(k + 1) % 3])) {
@@ -124,20 +127,20 @@ struct Roads {
 }
 
 impl Roads {
-    /// Nearest boundary segment within \`pad\` of \`p\`: (segment, parameter, distance).
-    fn nearest(&self, p: P2, pad: f64) -> Option<(usize, f64, f64)> {
-        let mut cand = Vec::new();
-        self.grid.query(p, p, pad, &mut cand);
+    /// Nearest boundary segment within `pad` of `p`: (segment, parameter, distance).
+    fn nearest(&self, p: P2, pad: f64, cand: &mut Vec<u32>) -> Option<(usize, f64, f64)> {
+        self.grid.query(p, p, pad, cand);
+        let pad2 = pad * pad;
         let mut best: Option<(usize, f64, f64)> = None;
-        for &s in &cand {
+        for &s in cand.iter() {
             let s = s as usize;
             let (q, t) = closest_on_segment(p, self.a[s], self.b[s]);
-            let d = dist(p, q);
-            if d <= pad && best.is_none_or(|b| d < b.2) {
-                best = Some((s, t, d));
+            let d2 = dist_sq(p, q);
+            if d2 <= pad2 && best.is_none_or(|b| d2 < b.2) {
+                best = Some((s, t, d2));
             }
         }
-        best
+        best.map(|(s, t, d2)| (s, t, d2.sqrt()))
     }
 
     fn inside(&self, p: P2) -> bool {
@@ -147,10 +150,17 @@ impl Roads {
             .any(|(r, b)| bbox_contains(b, p) && winding(p, std::slice::from_ref(r)) != 0)
     }
 
-    /// Vertex of the road boundary at \`p\` (within \`pad\`): an existing one within
-    /// \`merge\` along the segment, or a new one at the road elevation.
-    fn snap(&mut self, p: P2, pad: f64, merge: f64, coords: &mut Vec<[f64; 3]>) -> Option<u32> {
-        let (s, t, _) = self.nearest(p, pad)?;
+    /// Vertex of the road boundary at `p` (within `pad`): an existing one within
+    /// `merge` along the segment, or a new one at the road elevation.
+    fn snap(
+        &mut self,
+        p: P2,
+        pad: f64,
+        merge: f64,
+        coords: &mut Vec<[f64; 3]>,
+        cand: &mut Vec<u32>,
+    ) -> Option<u32> {
+        let (s, t, _) = self.nearest(p, pad, cand)?;
         let len = dist(self.a[s], self.b[s]);
         if t * len <= merge {
             return Some(self.ia[s]);
@@ -319,13 +329,14 @@ fn seg_distance(a: P2, b: P2, c: P2, d: P2) -> f64 {
         return 0.0;
     }
     [
-        dist(c, closest_on_segment(c, a, b).0),
-        dist(d, closest_on_segment(d, a, b).0),
-        dist(a, closest_on_segment(a, c, d).0),
-        dist(b, closest_on_segment(b, c, d).0),
+        dist_sq(c, closest_on_segment(c, a, b).0),
+        dist_sq(d, closest_on_segment(d, a, b).0),
+        dist_sq(a, closest_on_segment(a, c, d).0),
+        dist_sq(b, closest_on_segment(b, c, d).0),
     ]
     .into_iter()
     .fold(f64::INFINITY, f64::min)
+    .sqrt()
 }
 
 fn plan(c: &[[f64; 3]], i: u32) -> P2 {
@@ -343,9 +354,10 @@ fn tri_area(c: &[[f64; 3]], t: &[u32; 3]) -> f64 {
 struct Overlay {
     coords: Vec<[f64; 3]>,
     edges: Vec<(u32, u32)>,
-    edge_set: HashSet<(u32, u32)>,
+    edge_set: FastSet<(u32, u32)>,
     roads: Roads,
     tol: f64,
+    near_cand: Vec<u32>,
 }
 
 impl Overlay {
@@ -382,7 +394,15 @@ impl Overlay {
     /// A string point: a road vertex when it lies on a road edge, else a new vertex.
     fn point(&mut self, p: P2, near: bool, z: f64) -> u32 {
         let tol = self.tol;
-        if near && let Some(id) = self.roads.snap(p, 3.0 * tol, 2.0 * tol, &mut self.coords) {
+        if near
+            && let Some(id) = self.roads.snap(
+                p,
+                3.0 * tol,
+                2.0 * tol,
+                &mut self.coords,
+                &mut self.near_cand,
+            )
+        {
             return id;
         }
         self.coords.push([p[0], p[1], z]);
@@ -393,7 +413,13 @@ impl Overlay {
     fn end(&mut self, p: P2) -> Result<u32, MineplanningError> {
         let tol = self.tol;
         self.roads
-            .snap(p, 1e3 * tol, 2.0 * tol, &mut self.coords)
+            .snap(
+                p,
+                1e3 * tol,
+                2.0 * tol,
+                &mut self.coords,
+                &mut self.near_cand,
+            )
             .ok_or_else(|| {
                 fail(format!(
                     "a string piece ends off the ramp road at ({:.3}, {:.3})",
@@ -402,7 +428,7 @@ impl Overlay {
             })
     }
 
-    /// Adds the parts of a closed string at elevation \`z\` that lie outside every road strip.
+    /// Adds the parts of a closed string at elevation `z` that lie outside every road strip.
     fn string(&mut self, ring: &[P2], z: f64) -> Result<(), MineplanningError> {
         let tol = self.tol;
         let n = ring.len();
@@ -419,7 +445,11 @@ impl Overlay {
                 continue;
             }
             self.roads.grid.query(a, b, 3.0 * tol, &mut cand);
-            let near_a = !cand.is_empty() && self.roads.nearest(a, 3.0 * tol).is_some();
+            let near_a = !cand.is_empty()
+                && self
+                    .roads
+                    .nearest(a, 3.0 * tol, &mut self.near_cand)
+                    .is_some();
             let mut ts: Vec<f64> = Vec::new();
             for &s in &cand {
                 let (p, q) = (self.roads.a[s as usize], self.roads.b[s as usize]);
@@ -432,7 +462,7 @@ impl Overlay {
                 }
                 for c in [p, q] {
                     let (x, t) = closest_on_segment(c, a, b);
-                    if dist(x, c) <= 2.0 * tol {
+                    if dist_sq(x, c) <= (2.0 * tol) * (2.0 * tol) {
                         ts.push(t);
                     }
                 }
@@ -462,7 +492,12 @@ impl Overlay {
             match inside {
                 Some(ins) if !near_seg[j] && !np => keep[j] = !ins,
                 _ => {
-                    let on_edge = np && nq && self.roads.nearest(mid, 3.0 * tol).is_some();
+                    let on_edge = np
+                        && nq
+                        && self
+                            .roads
+                            .nearest(mid, 3.0 * tol, &mut self.near_cand)
+                            .is_some();
                     let ins = self.roads.inside(mid);
                     inside = Some(ins);
                     keep[j] = !on_edge && !ins;
@@ -666,9 +701,10 @@ pub fn pit_surface(
     let mut ov = Overlay {
         coords,
         edges: Vec::new(),
-        edge_set: HashSet::new(),
+        edge_set: FastSet::with_hasher(FastBuildHasher),
         roads,
         tol,
+        near_cand: Vec::new(),
     };
     for (rings, z, _) in &levels {
         for ring in rings {
@@ -677,7 +713,7 @@ pub fn pit_surface(
     }
     // Road boundary edges, with the vertices the strings added, and the directed
     // (counter-clockwise) edges whose left side is the road.
-    let mut road_dir: HashSet<(u32, u32)> = HashSet::new();
+    let mut road_dir: FastSet<(u32, u32)> = FastSet::with_hasher(FastBuildHasher);
     let mut ladders: Vec<Vec<Vec<u32>>> = Vec::new();
     for li in 0..ov.roads.loops.len() {
         let (first, m) = ov.roads.loops[li];
@@ -701,7 +737,8 @@ pub fn pit_surface(
         adj[u as usize].push(v);
         adj[v as usize].push(u);
     }
-    let mut pos: HashMap<(u32, u32), usize> = HashMap::with_capacity(2 * edges.len());
+    let mut pos: FastMap<(u32, u32), usize> =
+        FastMap::with_capacity_and_hasher(2 * edges.len(), FastBuildHasher);
     for u in 0..nv {
         let pu = plan(&coords, u as u32);
         let ang = |v: &u32| angle_about(pu, plan(&coords, *v));
@@ -787,12 +824,22 @@ pub fn pit_surface(
     }
     let mut surface: Vec<[u32; 3]> = Vec::new();
     let mut road_area = 0.0;
-    for (oi, (ci, ring, area, road)) in outer.iter().enumerate() {
-        if *road {
-            road_area += area;
-            continue;
-        }
-        let mut rings = vec![(cycles[*ci].clone(), ring.clone())];
+    let face_tasks: Vec<usize> = outer
+        .iter()
+        .enumerate()
+        .filter_map(|(oi, (_, _, area, road))| {
+            if *road {
+                road_area += area;
+                None
+            } else {
+                Some(oi)
+            }
+        })
+        .collect();
+    let triangulate_face = |oi: usize| -> Result<Option<Vec<[u32; 3]>>, MineplanningError> {
+        let (ci, ring, area, _) = &outer[oi];
+        let mut rings = Vec::with_capacity(1 + owned[oi].len());
+        rings.push((cycles[*ci].clone(), ring.clone()));
         let mut want = *area;
         for &h in &owned[oi] {
             let (hc, hr) = &holes[h];
@@ -813,12 +860,24 @@ pub fn pit_surface(
             .iter()
             .max_by(|x, y| tri_area(&coords, x).total_cmp(&tri_area(&coords, y)))
         else {
-            continue;
+            return Ok(None);
         };
         let c = big.iter().fold([0.0, 0.0], |s, &i| {
             add(s, scale(plan(&coords, i), 1.0 / 3.0))
         });
-        if contains(&top_region, c) {
+        Ok(contains(&top_region, c).then_some(tris))
+    };
+    let face_results: Vec<Result<Option<Vec<[u32; 3]>>, MineplanningError>> =
+        if face_tasks.len() > 1 {
+            face_tasks
+                .par_iter()
+                .map(|&oi| triangulate_face(oi))
+                .collect()
+        } else {
+            face_tasks.iter().map(|&oi| triangulate_face(oi)).collect()
+        };
+    for res in face_results {
+        if let Some(tris) = res? {
             surface.extend(tris);
         }
     }
@@ -832,7 +891,7 @@ pub fn pit_surface(
         // runs backward along the loop).
         let at_r = |j: usize| er.at[j];
         let at_l = |j: usize| nl - 1 - el.at[j];
-        for f0 in 0..n {
+        let triangulate_rung = |f0: usize| -> Result<(f64, Vec<[u32; 3]>), MineplanningError> {
             let f1 = f0 + 1;
             let mut ids: Vec<u32> = Vec::new();
             for ch in &chains[at_r(f0)..at_r(f1)] {
@@ -851,7 +910,7 @@ pub fn pit_surface(
             }
             // Both edges trimmed to their crossings: the interval is a single rung.
             if ids.len() < 3 {
-                continue;
+                return Ok((0.0, Vec::new()));
             }
             let pts: Ring = ids.iter().map(|&i| plan(&coords, i)).collect();
             let tris = cdt::triangulate(&[(ids, pts)]).map_err(|e| {
@@ -859,7 +918,17 @@ pub fn pit_surface(
                     "ramp road {li} folds between stations {f0} and {f1}: {e}"
                 ))
             })?;
-            ladder_area += tris.iter().map(|t| tri_area(&coords, t)).sum::<f64>();
+            let area = tris.iter().map(|t| tri_area(&coords, t)).sum::<f64>();
+            Ok((area, tris))
+        };
+        let rung_results: Vec<Result<(f64, Vec<[u32; 3]>), MineplanningError>> = if n >= 32 {
+            (0..n).into_par_iter().map(triangulate_rung).collect()
+        } else {
+            (0..n).map(triangulate_rung).collect()
+        };
+        for res in rung_results {
+            let (area, tris) = res?;
+            ladder_area += area;
             surface.extend(tris);
         }
     }
@@ -888,8 +957,8 @@ pub fn pit_surface(
     let directed = directed_edges(&tris, "the pit surface is not a manifold")?;
     // Rim: the surface boundary, raised to the cap by vertical cut walls where the
     // road runs below it.
-    let mut twin: HashMap<u32, u32> = HashMap::new();
-    let mut next: HashMap<u32, u32> = HashMap::new();
+    let mut twin: FastMap<u32, u32> = FastMap::with_hasher(FastBuildHasher);
+    let mut next: FastMap<u32, u32> = FastMap::with_hasher(FastBuildHasher);
     let mut walls: Vec<[u32; 3]> = Vec::new();
     let mut starts: Vec<u32> = Vec::new();
     for t in &tris {
@@ -962,6 +1031,8 @@ pub fn pit_surface(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use super::*;
     use crate::pit_design::{PitDesignParams, RampRule, design_pit, pit_void};
     use crate::topo::Topography;

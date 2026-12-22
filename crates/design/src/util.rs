@@ -3,10 +3,82 @@
 //! hole-to-outer assignment, and greedy diagonal chain zipping.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 
 use mineplanning_core::MineplanningError;
 
-use crate::geom2d::{Region, Ring, winding};
+use crate::geom2d::{Region, Ring, bbox_contains, bbox_of_pts, winding};
+
+/// Zero-dependency fast non-cryptographic hasher using SplitMix64 mixing.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FastBuildHasher;
+
+pub(crate) struct FastHasher(u64);
+
+impl FastHasher {
+    #[inline]
+    fn mix(&mut self, v: u64) {
+        let mut x = self.0.wrapping_add(v).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        self.0 = x ^ (x >> 31);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in chunks.by_ref() {
+            self.mix(u64::from_ne_bytes(c.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.mix(tail);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(0x517C_C1B7_2722_0A95)
+    }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub(crate) type FastSet<K> = HashSet<K, FastBuildHasher>;
 
 pub(crate) fn invalid(msg: impl Into<String>) -> MineplanningError {
     MineplanningError::InvalidInput(msg.into())
@@ -147,6 +219,10 @@ pub(crate) fn assign_holes_to_outers(
     holes: &[&Ring],
     mut allow: impl FnMut(usize, usize) -> bool,
 ) -> Vec<Option<usize>> {
+    let outer_bbs: Vec<Option<[f64; 4]>> = outers
+        .iter()
+        .map(|(ring, _)| bbox_of_pts(ring.iter().copied()))
+        .collect();
     holes
         .iter()
         .enumerate()
@@ -156,7 +232,9 @@ pub(crate) fn assign_holes_to_outers(
                 .iter()
                 .enumerate()
                 .filter(|&(oi, (ring, _))| {
-                    allow(oi, hi) && winding(p, std::slice::from_ref(ring)) != 0
+                    allow(oi, hi)
+                        && outer_bbs[oi].is_some_and(|bb| bbox_contains(&bb, p))
+                        && winding(p, std::slice::from_ref(ring)) != 0
                 })
                 .min_by(|(_, (_, ax)), (_, (_, ay))| ax.total_cmp(ay))
                 .map(|(oi, _)| oi)
@@ -167,12 +245,12 @@ pub(crate) fn assign_holes_to_outers(
 /// Traces vertex-id loops along directed links `next` starting from `starts`.
 /// When `strict` is true, returns `Err` if a loop breaks or revisits a vertex
 /// other than its start.
-pub(crate) fn trace_boundary_loops(
+pub(crate) fn trace_boundary_loops<S: BuildHasher>(
     starts: &[u32],
-    next: &HashMap<u32, u32>,
+    next: &HashMap<u32, u32, S>,
     strict: bool,
 ) -> Result<Vec<Vec<u32>>, String> {
-    let mut seen: HashSet<u32> = HashSet::new();
+    let mut seen: FastSet<u32> = HashSet::with_capacity_and_hasher(starts.len(), FastBuildHasher);
     let mut loops = Vec::new();
     for &s in starts {
         if seen.contains(&s) {

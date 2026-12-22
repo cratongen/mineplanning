@@ -7,9 +7,20 @@
 use std::f64::consts::PI;
 
 use mineplanning_core::MineplanningError;
+use rayon::prelude::*;
 
-use crate::geom2d::{P2, add, dot, norm, scale, sub, unit};
+use crate::geom2d::{P2, add, dist_sq, dot, norm, norm_sq, scale, sub, unit};
 use crate::util::{check_finite, check_scalars, dot3, invalid, solver_err, sub3};
+
+#[inline]
+fn fast_norm(v: P2) -> f64 {
+    norm_sq(v).sqrt()
+}
+
+#[inline]
+fn fast_dist(a: P2, b: P2) -> f64 {
+    dist_sq(a, b).sqrt()
+}
 
 // ---------------------------------------------------------------------------
 // Weighted star with a standoff line
@@ -50,7 +61,7 @@ impl Star<'_> {
             .pts
             .iter()
             .zip(self.w)
-            .map(|(&a, &w)| w * norm(sub(x, a)))
+            .map(|(&a, &w)| w * fast_dist(x, a))
             .sum();
         pts + self.wl * self.signed(x).abs()
     }
@@ -60,12 +71,14 @@ impl Star<'_> {
     fn point_pull(&self, x: P2) -> (P2, f64) {
         let mut g = [0.0; 2];
         let mut eta = 0.0;
+        let tau2 = self.tau * self.tau;
         for (&a, &w) in self.pts.iter().zip(self.w) {
             let v = sub(x, a);
-            let d = norm(v);
-            if d <= self.tau {
+            let d2 = norm_sq(v);
+            if d2 <= tau2 {
                 eta += w;
             } else {
+                let d = d2.sqrt();
                 g = add(g, scale(v, w / d));
             }
         }
@@ -84,7 +97,7 @@ impl Star<'_> {
             self.wl * s.signum()
         };
         let v = add(g, scale(self.n, t));
-        let m = norm(v);
+        let m = fast_norm(v);
         if m <= eta {
             [0.0; 2]
         } else {
@@ -100,8 +113,9 @@ impl Star<'_> {
         let mut h = [0.0; 3];
         for (&a, &w) in self.pts.iter().zip(self.w) {
             let v = sub(x, a);
-            let d = norm(v);
-            let k = w / (d * d * d);
+            let d2 = norm_sq(v);
+            let d = d2.sqrt();
+            let k = w / (d2 * d);
             h[0] += k * v[1] * v[1];
             h[1] -= k * v[0] * v[1];
             h[2] += k * v[0] * v[0];
@@ -124,11 +138,13 @@ impl Star<'_> {
     fn weiszfeld_mean(&self, x: P2) -> Option<(P2, f64)> {
         let mut m = [0.0; 2];
         let mut c = 0.0;
+        let tau2 = self.tau * self.tau;
         for (&a, &w) in self.pts.iter().zip(self.w) {
-            let d = norm(sub(x, a));
-            if d > self.tau {
-                m = add(m, scale(a, w / d));
-                c += w / d;
+            let d2 = dist_sq(x, a);
+            if d2 > tau2 {
+                let wd = w / d2.sqrt();
+                m = add(m, scale(a, wd));
+                c += wd;
             }
         }
         (c > 0.0).then(|| (scale(m, 1.0 / c), c))
@@ -199,8 +215,12 @@ pub fn weber_with_line(
     let wsum: f64 = weights.iter().sum();
     let total_w = wsum + line_weight;
     let gtol = 1e-12 * total_w;
+    let gtol2 = gtol * gtol;
     let tol = 1e-10 * size;
+    let tol2 = tol * tol;
     let snap = 1e-4 * size;
+    let snap2 = snap * snap;
+    let tau2 = star.tau * star.tau;
     let mut x = if wsum > 0.0 {
         points
             .iter()
@@ -218,15 +238,16 @@ pub fn weber_with_line(
     if total_w == 0.0 {
         return Ok(done(x, 0));
     }
-    let on_point = |x: P2| points.iter().any(|&a| norm(sub(x, a)) <= star.tau);
+    let on_point = |x: P2| points.iter().any(|&a| dist_sq(x, a) <= tau2);
     for k in 0..STAR_MAX_ITER {
         let s = star.signed(x);
         let next = if on_point(x) || s.abs() <= star.tau {
             let g = star.min_subgradient(x);
-            let gn = norm(g);
-            if gn <= gtol {
+            let gn2 = norm_sq(g);
+            if gn2 <= gtol2 {
                 return Ok(done(x, k));
             }
+            let gn = gn2.sqrt();
             let (pull, _) = star.point_pull(x);
             let stays_on_line = !on_point(x) && dot(pull, n).abs() <= star.wl;
             match star.weiszfeld_mean(x) {
@@ -270,23 +291,34 @@ pub fn weber_with_line(
                 }
             }
         };
-        let mut kinks: Vec<P2> = Vec::with_capacity(2);
-        if let Some(&a) = points
-            .iter()
-            .min_by(|p, q| norm(sub(next, **p)).total_cmp(&norm(sub(next, **q))))
-            && norm(sub(next, a)) < snap
-        {
-            kinks.push(a);
-        }
-        if star.signed(next).abs() < snap {
-            kinks.push(star.foot(next));
-        }
-        for q in kinks {
-            if norm(star.min_subgradient(q)) <= gtol && star.cost(q) <= star.cost(next) {
-                return Ok(done(q, k + 1));
+        let mut kinks = [[0.0; 2]; 2];
+        let mut n_kinks = 0usize;
+        let mut best_a = points[0];
+        let mut best_d2 = dist_sq(next, best_a);
+        for &a in &points[1..] {
+            let d2 = dist_sq(next, a);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_a = a;
             }
         }
-        if norm(sub(next, x)) <= tol {
+        if best_d2 < snap2 {
+            kinks[n_kinks] = best_a;
+            n_kinks += 1;
+        }
+        if star.signed(next).abs() < snap {
+            kinks[n_kinks] = star.foot(next);
+            n_kinks += 1;
+        }
+        if n_kinks > 0 {
+            let next_cost = star.cost(next);
+            for &q in &kinks[..n_kinks] {
+                if norm_sq(star.min_subgradient(q)) <= gtol2 && star.cost(q) <= next_cost {
+                    return Ok(done(q, k + 1));
+                }
+            }
+        }
+        if dist_sq(next, x) <= tol2 {
             return Ok(done(next, k + 1));
         }
         x = next;
@@ -470,6 +502,7 @@ pub fn locate_shaft_and_orepass(
     let mut levels: Vec<f64> = access.iter().map(|a| a.rl).collect();
     levels.sort_by(f64::total_cmp);
     levels.dedup();
+    let n_levels = levels.len();
     let n_declines = decline_gradient.len();
     let has_ore: Vec<bool> = (0..n_declines)
         .map(|k| {
@@ -478,51 +511,62 @@ pub fn locate_shaft_and_orepass(
                 .any(|a| a.decline as usize == k && a.tonnes > 0.0)
         })
         .collect();
-    let find = |k: usize, rl: f64| {
-        access
-            .iter()
-            .position(|a| a.decline as usize == k && a.rl == rl)
-    };
+    // Pre-index level lookup [decline][level_idx] -> Option<access_idx> in O(1).
+    let mut level_access = vec![vec![None; n_levels]; n_declines];
+    for (ai, a) in access.iter().enumerate() {
+        let li = levels
+            .binary_search_by(|v| v.total_cmp(&a.rl))
+            .expect("access rl is in deduplicated levels");
+        level_access[a.decline as usize][li] = Some(ai);
+    }
+    let per_vertical: Vec<f64> = decline_gradient
+        .iter()
+        .map(|&g| (1.0 + 1.0 / (g * g)).sqrt())
+        .collect();
+    let ore_access: Vec<usize> = access
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.tonnes > 0.0)
+        .map(|(i, _)| i)
+        .collect();
     let h = r.drive_haul_cost_per_tkm / 1000.0;
+    let up_rate = r.decline_up_cost_per_tkm / 1000.0;
+    let down_rate = r.decline_down_cost_per_tkm / 1000.0;
+    let w_shaft = r.drive_cost_per_m + h * total;
 
-    let mut tuples: Vec<Vec<f64>> = Vec::new();
-    for (i1, &l1) in levels.iter().enumerate() {
-        tuples.push(vec![l1]);
-        for (i3, &l3) in levels.iter().enumerate().skip(i1 + 1) {
-            tuples.push(vec![l1, l3]);
-            for &l2 in &levels[i1 + 1..i3] {
-                tuples.push(vec![l1, l2, l3]);
+    // Enumerate tuples in exact (i1, i3, i2) order as fixed-size level index triples.
+    let mut tuples: Vec<([usize; 3], usize)> = Vec::new();
+    for i1 in 0..n_levels {
+        tuples.push(([i1, 0, 0], 1));
+        for i3 in i1 + 1..n_levels {
+            tuples.push(([i1, i3, 0], 2));
+            for i2 in i1 + 1..i3 {
+                tuples.push(([i1, i2, i3], 3));
             }
         }
     }
 
-    let mut candidates = Vec::new();
-    'tuple: for tips in tuples {
-        // The access of each decline on each tipping level, in tip order.
-        let tip_access: Vec<Vec<Option<usize>>> = (0..n_declines)
-            .map(|k| tips.iter().map(|&rl| find(k, rl)).collect())
-            .collect();
+    let eval_tuple = |&(tip_idx, n_tips): &([usize; 3], usize)| -> Result<Option<ShaftCandidate>, MineplanningError> {
+        let tip_slice = &tip_idx[..n_tips];
         for k in 0..n_declines {
-            if has_ore[k] && tip_access[k].iter().all(Option::is_none) {
-                continue 'tuple;
+            if has_ore[k] && tip_slice.iter().all(|&li| level_access[k][li].is_none()) {
+                return Ok(None);
             }
         }
         let mut routed = vec![0.0; access.len()];
         let mut decline_cost = 0.0;
-        for a in access.iter().filter(|a| a.tonnes > 0.0) {
+        for &ai in &ore_access {
+            let a = &access[ai];
             let k = a.decline as usize;
-            let g = decline_gradient[k];
-            let per_vertical = (1.0 + 1.0 / (g * g)).sqrt();
+            let pv = per_vertical[k];
             let mut best: Option<(f64, usize)> = None;
-            for (j, tip) in tip_access[k].iter().enumerate() {
-                let Some(t) = *tip else { continue };
-                let dz = tips[j] - a.rl;
-                let rate = if dz > 0.0 {
-                    r.decline_up_cost_per_tkm
-                } else {
-                    r.decline_down_cost_per_tkm
+            for &li in tip_slice {
+                let Some(t) = level_access[k][li] else {
+                    continue;
                 };
-                let c = rate / 1000.0 * dz.abs() * per_vertical * a.tonnes;
+                let dz = levels[li] - a.rl;
+                let rate = if dz > 0.0 { up_rate } else { down_rate };
+                let c = rate * dz.abs() * pv * a.tonnes;
                 if best.is_none_or(|(b, _)| c < b) {
                     best = Some((c, t));
                 }
@@ -531,10 +575,10 @@ pub fn locate_shaft_and_orepass(
             decline_cost += c;
             routed[t] += a.tonnes;
         }
-        let mut star_access = Vec::new();
-        for j in 0..tips.len() {
-            for per_decline in &tip_access {
-                if let Some(t) = per_decline[j] {
+        let mut star_access = Vec::with_capacity(n_tips * n_declines);
+        for &li in tip_slice {
+            for per_decline in &level_access {
+                if let Some(t) = per_decline[li] {
                     star_access.push(t);
                 }
             }
@@ -544,34 +588,32 @@ pub fn locate_shaft_and_orepass(
             .iter()
             .map(|&t| r.drive_cost_per_m + h * routed[t])
             .collect();
-        let w_shaft = r.drive_cost_per_m + h * total;
         let sol = weber_with_line(&pts, &w, w_shaft, standoff_line)?;
-        let mut tunnels: Vec<StarTunnel> = star_access
-            .iter()
-            .zip(&w)
-            .map(|(&t, &weight)| StarTunnel {
+        let mut tunnels: Vec<StarTunnel> = Vec::with_capacity(star_access.len() + 1);
+        for (&t, &weight) in star_access.iter().zip(&w) {
+            tunnels.push(StarTunnel {
                 access: Some(t),
                 level_rl: access[t].rl,
-                length: norm(sub(sol.orepass, access[t].xy)),
+                length: fast_dist(sol.orepass, access[t].xy),
                 weight,
                 tonnes: routed[t],
-            })
-            .collect();
+            });
+        }
+        let l1 = levels[tip_idx[0]];
         tunnels.push(StarTunnel {
             access: None,
-            level_rl: tips[0],
-            length: norm(sub(sol.orepass, sol.shaft)),
+            level_rl: l1,
+            length: fast_dist(sol.orepass, sol.shaft),
             weight: w_shaft,
             tonnes: total,
         });
-        let l1 = tips[0];
-        let top_rl = (tips.len() > 1).then(|| tips[tips.len() - 1]);
+        let top_rl = (n_tips > 1).then(|| levels[tip_idx[n_tips - 1]]);
         let orepass_cost = top_rl.map_or(0.0, |l3| {
             r.orepass_cost_per_m * (l3 - l1) + r.orepass_fixed_cost
         });
-        candidates.push(ShaftCandidate {
+        Ok(Some(ShaftCandidate {
             haul_rl: l1,
-            intermediate_rl: (tips.len() == 3).then(|| tips[1]),
+            intermediate_rl: (n_tips == 3).then(|| levels[tip_idx[1]]),
             top_rl,
             shaft_cost: r.shaft_cost_per_m * (r.surface_rl - l1 + r.shaft_sump_m),
             orepass_cost,
@@ -581,7 +623,19 @@ pub fn locate_shaft_and_orepass(
             shaft: sol.shaft,
             iterations: sol.iterations,
             tunnels,
-        });
+        }))
+    };
+
+    let evaluated: Vec<Result<Option<ShaftCandidate>, MineplanningError>> = if tuples.len() >= 16 {
+        tuples.par_iter().map(eval_tuple).collect()
+    } else {
+        tuples.iter().map(eval_tuple).collect()
+    };
+    let mut candidates = Vec::with_capacity(tuples.len());
+    for res in evaluated {
+        if let Some(c) = res? {
+            candidates.push(c);
+        }
     }
     if candidates.is_empty() {
         return Err(invalid(

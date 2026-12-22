@@ -17,17 +17,18 @@ use mineplanning_core::{
     BlockGrid, MineplanningError, Severity, SlopeSectorTable, SubBlocks, ValidationFinding,
     ValidationReport,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::cdt;
 use crate::dubins::{Centreline, azimuth_of, heading_of, shortest_planar};
 use crate::geom2d::{
-    BoolOp, FillRule, Join, P2, Region, Ring, RingPath, add, angle_about, bbox, boolean,
-    boundary_distance, box_overlap_area, centroid, contains, cross, dist, main_ring, norm,
-    offset_region, offset_uniform, raster_region, region_area, scale, signed_area, sub, union_all,
-    unit, wrap,
+    BoolOp, FillRule, Join, P2, Region, Ring, RingPath, SectionIndex as RegionSectionIndex, add,
+    angle_about, boolean, boundary_distance, centroid, contains, cross, dist, dist_sq, main_ring,
+    norm, offset_region, offset_uniform, raster_region, region_area, scale, signed_area, sub,
+    union_all, unit, wrap,
 };
-use crate::topo::{Topography, Void, clip_to_ground, void_below};
+use crate::topo::{TopoIndex, Topography, Void, clip_to_ground, void_below};
 use crate::util::{bisect, dist3, invalid, solver_err, wf, zip_chains};
 
 fn default_switchback_radius() -> f64 {
@@ -318,6 +319,7 @@ struct Ctx<'a> {
     arc: f64,
     floor_steps: Vec<String>,
     topo: Option<&'a Topography>,
+    topo_index: Option<TopoIndex>,
     /// Ground at or above the toe elevation of bench k (index k = 0 ..= n).
     ground: Vec<Region>,
     /// Ground at or above the mid-height of bench k.
@@ -478,19 +480,29 @@ fn context<'a>(
             .max(1.0) as u32
     };
     let mut layers = vec![Vec::new(); nb as usize];
-    for k in 1..nb {
+    let build_layer = |k: u32| -> Result<Region, MineplanningError> {
         // The shell footprint of a bench is every shell layer the bench slab overlaps.
         let Some((a, b)) = bench_layers(floor_layer, k, ratio, grid.nz()) else {
-            continue;
+            return Ok(Vec::new());
         };
         let mut mask = vec![false; nx * ny];
         for iz in a..=b {
             or_layer_mask(grid, shell, iz, &mut mask);
         }
         let raw = raster_region(&mask, nx, ny, origin, cell);
-        if !raw.is_empty() {
-            layers[k as usize] = smooth(&raw, r_open, r_close, arc)?;
+        if raw.is_empty() {
+            Ok(Vec::new())
+        } else {
+            smooth(&raw, r_open, r_close, arc)
         }
+    };
+    let layer_results: Vec<Result<Region, MineplanningError>> = if nb > 2 {
+        (1..nb).into_par_iter().map(build_layer).collect()
+    } else {
+        (1..nb).map(build_layer).collect()
+    };
+    for (idx, res) in layer_results.into_iter().enumerate() {
+        layers[idx + 1] = res?;
     }
     let wall_layer = (0..nb)
         .map(|k| {
@@ -499,8 +511,8 @@ fn context<'a>(
         })
         .collect();
     let zk = |k: u32| bench_z(grid, floor_layer, h, ratio, k);
-    let (mut ground, mut ground_mid) = (Vec::new(), Vec::new());
-    if let Some(t) = topo {
+    let topo_index = topo.map(TopoIndex::new);
+    let (ground, ground_mid) = if let Some(ti) = topo_index.as_ref() {
         let (w, d) = (
             f64::from(grid.nx()) * grid.size[0],
             f64::from(grid.ny()) * grid.size[1],
@@ -512,13 +524,18 @@ fn context<'a>(
             origin[0] + w + m,
             origin[1] + d + m,
         ];
-        for k in 0..=nb {
-            ground.push(t.ground_at_or_above(zk(k), Some(bb)));
-            if k < nb {
-                ground_mid.push(t.ground_at_or_above(zk(k) + 0.5 * h, Some(bb)));
-            }
-        }
-    }
+        let g: Vec<Region> = (0..=nb)
+            .into_par_iter()
+            .map(|k| ti.ground_at_or_above(zk(k), Some(bb)))
+            .collect();
+        let gm: Vec<Region> = (0..nb)
+            .into_par_iter()
+            .map(|k| ti.ground_at_or_above(zk(k) + 0.5 * h, Some(bb)))
+            .collect();
+        (g, gm)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let centre = main_ring(&floor).map(|r| centroid(r)).unwrap_or([0.0, 0.0]);
     Ok(Ctx {
         grid,
@@ -534,6 +551,7 @@ fn context<'a>(
         arc,
         floor_steps: steps,
         topo,
+        topo_index,
         ground,
         ground_mid,
         centre,
@@ -810,14 +828,25 @@ const SMOOTH_PASSES: usize = 24;
 
 fn smooth_open(p: &mut [P2], passes: usize) {
     let n = p.len();
-    for _ in 0..passes {
-        let prev = p.to_vec();
-        for i in 1..n.saturating_sub(1) {
-            p[i] = [
-                0.25 * prev[i - 1][0] + 0.5 * prev[i][0] + 0.25 * prev[i + 1][0],
-                0.25 * prev[i - 1][1] + 0.5 * prev[i][1] + 0.25 * prev[i + 1][1],
+    if n < 3 || passes == 0 {
+        return;
+    }
+    let mut buf = p.to_vec();
+    for pass in 0..passes {
+        let (src, dst): (&[P2], &mut [P2]) = if pass % 2 == 0 {
+            (&*p, &mut buf)
+        } else {
+            (&buf, &mut *p)
+        };
+        for i in 1..n - 1 {
+            dst[i] = [
+                0.25 * src[i - 1][0] + 0.5 * src[i][0] + 0.25 * src[i + 1][0],
+                0.25 * src[i - 1][1] + 0.5 * src[i][1] + 0.25 * src[i + 1][1],
             ];
         }
+    }
+    if passes % 2 == 1 {
+        p.copy_from_slice(&buf);
     }
 }
 
@@ -951,20 +980,23 @@ fn hold_radius(p: &mut [P2], hist: &[P2], radius: f64) {
         }
     };
     let target = radius * 1.005;
+    let four_target_sq = 4.0 * target * target;
     let band = 0.02 * radius;
     let mut weight = vec![0.0f64; m];
+    let mut prev = vec![[0.0; 2]; m];
     for _ in 0..PASSES {
         extend(&mut q);
-        weight.iter_mut().for_each(|v| *v = 0.0);
+        weight.fill(0.0);
         let mut tight = false;
         for c in WINDOW..m.saturating_sub(WINDOW) {
             if c + WINDOW <= h {
                 continue;
             }
-            let r = circumradius(q[c - WINDOW], q[c], q[c + WINDOW]);
-            if r >= target {
+            let Some(r) =
+                circumradius_if_below(q[c - WINDOW], q[c], q[c + WINDOW], target, four_target_sq)
+            else {
                 continue;
-            }
+            };
             tight = true;
             let w = ((target - r) / band).min(1.0);
             for v in &mut weight[(c - WINDOW).max(h + 1)..(c + WINDOW + 1).min(e - 1)] {
@@ -974,7 +1006,7 @@ fn hold_radius(p: &mut [P2], hist: &[P2], radius: f64) {
         if !tight {
             break;
         }
-        let prev = q.clone();
+        prev.copy_from_slice(&q);
         for i in h + 1..e - 1 {
             let w = 0.5 * weight[i];
             if w > 0.0 {
@@ -1182,7 +1214,7 @@ impl RampState<'_> {
 
 /// Cuts a run at the first station that reaches the ground, interpolating the
 /// crossing; returns whether it reached the ground.
-fn truncate_at_ground(run: &mut Run, topo: &Topography) -> bool {
+fn truncate_at_ground(run: &mut Run, topo: &TopoIndex) -> bool {
     let gap = |p: P2, z: f64| topo.height(p).map_or(f64::NEG_INFINITY, |g| g - z);
     let n = run.p.len();
     let mut prev = gap(run.p[0], run.z[0]);
@@ -1306,11 +1338,17 @@ fn exit_target(guide: &RingPath, dir: f64, rule: &RampRule, z: f64) -> (P2, f64)
             .fold(0.0f64, f64::max)
     };
     let mut best = (f64::INFINITY, s0);
-    for i in -m..=m {
-        let s = s0 + i as f64;
-        let len = cost(s);
-        if len < best.0 {
-            best = (len, s);
+    let total_pts = (2 * m + 5) as usize;
+    let mut win = [0.0f64; 5];
+    for idx in 0..total_pts {
+        let j = -m - 2 + idx as i64;
+        win[idx % 5] = point(s0 + j as f64);
+        if idx >= 4 {
+            let i = -m + (idx - 4) as i64;
+            let len = win[0].max(win[1]).max(win[2]).max(win[3]).max(win[4]);
+            if len < best.0 {
+                best = (len, s0 + i as f64);
+            }
         }
     }
     // Golden-section refinement within a metre either side, so the target moves
@@ -1464,8 +1502,8 @@ fn build(
                 rule.min_turn_radius_m,
                 &hist,
             );
-            if let Some(t) = ctx.topo
-                && truncate_at_ground(&mut run, t)
+            if let Some(ti) = ctx.topo_index.as_ref()
+                && truncate_at_ground(&mut run, ti)
             {
                 st.reached_ground = true;
                 steps.push(format!("RampDaylight(ramp={i}, bench={k})"));
@@ -1648,9 +1686,9 @@ fn build(
                 rule.width_at(nl - 1, 1.0),
                 None,
             );
-            if let Some(topo) = ctx.topo {
+            if let Some(ti) = ctx.topo_index.as_ref() {
                 for (j, p) in conn.p.iter().enumerate().skip(1) {
-                    conn.z[j] = topo.height(*p).ok_or_else(|| {
+                    conn.z[j] = ti.height(*p).ok_or_else(|| {
                         solver_err(
                             "design_pit",
                             format!(
@@ -1699,10 +1737,31 @@ fn build(
 const WINDOW: usize = 5;
 const MAX_RAMP_PASSES: u32 = 12;
 
+#[inline]
+fn circumradius_if_below(a: P2, b: P2, c: P2, target: f64, four_target_sq: f64) -> Option<f64> {
+    let ab2 = dist_sq(a, b);
+    let bc2 = dist_sq(b, c);
+    let ca2 = dist_sq(c, a);
+    let area2 = cross(sub(b, a), sub(c, a)).abs();
+    let rhs = four_target_sq * area2 * area2;
+    let lhs = ab2 * bc2 * ca2;
+    if rhs.is_finite() && lhs >= rhs {
+        return None;
+    }
+    let ab = ab2.sqrt();
+    let bc = bc2.sqrt();
+    let ca = ca2.sqrt();
+    if area2 <= 1e-12 * (ab * bc).max(1e-300) {
+        return None;
+    }
+    let r = ab * bc * ca / (2.0 * area2);
+    (r < target).then_some(r)
+}
+
 fn circumradius(a: P2, b: P2, c: P2) -> f64 {
-    let ab = dist(a, b);
-    let bc = dist(b, c);
-    let ca = dist(c, a);
+    let ab = dist_sq(a, b).sqrt();
+    let bc = dist_sq(b, c).sqrt();
+    let ca = dist_sq(c, a).sqrt();
     let area2 = cross(sub(b, a), sub(c, a)).abs();
     if area2 <= 1e-12 * (ab * bc).max(1e-300) {
         f64::INFINITY
@@ -1759,18 +1818,29 @@ fn error_if(report: &mut ValidationReport, count: usize, msg: impl FnOnce() -> S
 /// `steepest` keeps the one with the steepest face angle, the others the first.
 fn nearest_seg(p: P2, region: &Region, segs: &[Vec<Seg>], steepest: bool) -> (f64, Option<Seg>) {
     let mut best: (f64, Option<Seg>) = (f64::INFINITY, None);
+    let mut cutoff_sq = f64::INFINITY;
     for (ring, rs) in region.iter().zip(segs) {
         let n = ring.len();
         for i in 0..n {
             let (q, _) = crate::geom2d::closest_on_segment(p, ring[i], ring[(i + 1) % n]);
-            let d = dist(p, q);
+            let d2 = dist_sq(p, q);
+            if d2 > cutoff_sq {
+                continue;
+            }
+            let d = d2.sqrt();
             let tied = (d - best.0).abs() <= 1e-6;
             if (d < best.0 && !tied)
                 || (tied && steepest && best.1.is_some_and(|b| rs[i].alpha > b.alpha))
             {
-                best = (d.min(best.0), Some(rs[i]));
+                let nd = d.min(best.0);
+                best = (nd, Some(rs[i]));
+                let c = nd + 1e-6;
+                cutoff_sq = c * c;
             } else if tied {
-                best.0 = best.0.min(d);
+                let nd = best.0.min(d);
+                best.0 = nd;
+                let c = nd + 1e-6;
+                cutoff_sq = c * c;
             }
         }
     }
@@ -1800,8 +1870,8 @@ fn validate(ctx: &Ctx, built: &Built, params: &PitDesignParams) -> ValidationRep
             ),
         );
     }
-    let mut clamped = 0usize;
-    for (k, lv) in built.levels.iter().enumerate() {
+    let check_bench = |k: usize| -> (Option<String>, Option<String>, usize) {
+        let lv = &built.levels[k];
         // Face angle: every crest vertex sits at least H cot(alpha) from the toe,
         // with alpha the slope-table face angle of its nearest toe segment.
         let (mut bad, mut worst) = (0usize, 0.0f64);
@@ -1827,17 +1897,13 @@ fn validate(ctx: &Ctx, built: &Built, params: &PitDesignParams) -> ValidationRep
                 }
             }
         }
-        if bad > 0 {
-            push(
-                &mut report,
-                Severity::Error,
-                format!(
-                    "face angle: {bad} crest vertices on bench {k} are steeper than the slope table (worst by {worst:.4} deg)"
-                ),
-            );
-        }
-        clamped += lv.crest_segs.iter().flatten().filter(|s| s.clamped).count();
-        if k + 1 < nl {
+        let face_err = (bad > 0).then(|| {
+            format!(
+                "face angle: {bad} crest vertices on bench {k} are steeper than the slope table (worst by {worst:.4} deg)"
+            )
+        });
+        let clamped_k = lv.crest_segs.iter().flatten().filter(|s| s.clamped).count();
+        let berm_err = if k + 1 < nl {
             let next = &built.levels[k + 1];
             let (mut bad, mut worst) = (0usize, f64::INFINITY);
             for ring in &next.toe {
@@ -1851,17 +1917,31 @@ fn validate(ctx: &Ctx, built: &Built, params: &PitDesignParams) -> ValidationRep
                     }
                 }
             }
-            if bad > 0 {
-                push(
-                    &mut report,
-                    Severity::Error,
-                    format!(
-                        "berm width: {bad} toe vertices on bench {} are closer than the minimum berm to the bench {k} crest (narrowest {worst:.4} m)",
-                        k + 1
-                    ),
-                );
-            }
+            (bad > 0).then(|| {
+                format!(
+                    "berm width: {bad} toe vertices on bench {} are closer than the minimum berm to the bench {k} crest (narrowest {worst:.4} m)",
+                    k + 1
+                )
+            })
+        } else {
+            None
+        };
+        (face_err, berm_err, clamped_k)
+    };
+    let bench_results: Vec<(Option<String>, Option<String>, usize)> = if nl > 1 {
+        (0..nl).into_par_iter().map(check_bench).collect()
+    } else {
+        (0..nl).map(check_bench).collect()
+    };
+    let mut clamped = 0usize;
+    for (face_err, berm_err, c) in bench_results {
+        if let Some(msg) = face_err {
+            push(&mut report, Severity::Error, msg);
         }
+        if let Some(msg) = berm_err {
+            push(&mut report, Severity::Error, msg);
+        }
+        clamped += c;
     }
     if clamped > 0 {
         push(
@@ -1874,11 +1954,11 @@ fn validate(ctx: &Ctx, built: &Built, params: &PitDesignParams) -> ValidationRep
         validate_ramp(ctx, built, i, rule, &mut report);
     }
     validate_ramp_overlap(ctx, built, params, &mut report);
-    if let Some(t) = ctx.topo {
+    if let Some(ti) = ctx.topo_index.as_ref() {
         let top = &built.levels[nl - 1].crest;
         let outside = region_area(&boolean(
             top,
-            &t.coverage(),
+            &ti.coverage(),
             BoolOp::Difference,
             FillRule::NonZero,
         ));
@@ -1904,22 +1984,39 @@ fn validate_ramp_overlap(
     report: &mut ValidationReport,
 ) {
     let st = &built.ramp;
+    if st.len() < 2 {
+        return;
+    }
+    let max_w = st.iter().map(|s| s.width).fold(0.0f64, f64::max);
+    let mut order: Vec<usize> = (0..st.len()).collect();
+    order.sort_unstable_by(|&i, &j| st[i].p[0].total_cmp(&st[j].p[0]));
+    let reaches: Vec<f64> = params
+        .ramps
+        .iter()
+        .map(|rule| 4.0 * rule.width_m + std::f64::consts::PI * rule.switchback_radius_m)
+        .collect();
+    let z_thresh = 0.25 * ctx.h;
     let mut bad = 0usize;
-    for i in 0..st.len() {
-        for j in i + 1..st.len() {
-            let (a, b) = (&st[i], &st[j]);
-            if (a.p[2] - b.p[2]).abs() < 0.25 * ctx.h {
+    for oi in 0..order.len() {
+        let a = &st[order[oi]];
+        for &j in &order[oi + 1..] {
+            let b = &st[j];
+            let dx = b.p[0] - a.p[0];
+            if dx >= max_w {
+                break;
+            }
+            if (a.p[2] - b.p[2]).abs() < z_thresh {
                 continue;
             }
-            if a.ramp == b.ramp {
-                let rule = &params.ramps[a.ramp as usize];
-                let reach = 4.0 * rule.width_m + std::f64::consts::PI * rule.switchback_radius_m;
-                if (b.chainage - a.chainage).abs() < reach {
-                    continue;
-                }
+            if a.ramp == b.ramp && (b.chainage - a.chainage).abs() < reaches[a.ramp as usize] {
+                continue;
             }
-            if dist([a.p[0], a.p[1]], [b.p[0], b.p[1]]) < 0.5 * (a.width + b.width) - 1e-6 {
-                bad += 1;
+            let thresh = 0.5 * (a.width + b.width) - 1e-6;
+            if thresh > 0.0 && dx < thresh {
+                let dy = b.p[1] - a.p[1];
+                if dy.abs() < thresh && dx * dx + dy * dy < thresh * thresh {
+                    bad += 1;
+                }
             }
         }
     }
@@ -1974,10 +2071,10 @@ fn validate_ramp(
         }
         if s.exit {
             let p = [s.p[0], s.p[1]];
-            let inside = match ctx.topo {
+            let inside = match ctx.topo_index.as_ref() {
                 None => contains(&built.top_crest_raw, p),
                 // Over the pit opening: inside a bench crest that lies below the ground.
-                Some(t) => t.height(p).is_some_and(|g| {
+                Some(ti) => ti.height(p).is_some_and(|g| {
                     built
                         .levels
                         .iter()
@@ -2158,31 +2255,33 @@ fn end_heading(st: &[RampStation]) -> Option<f64> {
 
 fn sections(ctx: &Ctx, built: &Built) -> Result<Vec<Region>, MineplanningError> {
     let n = built.levels.len();
-    built
-        .levels
-        .iter()
-        .enumerate()
-        .map(|(k, lv)| {
-            let mid = wf(offset_region(
-                &lv.toe,
-                &face_dists(ctx.h, &lv.toe_segs, 0.5),
-                true,
-                Join::Mitre,
-                ctx.arc,
-            ))?;
-            let sec = if k + 1 == n && !built.top_strip.is_empty() {
-                let mut parts = mid;
-                parts.extend(built.top_strip.iter().cloned());
-                union_all(&parts)
-            } else {
-                mid
-            };
-            Ok(match ctx.topo {
-                Some(_) => clip_to_ground(&sec, &ctx.ground_mid[k]),
-                None => sec,
-            })
+    let eval_bench = |k: usize| -> Result<Region, MineplanningError> {
+        let lv = &built.levels[k];
+        let mid = wf(offset_region(
+            &lv.toe,
+            &face_dists(ctx.h, &lv.toe_segs, 0.5),
+            true,
+            Join::Mitre,
+            ctx.arc,
+        ))?;
+        let sec = if k + 1 == n && !built.top_strip.is_empty() {
+            let mut parts = mid;
+            parts.extend(built.top_strip.iter().cloned());
+            union_all(&parts)
+        } else {
+            mid
+        };
+        Ok(match ctx.topo {
+            Some(_) => clip_to_ground(&sec, &ctx.ground_mid[k]),
+            None => sec,
         })
-        .collect()
+    };
+    let results: Vec<Result<Region, MineplanningError>> = if n > 1 {
+        (0..n).into_par_iter().map(eval_bench).collect()
+    } else {
+        (0..n).map(eval_bench).collect()
+    };
+    results.into_iter().collect()
 }
 
 /// Calls `f(bench, share)` for each bench slab crossed by the height `t` (fractions of
@@ -2207,34 +2306,41 @@ fn bench_pieces(iz: u32, t: [f64; 2], floor_layer: u32, ratio: f64, mut f: impl 
     }
 }
 
-/// Bench sections paired with their plan bounding boxes for fast block queries.
+/// Bench sections backed by grid-classified spatial indices for O(1) interior/exterior
+/// block queries and zero-alloc clipping on boundary blocks.
 struct SectionIndex<'a> {
-    secs: &'a [Region],
-    boxes: Vec<Option<[f64; 4]>>,
+    grids: Vec<Option<RegionSectionIndex<'a>>>,
 }
 
 impl<'a> SectionIndex<'a> {
     fn new(secs: &'a [Region]) -> Self {
-        Self {
-            boxes: secs.iter().map(|s| bbox(s)).collect(),
-            secs,
-        }
+        let grids = if secs.len() > 1 {
+            secs.par_iter()
+                .map(|s| RegionSectionIndex::new(s))
+                .collect()
+        } else {
+            secs.iter().map(|s| RegionSectionIndex::new(s)).collect()
+        };
+        Self { grids }
     }
 
-    fn share(&self, k: i64, r: [f64; 4], area: f64) -> f64 {
-        if !(0..self.secs.len() as i64).contains(&k) {
+    #[inline]
+    fn share(
+        &self,
+        k: i64,
+        r: [f64; 4],
+        area: f64,
+        buf_a: &mut Vec<P2>,
+        buf_b: &mut Vec<P2>,
+    ) -> f64 {
+        if !(0..self.grids.len() as i64).contains(&k) {
             return 0.0;
         }
-        let i = k as usize;
-        let Some(bb) = self.boxes[i] else {
+        let Some(grid) = &self.grids[k as usize] else {
             return 0.0;
         };
-        let [x0, y0, x1, y1] = r;
-        if x1 <= bb[0] || x0 >= bb[2] || y1 <= bb[1] || y0 >= bb[3] {
-            return 0.0;
-        }
         // Round-off can push a fully covered footprint a few ulps past one.
-        (box_overlap_area(&self.secs[i], x0, y0, x1, y1) / area).clamp(0.0, 1.0)
+        (grid.overlap_area(r[0], r[1], r[2], r[3], buf_a, buf_b) / area).clamp(0.0, 1.0)
     }
 }
 
@@ -2255,19 +2361,31 @@ fn fractions(ctx: &Ctx, secs: &[Region]) -> (Vec<f64>, Vec<i32>) {
     let mut bench = vec![-1i32; nblk];
     let idx = SectionIndex::new(secs);
     let cell_area = g.size[0] * g.size[1];
-    for node in 0..nblk {
-        let (ix, iy, iz) = g.ijk_of_node(node);
-        let kc = (((f64::from(iz) - f64::from(ctx.floor_layer)) + 0.5) * ctx.ratio).floor() as i64;
-        if (0..n).contains(&kc) {
-            bench[node] = kc as i32;
-        }
-        let r = cell_rect(g, ix, iy);
-        let mut sum = 0.0;
-        bench_pieces(iz, [0.0, 1.0], ctx.floor_layer, ctx.ratio, |k, share| {
-            sum += share * idx.share(k, r, cell_area);
+    let floor_layer = ctx.floor_layer;
+    let ratio = ctx.ratio;
+    const CHUNK: usize = 2048;
+    f.par_chunks_mut(CHUNK)
+        .zip(bench.par_chunks_mut(CHUNK))
+        .enumerate()
+        .for_each(|(ci, (f_chunk, b_chunk))| {
+            let base_node = ci * CHUNK;
+            let mut buf_a = Vec::new();
+            let mut buf_b = Vec::new();
+            for j in 0..f_chunk.len() {
+                let node = base_node + j;
+                let (ix, iy, iz) = g.ijk_of_node(node);
+                let kc = (((f64::from(iz) - f64::from(floor_layer)) + 0.5) * ratio).floor() as i64;
+                if (0..n).contains(&kc) {
+                    b_chunk[j] = kc as i32;
+                }
+                let r = cell_rect(g, ix, iy);
+                let mut sum = 0.0;
+                bench_pieces(iz, [0.0, 1.0], floor_layer, ratio, |k, share| {
+                    sum += share * idx.share(k, r, cell_area, &mut buf_a, &mut buf_b);
+                });
+                f_chunk[j] = sum;
+            }
         });
-        f[node] = sum;
-    }
     (f, bench)
 }
 
@@ -2319,43 +2437,121 @@ pub fn bench_shares(
     };
     let idx = SectionIndex::new(&design.sections);
     let idx0 = SectionIndex::new(&design.sections_no_ramp);
-    let mut out = Vec::new();
-    let mut push_item = |item: usize, iz: u32, t: [f64; 2], r: [f64; 4], area: f64| {
-        bench_pieces(iz, t, design.floor_layer, ratio, |k, height| {
-            out.push(BenchShare {
-                item,
-                bench: k,
-                height,
-                design: idx.share(k, r, area),
-                no_ramp: idx0.share(k, r, area),
-            });
-        });
-    };
-    match subs {
-        None => {
+    let floor_layer = design.floor_layer;
+    const CHUNK: usize = 2048;
+    let out = match subs {
+        None if ratio == 1.0 => {
+            let nblk = grid.n_blocks();
             let cell_area = grid.size[0] * grid.size[1];
-            for node in 0..grid.n_blocks() {
-                let (ix, iy, iz) = grid.ijk_of_node(node);
-                push_item(node, iz, [0.0, 1.0], cell_rect(grid, ix, iy), cell_area);
+            let mut out = vec![
+                BenchShare {
+                    item: 0,
+                    bench: 0,
+                    height: 1.0,
+                    design: 0.0,
+                    no_ramp: 0.0,
+                };
+                nblk
+            ];
+            out.par_chunks_mut(CHUNK)
+                .enumerate()
+                .for_each(|(ci, chunk)| {
+                    let base = ci * CHUNK;
+                    let mut buf_a = Vec::new();
+                    let mut buf_b = Vec::new();
+                    for (j, slot) in chunk.iter_mut().enumerate() {
+                        let node = base + j;
+                        let (ix, iy, iz) = grid.ijk_of_node(node);
+                        let k = i64::from(iz) - i64::from(floor_layer);
+                        let r = cell_rect(grid, ix, iy);
+                        *slot = BenchShare {
+                            item: node,
+                            bench: k,
+                            height: 1.0,
+                            design: idx.share(k, r, cell_area, &mut buf_a, &mut buf_b),
+                            no_ramp: idx0.share(k, r, cell_area, &mut buf_a, &mut buf_b),
+                        };
+                    }
+                });
+            out
+        }
+        None => {
+            let nblk = grid.n_blocks();
+            let cell_area = grid.size[0] * grid.size[1];
+            let n_chunks = nblk.div_ceil(CHUNK);
+            let chunks: Vec<Vec<BenchShare>> = (0..n_chunks)
+                .into_par_iter()
+                .map(|ci| {
+                    let lo = ci * CHUNK;
+                    let hi = (lo + CHUNK).min(nblk);
+                    let mut local = Vec::with_capacity(hi - lo);
+                    let mut buf_a = Vec::new();
+                    let mut buf_b = Vec::new();
+                    for node in lo..hi {
+                        let (ix, iy, iz) = grid.ijk_of_node(node);
+                        let r = cell_rect(grid, ix, iy);
+                        bench_pieces(iz, [0.0, 1.0], floor_layer, ratio, |k, height| {
+                            local.push(BenchShare {
+                                item: node,
+                                bench: k,
+                                height,
+                                design: idx.share(k, r, cell_area, &mut buf_a, &mut buf_b),
+                                no_ramp: idx0.share(k, r, cell_area, &mut buf_a, &mut buf_b),
+                            });
+                        });
+                    }
+                    local
+                })
+                .collect();
+            let total: usize = chunks.iter().map(Vec::len).sum();
+            let mut out = Vec::with_capacity(total);
+            for c in chunks {
+                out.extend(c);
             }
+            out
         }
         Some(subs) => {
+            let parents = subs.parent();
             let (lo, hi) = (subs.lo(), subs.hi());
-            for (i, &p) in subs.parent().iter().enumerate() {
-                let (ix, iy, iz) = grid.ijk(p);
-                let x = |t: f64| grid.origin[0] + (f64::from(ix) + t) * grid.size[0];
-                let y = |t: f64| grid.origin[1] + (f64::from(iy) + t) * grid.size[1];
-                let r = [x(lo[i][0]), y(lo[i][1]), x(hi[i][0]), y(hi[i][1])];
-                push_item(
-                    i,
-                    iz,
-                    [lo[i][2], hi[i][2]],
-                    r,
-                    (r[2] - r[0]) * (r[3] - r[1]),
-                );
+            let n_subs = parents.len();
+            let n_chunks = n_subs.div_ceil(CHUNK);
+            let chunks: Vec<Vec<BenchShare>> = (0..n_chunks)
+                .into_par_iter()
+                .map(|ci| {
+                    let start = ci * CHUNK;
+                    let end = (start + CHUNK).min(n_subs);
+                    let mut local = Vec::with_capacity(end - start);
+                    let mut buf_a = Vec::new();
+                    let mut buf_b = Vec::new();
+                    for i in start..end {
+                        let (ix, iy, iz) = grid.ijk(parents[i]);
+                        let x0 = grid.origin[0] + (f64::from(ix) + lo[i][0]) * grid.size[0];
+                        let y0 = grid.origin[1] + (f64::from(iy) + lo[i][1]) * grid.size[1];
+                        let x1 = grid.origin[0] + (f64::from(ix) + hi[i][0]) * grid.size[0];
+                        let y1 = grid.origin[1] + (f64::from(iy) + hi[i][1]) * grid.size[1];
+                        let r = [x0, y0, x1, y1];
+                        let area = (x1 - x0) * (y1 - y0);
+                        bench_pieces(iz, [lo[i][2], hi[i][2]], floor_layer, ratio, |k, height| {
+                            local.push(BenchShare {
+                                item: i,
+                                bench: k,
+                                height,
+                                design: idx.share(k, r, area, &mut buf_a, &mut buf_b),
+                                no_ramp: idx0.share(k, r, area, &mut buf_a, &mut buf_b),
+                            });
+                        });
+                    }
+                    local
+                })
+                .collect();
+            let total: usize = chunks.iter().map(Vec::len).sum();
+            let mut out = Vec::with_capacity(total);
+            for c in chunks {
+                out.extend(c);
             }
+            out
         }
-    }
+    };
     Ok(out)
 }
 

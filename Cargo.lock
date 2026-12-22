@@ -271,6 +271,7 @@ version = "0.1.0"
 dependencies = [
  "mineplanning-core",
  "mineplanning-stope",
+ "rayon",
  "serde",
  "serde_json",
 ]
@@ -318,6 +319,7 @@ name = "mineplanning-solver"
 version = "0.1.0"
 dependencies = [
  "mineplanning-core",
+ "rayon",
  "serde",
  "serde_json",
 ]

@@ -180,6 +180,8 @@ pub struct DevelopmentLayout {
 
 struct Solid {
     level: i32,
+    lo: [f64; 3],
+    hi: [f64; 3],
     boxes: Vec<(Parallelepiped, [f64; 3], [f64; 3])>,
 }
 
@@ -221,40 +223,57 @@ fn stope_solids(sel: &StopeSelectionResult) -> Result<Vec<Solid>, MineplanningEr
     sel.selected
         .iter()
         .map(|c| {
+            let mut s_lo = [f64::INFINITY; 3];
+            let mut s_hi = [f64::NEG_INFINITY; 3];
             let boxes = stope_parts(&sel.framework, &sel.rules, c)?
                 .into_iter()
                 .map(|(_, b)| {
                     let pp = to_world(&sel.framework, &b)?;
                     let (lo, hi) = pp.aabb();
+                    for k in 0..3 {
+                        s_lo[k] = s_lo[k].min(lo[k]);
+                        s_hi[k] = s_hi[k].max(hi[k]);
+                    }
                     Ok((pp, lo, hi))
                 })
                 .collect::<Result<Vec<_>, MineplanningError>>()?;
             Ok(Solid {
                 level: c.level,
+                lo: s_lo,
+                hi: s_hi,
                 boxes,
             })
         })
         .collect()
 }
 
+#[inline]
+fn aabb_gap_sq(p: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    let dx = (lo[0] - p[0]).max(p[0] - hi[0]).max(0.0);
+    let dy = (lo[1] - p[1]).max(p[1] - hi[1]).max(0.0);
+    let dz = (lo[2] - p[2]).max(p[2] - hi[2]).max(0.0);
+    dx * dx + dy * dy + dz * dz
+}
+
 /// Exact distance from `p` to the nearest stope solid (0 inside one).
 fn point_clearance(p: [f64; 3], solids: &[Solid]) -> f64 {
-    let mut best = f64::INFINITY;
+    let mut best_sq = f64::INFINITY;
     for s in solids {
+        if aabb_gap_sq(p, s.lo, s.hi) >= best_sq {
+            continue;
+        }
         for (pp, lo, hi) in &s.boxes {
-            let gap: f64 = (0..3)
-                .map(|k| (lo[k] - p[k]).max(p[k] - hi[k]).max(0.0).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            if gap >= best {
+            if aabb_gap_sq(p, *lo, *hi) >= best_sq {
                 continue;
             }
             let c0 = sub3(pp.origin, p);
-            let d = min_norm_sq_over_box(c0, &pp.edges, &[0.0; 3], &[1.0; 3]).sqrt();
-            best = best.min(d);
+            let d_sq = min_norm_sq_over_box(c0, &pp.edges, &[0.0; 3], &[1.0; 3]);
+            if d_sq < best_sq {
+                best_sq = d_sq;
+            }
         }
     }
-    best
+    best_sq.sqrt()
 }
 
 fn clearance(states: &[State], solids: &[Solid]) -> f64 {

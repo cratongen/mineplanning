@@ -5,7 +5,9 @@
 //! set of rings: outer rings counter-clockwise, holes clockwise, so the region lies
 //! on the left of every directed edge.
 
-use std::collections::HashMap;
+use rayon::prelude::*;
+
+use crate::util::{FastBuildHasher, FastMap};
 
 pub type P2 = [f64; 2];
 pub type Ring = Vec<P2>;
@@ -64,6 +66,18 @@ pub fn dot(a: P2, b: P2) -> f64 {
 
 pub fn cross(a: P2, b: P2) -> f64 {
     a[0] * b[1] - a[1] * b[0]
+}
+
+#[inline]
+pub(crate) fn norm_sq(a: P2) -> f64 {
+    a[0] * a[0] + a[1] * a[1]
+}
+
+#[inline]
+pub(crate) fn dist_sq(a: P2, b: P2) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    dx * dx + dy * dy
 }
 
 pub fn norm(a: P2) -> f64 {
@@ -146,13 +160,13 @@ pub(crate) fn reverse_ring_edges<T>(vals: &mut [T]) {
 }
 
 /// Keeps the part of polygon `poly` where the linear function `f(p) >= 0`
-/// (Sutherland-Hodgman against one half-plane).
-pub(crate) fn clip_linear(poly: &[P2], f: impl Fn(P2) -> f64) -> Vec<P2> {
+/// (Sutherland-Hodgman against one half-plane), writing into `out`.
+pub(crate) fn clip_linear_into(poly: &[P2], out: &mut Vec<P2>, f: impl Fn(P2) -> f64) {
+    out.clear();
     let n = poly.len();
     if n == 0 {
-        return Vec::new();
+        return;
     }
-    let mut out = Vec::with_capacity(n + 1);
     let (mut a, mut fa) = (poly[0], f(poly[0]));
     let (p0, f0) = (a, fa);
     for i in 0..n {
@@ -171,19 +185,64 @@ pub(crate) fn clip_linear(poly: &[P2], f: impl Fn(P2) -> f64) -> Vec<P2> {
         }
         (a, fa) = (b, fb);
     }
+}
+
+/// Fixed-capacity stack Sutherland-Hodgman clip against one half-plane `f(p) >= 0`.
+pub(crate) fn clip_linear_stack<const N: usize>(
+    poly: &[P2],
+    out: &mut [P2; N],
+    f: impl Fn(P2) -> f64,
+) -> usize {
+    let n = poly.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut len = 0usize;
+    let (mut a, mut fa) = (poly[0], f(poly[0]));
+    let (p0, f0) = (a, fa);
+    for i in 0..n {
+        let (b, fb) = if i + 1 < n {
+            let p = poly[i + 1];
+            (p, f(p))
+        } else {
+            (p0, f0)
+        };
+        if fa >= 0.0 && len < N {
+            out[len] = a;
+            len += 1;
+        }
+        if (fa >= 0.0) != (fb >= 0.0) && len < N {
+            let t = fa / (fa - fb);
+            out[len] = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+            len += 1;
+        }
+        (a, fa) = (b, fb);
+    }
+    len
+}
+
+/// Keeps the part of polygon `poly` where the linear function `f(p) >= 0`
+/// (Sutherland-Hodgman against one half-plane).
+#[cfg(test)]
+pub(crate) fn clip_linear(poly: &[P2], f: impl Fn(P2) -> f64) -> Vec<P2> {
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    clip_linear_into(poly, &mut out, f);
     out
 }
 
 /// Clips a polygon to the left of each edge of a counter-clockwise convex polygon `clip`.
+#[allow(dead_code)]
 pub(crate) fn clip_to_convex(poly: &[P2], clip: &[P2]) -> Vec<P2> {
     let m = clip.len();
     let mut cur = poly.to_vec();
+    let mut tmp = Vec::with_capacity(poly.len() + m);
     for i in 0..m {
         if cur.len() < 3 {
             return Vec::new();
         }
         let (a, b) = (clip[i], clip[(i + 1) % m]);
-        cur = clip_linear(&cur, |q| cross(sub(b, a), sub(q, a)));
+        clip_linear_into(&cur, &mut tmp, |q| cross(sub(b, a), sub(q, a)));
+        std::mem::swap(&mut cur, &mut tmp);
     }
     if cur.len() < 3 { Vec::new() } else { cur }
 }
@@ -253,15 +312,15 @@ pub fn closest_on_segment(p: P2, a: P2, b: P2) -> (P2, f64) {
 
 /// Distance from `p` to the boundary of `region`.
 pub fn boundary_distance(p: P2, region: &[Ring]) -> f64 {
-    let mut best = f64::INFINITY;
+    let mut best_sq = f64::INFINITY;
     for r in region {
         let n = r.len();
         for i in 0..n {
             let (q, _) = closest_on_segment(p, r[i], r[(i + 1) % n]);
-            best = best.min(dist(p, q));
+            best_sq = best_sq.min(dist_sq(p, q));
         }
     }
-    best
+    best_sq.sqrt()
 }
 
 // ---------------------------------------------------------------------------
@@ -346,23 +405,41 @@ fn snap_edges(frame: &Frame, region: &[Ring], group: u8, out: &mut Vec<Edge>) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SweepEdge {
+    x0: i64,
+    x1: i64,
+    y0: i64,
+    y1: i64,
+    idx: u32,
+}
+
 /// Pairs of edges whose x and y ranges overlap, from a sweep in x.
 fn candidate_pairs(edges: &[Edge], mut visit: impl FnMut(usize, usize)) {
-    let mut order: Vec<usize> = (0..edges.len()).collect();
-    order.sort_by_key(|&i| edges[i].a[0].min(edges[i].b[0]));
-    for (oi, &i) in order.iter().enumerate() {
-        let e = edges[i];
-        let xmax = e.a[0].max(e.b[0]);
-        let (ymin, ymax) = (e.a[1].min(e.b[1]), e.a[1].max(e.b[1]));
-        for &j in &order[oi + 1..] {
-            let f = edges[j];
-            if f.a[0].min(f.b[0]) > xmax {
+    let mut order: Vec<SweepEdge> = edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| SweepEdge {
+            x0: e.a[0].min(e.b[0]),
+            x1: e.a[0].max(e.b[0]),
+            y0: e.a[1].min(e.b[1]),
+            y1: e.a[1].max(e.b[1]),
+            idx: i as u32,
+        })
+        .collect();
+    order.sort_unstable_by_key(|e| e.x0);
+    let n = order.len();
+    for oi in 0..n {
+        let e = order[oi];
+        let i = e.idx as usize;
+        for f in &order[oi + 1..] {
+            if f.x0 > e.x1 {
                 break;
             }
-            if f.a[1].max(f.b[1]) < ymin || f.a[1].min(f.b[1]) > ymax {
+            if f.y1 < e.y0 || f.y0 > e.y1 {
                 continue;
             }
-            visit(i, j);
+            visit(i, f.idx as usize);
         }
     }
 }
@@ -439,39 +516,103 @@ fn split_edges(edges: Vec<Edge>) -> Vec<Edge> {
     }
     let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1);
     let cell = (extent / ((hot.len() as f64).sqrt().ceil() as i64).max(1)).max(2);
-    let key = |p: IP| {
-        (
-            (p[0] - lo[0]).div_euclid(cell),
-            (p[1] - lo[1]).div_euclid(cell),
-        )
-    };
-    let mut grid: HashMap<(i64, i64), Vec<IP>> = HashMap::with_capacity(hot.len());
+    let nx = ((hi[0] - lo[0]).div_euclid(cell) + 1) as usize;
+    let ny = ((hi[1] - lo[1]).div_euclid(cell) + 1) as usize;
+    let mut offsets = vec![0u32; nx * ny + 1];
     for &h in &hot {
-        grid.entry(key(h)).or_default().push(h);
+        let gx = (h[0] - lo[0]).div_euclid(cell) as usize;
+        let gy = (h[1] - lo[1]).div_euclid(cell) as usize;
+        offsets[gy * nx + gx + 1] += 1;
     }
+    for i in 0..nx * ny {
+        offsets[i + 1] += offsets[i];
+    }
+    let mut hot_entries = vec![[0i64; 2]; hot.len()];
+    let mut cursor = offsets[..nx * ny].to_vec();
+    for &h in &hot {
+        let gx = (h[0] - lo[0]).div_euclid(cell) as usize;
+        let gy = (h[1] - lo[1]).div_euclid(cell) as usize;
+        let ci = gy * nx + gx;
+        hot_entries[cursor[ci] as usize] = h;
+        cursor[ci] += 1;
+    }
+    let gx_clamped = |x: i64| (x - lo[0]).div_euclid(cell).clamp(0, nx as i64 - 1) as usize;
+    let gy_clamped = |y: i64| (y - lo[1]).div_euclid(cell).clamp(0, ny as i64 - 1) as usize;
     let mut out: Vec<Edge> = Vec::with_capacity(edges.len() * 2);
+    let mut via: Vec<(i128, IP)> = Vec::new();
     for e in &edges {
-        let (k0, k1) = (
-            key([e.a[0].min(e.b[0]) - 1, e.a[1].min(e.b[1]) - 1]),
-            key([e.a[0].max(e.b[0]) + 1, e.a[1].max(e.b[1]) + 1]),
-        );
+        via.clear();
+        let ex0 = e.a[0].min(e.b[0]) - 1;
+        let ex1 = e.a[0].max(e.b[0]) + 1;
+        let ey0 = e.a[1].min(e.b[1]) - 1;
+        let ey1 = e.a[1].max(e.b[1]) + 1;
+        let gx0 = gx_clamped(ex0);
+        let gx1 = gx_clamped(ex1);
+        let gy0 = gy_clamped(ey0);
+        let gy1 = gy_clamped(ey1);
         let d = [i128::from(e.b[0] - e.a[0]), i128::from(e.b[1] - e.a[1])];
-        let mut via: Vec<(i128, IP)> = Vec::new();
-        for gx in k0.0..=k1.0 {
-            for gy in k0.1..=k1.1 {
-                let Some(cands) = grid.get(&(gx, gy)) else {
-                    continue;
-                };
-                for &h in cands {
-                    if meets_pixel(e.a, e.b, h) {
-                        let t = i128::from(h[0] - e.a[0]) * d[0] + i128::from(h[1] - e.a[1]) * d[1];
-                        via.push((t, h));
-                    }
+        let mut visit_cell = |gx: usize, gy: usize| {
+            let ci = gy * nx + gx;
+            let start = offsets[ci] as usize;
+            let end = offsets[ci + 1] as usize;
+            for &h in &hot_entries[start..end] {
+                if meets_pixel(e.a, e.b, h) {
+                    let t = i128::from(h[0] - e.a[0]) * d[0] + i128::from(h[1] - e.a[1]) * d[1];
+                    via.push((t, h));
+                }
+            }
+        };
+        let n_gx = gx1 - gx0 + 1;
+        let n_gy = gy1 - gy0 + 1;
+        if n_gx * n_gy <= 16 {
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    visit_cell(gx, gy);
+                }
+            }
+        } else if n_gy <= n_gx {
+            let dx = (e.b[0] - e.a[0]) as f64;
+            let dy = (e.b[1] - e.a[1]) as f64;
+            let ax = e.a[0] as f64;
+            let ay = e.a[1] as f64;
+            for gy in gy0..=gy1 {
+                let ry0 = (lo[1] + gy as i64 * cell - 2) as f64;
+                let ry1 = (lo[1] + (gy as i64 + 1) * cell + 2) as f64;
+                let t0 = ((ry0 - ay) / dy).clamp(0.0, 1.0);
+                let t1 = ((ry1 - ay) / dy).clamp(0.0, 1.0);
+                let xa = ax + t0 * dx;
+                let xb = ax + t1 * dx;
+                let sx0 = (xa.min(xb).floor() as i64 - 2).max(ex0);
+                let sx1 = (xa.max(xb).ceil() as i64 + 2).min(ex1);
+                let cx0 = gx_clamped(sx0).max(gx0);
+                let cx1 = gx_clamped(sx1).min(gx1);
+                for gx in cx0..=cx1 {
+                    visit_cell(gx, gy);
+                }
+            }
+        } else {
+            let dx = (e.b[0] - e.a[0]) as f64;
+            let dy = (e.b[1] - e.a[1]) as f64;
+            let ax = e.a[0] as f64;
+            let ay = e.a[1] as f64;
+            for gx in gx0..=gx1 {
+                let rx0 = (lo[0] + gx as i64 * cell - 2) as f64;
+                let rx1 = (lo[0] + (gx as i64 + 1) * cell + 2) as f64;
+                let t0 = ((rx0 - ax) / dx).clamp(0.0, 1.0);
+                let t1 = ((rx1 - ax) / dx).clamp(0.0, 1.0);
+                let ya = ay + t0 * dy;
+                let yb = ay + t1 * dy;
+                let sy0 = (ya.min(yb).floor() as i64 - 2).max(ey0);
+                let sy1 = (ya.max(yb).ceil() as i64 + 2).min(ey1);
+                let cy0 = gy_clamped(sy0).max(gy0);
+                let cy1 = gy_clamped(sy1).min(gy1);
+                for gy in cy0..=cy1 {
+                    visit_cell(gx, gy);
                 }
             }
         }
         via.sort_unstable();
-        push_split_chain(&mut out, *e, via.into_iter().map(|(_, p)| p));
+        push_split_chain(&mut out, *e, via.iter().map(|&(_, p)| p));
     }
     // Exact splits at lattice points lying inside other edges (no rounding).
     for _round in 0..64 {
@@ -510,12 +651,14 @@ fn split_edges(edges: Vec<Edge>) -> Vec<Edge> {
 /// Exact winding numbers of both groups on the left of a sub-edge, from integer
 /// axis-aligned rays cast from the sub-edge midpoint (coordinates doubled so the
 /// midpoint is a lattice point). Edges are bucketed by y for horizontal rays and by x
-/// for vertical ones.
+/// for vertical ones in flat CSR arrays.
 struct WindingIndex<'a> {
     edges: &'a [Edge],
     lo: [i64; 2],
     step: [i64; 2],
-    buckets: [Vec<Vec<u32>>; 2],
+    nb: usize,
+    offsets: [Vec<u32>; 2],
+    entries: [Vec<u32>; 2],
 }
 
 impl<'a> WindingIndex<'a> {
@@ -530,26 +673,44 @@ impl<'a> WindingIndex<'a> {
             }
         }
         let mut step = [1i64; 2];
-        let mut buckets = [vec![Vec::new(); nb], vec![Vec::new(); nb]];
+        let mut offsets = [vec![0u32; nb + 1], vec![0u32; nb + 1]];
+        let mut entries = [Vec::new(), Vec::new()];
         for ax in 0..2 {
             step[ax] = ((hi[ax] - lo[ax]) / nb as i64 + 1).max(1);
-            for (k, e) in edges.iter().enumerate() {
-                let b0 = ((e.a[ax].min(e.b[ax]) - lo[ax]) / step[ax]) as usize;
-                let b1 = ((e.a[ax].max(e.b[ax]) - lo[ax]) / step[ax]) as usize;
-                for b in &mut buckets[ax][b0.min(nb - 1)..=b1.min(nb - 1)] {
-                    b.push(k as u32);
+            for e in edges {
+                let b0 = (((e.a[ax].min(e.b[ax]) - lo[ax]) / step[ax]) as usize).min(nb - 1);
+                let b1 = (((e.a[ax].max(e.b[ax]) - lo[ax]) / step[ax]) as usize).min(nb - 1);
+                for b in b0..=b1 {
+                    offsets[ax][b + 1] += 1;
                 }
             }
+            for b in 0..nb {
+                offsets[ax][b + 1] += offsets[ax][b];
+            }
+            let total = offsets[ax][nb] as usize;
+            let mut ent = vec![0u32; total];
+            let mut cursor = offsets[ax][..nb].to_vec();
+            for (k, e) in edges.iter().enumerate() {
+                let b0 = (((e.a[ax].min(e.b[ax]) - lo[ax]) / step[ax]) as usize).min(nb - 1);
+                let b1 = (((e.a[ax].max(e.b[ax]) - lo[ax]) / step[ax]) as usize).min(nb - 1);
+                for c in &mut cursor[b0..=b1] {
+                    ent[*c as usize] = k as u32;
+                    *c += 1;
+                }
+            }
+            entries[ax] = ent;
         }
         Self {
             edges,
             lo,
             step,
-            buckets,
+            nb,
+            offsets,
+            entries,
         }
     }
 
-    /// Winding numbers just left of the directed sub-edge @@lo -> hi@@, ignoring
+    /// Winding numbers just left of the directed sub-edge `lo -> hi`, ignoring
     /// edges that coincide with it (their step is added by the caller).
     fn left_of(&self, lo: IP, hi: IP) -> [i32; 2] {
         let d = [hi[0] - lo[0], hi[1] - lo[1]];
@@ -564,14 +725,16 @@ impl<'a> WindingIndex<'a> {
         let m = [lo[0] + hi[0], lo[1] + hi[1]];
         // A horizontal ray needs edges spanning m's y (axis 1), a vertical one m's x.
         let ax = if r[1] == 0 { 1 } else { 0 };
-        let nb = self.buckets[ax].len() as i64;
         let bi = (m[ax].div_euclid(2) - self.lo[ax]).div_euclid(self.step[ax]);
         let mut w = [0i32; 2];
-        if bi < 0 || bi >= nb {
+        if bi < 0 || bi >= self.nb as i64 {
             return w;
         }
+        let b = bi as usize;
+        let start = self.offsets[ax][b] as usize;
+        let end = self.offsets[ax][b + 1] as usize;
         let side = |q: IP| r[0] * (2 * q[1] - m[1]) - r[1] * (2 * q[0] - m[0]);
-        for &ei in &self.buckets[ax][bi as usize] {
+        for &ei in &self.entries[ax][start..end] {
             let e = self.edges[ei as usize];
             let (sa, sb) = (side(e.a), side(e.b));
             let a2 = [2 * e.a[0], 2 * e.a[1]];
@@ -630,41 +793,57 @@ fn classify(a: &[Ring], b: &[Ring], op: BoolOp, fill: FillRule) -> Option<(Frame
     let index = WindingIndex::new(&edges);
     // Net direction of the coincident copies of each sub-edge, per group
     // (+1 for lo -> hi): the winding step from its right side to its left.
-    let mut net: HashMap<(IP, IP), [i32; 2]> = HashMap::with_capacity(edges.len());
+    let mut raw: Vec<(IP, IP, u8, i8)> = Vec::with_capacity(edges.len());
     for e in &edges {
-        let (key, s) = if e.a <= e.b {
-            ((e.a, e.b), 1)
+        if e.a <= e.b {
+            raw.push((e.a, e.b, e.group, 1));
         } else {
-            ((e.b, e.a), -1)
-        };
-        net.entry(key).or_insert([0, 0])[e.group as usize] += s;
+            raw.push((e.b, e.a, e.group, -1));
+        }
     }
-    let mut keys: Vec<(IP, IP)> = net.keys().copied().collect();
-    keys.sort_unstable();
-    let mut out: Vec<(IP, IP)> = Vec::new();
-    for key in keys {
-        let (lo, hi) = key;
-        let step = net[&key];
+    raw.sort_unstable_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)));
+    let mut merged: Vec<(IP, IP, [i32; 2])> = Vec::with_capacity(raw.len());
+    for (lo, hi, group, s) in raw {
+        if let Some(last) = merged.last_mut()
+            && last.0 == lo
+            && last.1 == hi
+        {
+            last.2[group as usize] += i32::from(s);
+        } else {
+            let mut step = [0i32; 2];
+            step[group as usize] = i32::from(s);
+            merged.push((lo, hi, step));
+        }
+    }
+    let eval = |&(lo, hi, step): &(IP, IP, [i32; 2])| -> Option<(IP, IP)> {
         let wl = index.left_of(lo, hi);
         let wr = [wl[0] - step[0], wl[1] - step[1]];
         let left = apply(op, filled(wl[0], fill), filled(wl[1], fill));
         let right = apply(op, filled(wr[0], fill), filled(wr[1], fill));
         if left && !right {
-            out.push((lo, hi));
+            Some((lo, hi))
         } else if right && !left {
-            out.push((hi, lo));
+            Some((hi, lo))
+        } else {
+            None
         }
-    }
+    };
+    let out: Vec<(IP, IP)> = if merged.len() >= 512 {
+        merged.par_iter().filter_map(eval).collect()
+    } else {
+        merged.iter().filter_map(eval).collect()
+    };
     Some((frame, out))
 }
 
 fn assemble(frame: &Frame, edges: Vec<(IP, IP)>, slack: i128) -> Region {
-    let mut outgoing: HashMap<IP, Vec<usize>> = HashMap::with_capacity(edges.len());
+    let mut outgoing: FastMap<IP, Vec<usize>> =
+        FastMap::with_capacity_and_hasher(edges.len(), FastBuildHasher);
     for (k, e) in edges.iter().enumerate() {
         outgoing.entry(e.0).or_default().push(k);
     }
     let mut used = vec![false; edges.len()];
-    let mut rings = Vec::new();
+    let mut rings: Vec<(f64, Ring)> = Vec::new();
     for start in 0..edges.len() {
         if used[start] {
             continue;
@@ -700,30 +879,32 @@ fn assemble(frame: &Frame, edges: Vec<(IP, IP)>, slack: i128) -> Region {
         }
         let ring = drop_collinear(ring, slack);
         if ring.len() >= 3 {
-            rings.push(ring.into_iter().map(|q| frame.back(q)).collect());
+            let pts: Ring = ring.into_iter().map(|q| frame.back(q)).collect();
+            let area = signed_area(&pts).abs();
+            rings.push((area, pts));
         }
     }
     // Deterministic order: largest absolute area first, ties by first vertex.
-    rings.sort_by(|r: &Ring, s: &Ring| {
-        signed_area(s)
-            .abs()
-            .total_cmp(&signed_area(r).abs())
+    rings.sort_by(|(ar, r), (as_, s)| {
+        as_.total_cmp(ar)
             .then(r[0][0].total_cmp(&s[0][0]))
             .then(r[0][1].total_cmp(&s[0][1]))
     });
-    rings
+    rings.into_iter().map(|(_, r)| r).collect()
 }
 
 /// Drops vertices within `slack` snapped units of the chord of their neighbours (and
 /// between them), which removes the near-collinear vertices snap rounding leaves
 /// where offset pieces meet; geometry moves by at most `slack` units.
 fn drop_collinear(mut ring: Vec<IP>, slack: i128) -> Vec<IP> {
+    let mut keep: Vec<IP> = Vec::with_capacity(ring.len());
+    let slack2 = slack * slack;
     loop {
         let n = ring.len();
         if n < 3 {
             return ring;
         }
-        let mut keep: Vec<IP> = Vec::with_capacity(n);
+        keep.clear();
         let mut changed = false;
         // A vertex is tested only against neighbours that stay, so one pass never
         // drops two adjacent vertices (which would let the error accumulate).
@@ -742,11 +923,7 @@ fn drop_collinear(mut ring: Vec<IP>, slack: i128) -> Vec<IP> {
                     > 0
             };
             let pinned = prev_dropped || (i == n - 1 && first_dropped);
-            if p == c
-                || (!pinned
-                    && o * o <= slack * slack * len2
-                    && between(c, p, q)
-                    && between(c, q, p))
+            if p == c || (!pinned && o * o <= slack2 * len2 && between(c, p, q) && between(c, q, p))
             {
                 changed = true;
                 prev_dropped = true;
@@ -759,7 +936,7 @@ fn drop_collinear(mut ring: Vec<IP>, slack: i128) -> Vec<IP> {
         if !changed {
             return keep;
         }
-        ring = keep;
+        std::mem::swap(&mut ring, &mut keep);
     }
 }
 
@@ -878,18 +1055,22 @@ impl RingPath {
         add(a, scale(sub(b, a), t))
     }
 
-    /// Nearest point: @@(arc length, point, distance)@@.
+    /// Nearest point: `(arc length, point, distance)`.
     pub fn project(&self, p: P2) -> (f64, P2, f64) {
         let n = self.pts.len();
-        let mut best = (0.0, self.pts[0], f64::INFINITY);
+        let mut best_s = 0.0;
+        let mut best_q = self.pts[0];
+        let mut best_d2 = f64::INFINITY;
         for i in 0..n {
             let (q, t) = closest_on_segment(p, self.pts[i], self.pts[(i + 1) % n]);
-            let d = dist(p, q);
-            if d < best.2 {
-                best = (self.cum[i] + t * (self.cum[i + 1] - self.cum[i]), q, d);
+            let d2 = dist_sq(p, q);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_s = self.cum[i] + t * (self.cum[i + 1] - self.cum[i]);
+                best_q = q;
             }
         }
-        best
+        (best_s, best_q, best_d2.sqrt())
     }
 
     /// Farthest crossing of the ray from @@c@@ at angle @@theta@@ with the ring, or the
@@ -1001,11 +1182,13 @@ struct WVert {
     p0: P2,
     t0: f64,
     v: P2,
+    bb: [f64; 4],
     lin: usize,
     lout: usize,
     prev: usize,
     next: usize,
     alive: bool,
+    is_reflex: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1057,22 +1240,41 @@ fn solve(a: &WLine, b: &WLine) -> Option<P2> {
 /// side is on the left of every directed edge.
 struct Wave {
     lines: Vec<WLine>,
+    line_bb: Vec<[f64; 4]>,
     verts: Vec<WVert>,
+    reflex_verts: Vec<usize>,
     by_line: Vec<Vec<usize>>,
     heap: std::collections::BinaryHeap<WEvent>,
     tol: f64,
+    cur_t: f64,
     open: bool,
+    scheduled: bool,
+    ring_buf: Vec<usize>,
+    pts_buf: Vec<P2>,
 }
+
+const EMPTY_BB: [f64; 4] = [
+    f64::INFINITY,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+    f64::NEG_INFINITY,
+];
 
 impl Wave {
     fn new(extent: f64, open: bool) -> Self {
         Self {
             lines: Vec::new(),
+            line_bb: Vec::new(),
             verts: Vec::new(),
+            reflex_verts: Vec::new(),
             by_line: Vec::new(),
             heap: std::collections::BinaryHeap::new(),
             tol: 1e-10 * (1.0 + extent),
+            cur_t: 0.0,
             open,
+            scheduled: false,
+            ring_buf: Vec::new(),
+            pts_buf: Vec::new(),
         }
     }
 
@@ -1104,6 +1306,7 @@ impl Wave {
             d,
             real,
         });
+        self.line_bb.push(EMPTY_BB);
         self.by_line.push(Vec::new());
         self.lines.len() - 1
     }
@@ -1115,18 +1318,28 @@ impl Wave {
     }
 
     fn vert(&mut self, p: P2, t: f64, v: P2, lin: usize, lout: usize) -> usize {
+        let dt = 1.0 - t;
+        let x1 = p[0] + v[0] * dt;
+        let y1 = p[1] + v[1] * dt;
+        let bb = [p[0].min(x1), p[1].min(y1), p[0].max(x1), p[1].max(y1)];
+        let is_reflex = cross(self.lines[lin].tangent(), self.lines[lout].tangent()) < -PARALLEL;
         self.verts.push(WVert {
             p0: p,
             t0: t,
             v,
+            bb,
             lin,
             lout,
             prev: NIL,
             next: NIL,
             alive: true,
+            is_reflex,
         });
         let i = self.verts.len() - 1;
         self.by_line[lout].push(i);
+        if is_reflex {
+            self.reflex_verts.push(i);
+        }
         i
     }
 
@@ -1137,11 +1350,55 @@ impl Wave {
         if b != NIL {
             self.verts[b].prev = a;
         }
+        if a != NIL && b != NIL {
+            let l = self.verts[a].lout;
+            if self.lines[l].real {
+                let ba = self.verts[a].bb;
+                let bb_b = self.verts[b].bb;
+                let pad = 4.0 * self.tol;
+                let seg_bb = [
+                    ba[0].min(bb_b[0]) - pad,
+                    ba[1].min(bb_b[1]) - pad,
+                    ba[2].max(bb_b[2]) + pad,
+                    ba[3].max(bb_b[3]) + pad,
+                ];
+                let old = self.line_bb[l];
+                let new_bb = [
+                    old[0].min(seg_bb[0]),
+                    old[1].min(seg_bb[1]),
+                    old[2].max(seg_bb[2]),
+                    old[3].max(seg_bb[3]),
+                ];
+                if new_bb != old {
+                    self.line_bb[l] = new_bb;
+                    // If this existing line's swept bbox expanded during the run, schedule
+                    // any alive reflex vertex whose swept bbox now overlaps it.
+                    if self.scheduled && old[0] <= old[2] {
+                        let min_t = self.cur_t - 1e-12;
+                        let mut write = 0usize;
+                        let len = self.reflex_verts.len();
+                        for read in 0..len {
+                            let v = self.reflex_verts[read];
+                            let vx = self.verts[v];
+                            if !vx.alive {
+                                continue;
+                            }
+                            self.reflex_verts[write] = v;
+                            write += 1;
+                            if !bbox_overlaps(&vx.bb, &old) && bbox_overlaps(&vx.bb, &new_bb) {
+                                self.split_candidate_min_t(v, l, vx.t0, min_t);
+                            }
+                        }
+                        self.reflex_verts.truncate(write);
+                    }
+                }
+            }
+        }
     }
 
+    #[inline]
     fn reflex(&self, i: usize) -> bool {
-        let v = &self.verts[i];
-        cross(self.lines[v.lin].tangent(), self.lines[v.lout].tangent()) < -PARALLEL
+        self.verts[i].is_reflex
     }
 
     /// Chain of vertices at `p` (time `t`) whose velocities are the points `q`
@@ -1223,7 +1480,8 @@ impl Wave {
             && let Some((join, step)) = join
             && (a.d > 0.0 || b.d > 0.0)
         {
-            let short = norm(v) <= 2.0 * a.d.max(b.d);
+            let max_d = 2.0 * a.d.max(b.d);
+            let short = norm_sq(v) <= max_d * max_d;
             let pieces = cross(a.m, b.m).atan2(dot(a.m, b.m)).abs() / step;
             let keep = match join {
                 Join::Mitre => short,
@@ -1264,6 +1522,11 @@ impl Wave {
     }
 
     fn split_candidate(&mut self, v: usize, l: usize, t: f64) {
+        self.split_candidate_min_t(v, l, t, f64::NEG_INFINITY);
+    }
+
+    #[inline]
+    fn split_candidate_min_t(&mut self, v: usize, l: usize, t: f64, min_t: f64) {
         let line = self.lines[l];
         let vx = self.verts[v];
         if !line.real || l == vx.lin || l == vx.lout {
@@ -1273,7 +1536,7 @@ impl Wave {
         let rate = dot(line.m, vx.v) - line.d;
         if gap > self.tol && rate < 0.0 {
             let ts = t + gap / -rate;
-            if ts <= 1.0 {
+            if ts >= min_t && ts <= 1.0 {
                 self.heap.push(WEvent {
                     t: ts,
                     split: true,
@@ -1288,17 +1551,34 @@ impl Wave {
         if !self.reflex(v) {
             return;
         }
+        let v_bb = self.verts[v].bb;
         for l in 0..self.lines.len() {
-            self.split_candidate(v, l, t);
+            if bbox_overlaps(&v_bb, &self.line_bb[l]) {
+                self.split_candidate(v, l, t);
+            }
         }
     }
 
     fn splits_against(&mut self, l: usize, t: f64) {
-        for v in 0..self.verts.len() {
-            if self.verts[v].alive && self.reflex(v) {
+        let l_bb = self.line_bb[l];
+        if l_bb[0] > l_bb[2] {
+            return;
+        }
+        let mut write = 0usize;
+        let len = self.reflex_verts.len();
+        for read in 0..len {
+            let v = self.reflex_verts[read];
+            let vx = self.verts[v];
+            if !vx.alive {
+                continue;
+            }
+            self.reflex_verts[write] = v;
+            write += 1;
+            if bbox_overlaps(&vx.bb, &l_bb) {
                 self.split_candidate(v, l, t);
             }
         }
+        self.reflex_verts.truncate(write);
     }
 
     /// Schedules the events of a new chain from `i` to `j` and its two outer edges.
@@ -1388,25 +1668,42 @@ impl Wave {
         if !self.alive(i) {
             return Ok(());
         }
-        let mut ring = vec![i];
+        self.ring_buf.clear();
+        self.ring_buf.push(i);
         let mut k = self.verts[i].next;
         while k != i {
             if k == NIL {
                 return Ok(());
             }
-            if ring.len() > self.verts.len() {
+            if self.ring_buf.len() > self.verts.len() {
                 return Err("wavefront ring links are corrupted".into());
             }
-            ring.push(k);
+            self.ring_buf.push(k);
             k = self.verts[k].next;
         }
-        let pts: Vec<P2> = ring.iter().map(|&k| self.at(k, t)).collect();
-        let ext = bbox(std::slice::from_ref(&pts))
-            .map(|b| (b[2] - b[0]).max(b[3] - b[1]))
-            .unwrap_or(0.0);
-        if self.open || ring.len() < 3 || signed_area(&pts).abs() <= self.tol * (self.tol + ext) {
-            for k in ring {
-                self.kill(k);
+        self.pts_buf.clear();
+        let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+        let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for idx in 0..self.ring_buf.len() {
+            let p = self.at(self.ring_buf[idx], t);
+            min_x = min_x.min(p[0]);
+            min_y = min_y.min(p[1]);
+            max_x = max_x.max(p[0]);
+            max_y = max_y.max(p[1]);
+            self.pts_buf.push(p);
+        }
+        let ext = if self.pts_buf.is_empty() {
+            0.0
+        } else {
+            (max_x - min_x).max(max_y - min_y)
+        };
+        if self.open
+            || self.ring_buf.len() < 3
+            || signed_area(&self.pts_buf).abs() <= self.tol * (self.tol + ext)
+        {
+            for idx in 0..self.ring_buf.len() {
+                let v = self.ring_buf[idx];
+                self.kill(v);
             }
         }
         Ok(())
@@ -1470,6 +1767,7 @@ impl Wave {
             if ev.t > 1.0 {
                 break;
             }
+            self.cur_t = ev.t;
             let done = if ev.split {
                 self.split(ev.a, ev.b, ev.t)?
             } else {
@@ -1486,6 +1784,7 @@ impl Wave {
     }
 
     fn schedule_all(&mut self) {
+        self.scheduled = true;
         for u in 0..self.verts.len() {
             self.edge_event(u, 0.0);
             self.split_events(u, 0.0);
@@ -1523,11 +1822,13 @@ impl Wave {
 
 /// Drops repeated vertices and zero-width spikes; `d[i]` belongs to edge `i`.
 fn clean_chain(pts: &[P2], d: &[f64], tol: f64, closed: bool) -> (Vec<P2>, Vec<f64>) {
+    let tol2 = tol * tol;
+    let par2 = PARALLEL * PARALLEL;
     let mut p: Vec<P2> = Vec::with_capacity(pts.len());
     let mut e: Vec<f64> = Vec::with_capacity(pts.len());
     for (i, &q) in pts.iter().enumerate() {
         match p.last() {
-            Some(&last) if dist(last, q) <= tol => {
+            Some(&last) if dist_sq(last, q) <= tol2 => {
                 *e.last_mut().unwrap() = d[i];
             }
             _ => {
@@ -1536,7 +1837,7 @@ fn clean_chain(pts: &[P2], d: &[f64], tol: f64, closed: bool) -> (Vec<P2>, Vec<f
             }
         }
     }
-    if closed && p.len() > 1 && dist(p[0], *p.last().unwrap()) <= tol {
+    if closed && p.len() > 1 && dist_sq(p[0], *p.last().unwrap()) <= tol2 {
         p.pop();
         e.pop();
     }
@@ -1549,7 +1850,8 @@ fn clean_chain(pts: &[P2], d: &[f64], tol: f64, closed: bool) -> (Vec<P2>, Vec<f
         let spike = range.into_iter().find(|&i| {
             let a = sub(p[i], p[(i + n - 1) % n]);
             let b = sub(p[(i + 1) % n], p[i]);
-            cross(a, b).abs() <= PARALLEL * norm(a) * norm(b) && dot(a, b) < 0.0
+            let c = cross(a, b);
+            c * c <= par2 * norm_sq(a) * norm_sq(b) && dot(a, b) < 0.0
         });
         let Some(i) = spike else { break };
         let ip = (i + n - 1) % n;
@@ -1559,7 +1861,7 @@ fn clean_chain(pts: &[P2], d: &[f64], tol: f64, closed: bool) -> (Vec<P2>, Vec<f
         let n = p.len();
         let ip = if i == 0 { n - 1 } else { i - 1 };
         let inext = i % n;
-        if n > 1 && dist(p[ip], p[inext]) <= tol && (closed || inext != 0) {
+        if n > 1 && dist_sq(p[ip], p[inext]) <= tol2 && (closed || inext != 0) {
             e[ip] = e[ip].max(e[inext]);
             p.remove(inext);
             e.remove(inext);
@@ -1795,14 +2097,15 @@ pub fn offset_open(path: &[P2], d: f64) -> Result<Vec<P2>, String> {
 
 /// Merges consecutive vertices closer than `eps` (closed rings wrap around).
 pub fn merge_close(pts: &[P2], eps: f64, closed: bool) -> Vec<P2> {
+    let eps2 = if eps > 0.0 { eps * eps } else { -1.0 };
     let mut out: Vec<P2> = Vec::with_capacity(pts.len());
     for &p in pts {
-        if out.last().is_none_or(|&q| dist(p, q) >= eps) {
+        if out.last().is_none_or(|&q| dist_sq(p, q) >= eps2) {
             out.push(p);
         }
     }
-    if closed {
-        while out.len() > 1 && dist(out[0], *out.last().unwrap()) < eps {
+    if closed && eps > 0.0 {
+        while out.len() > 1 && dist_sq(out[0], *out.last().unwrap()) < eps2 {
             out.pop();
         }
     }
@@ -1813,6 +2116,10 @@ pub fn merge_close(pts: &[P2], eps: f64, closed: bool) -> Vec<P2> {
 /// their end vertices).
 pub fn merge_short(pts: &[P2], min_len: f64, closed: bool) -> Vec<P2> {
     let mut v = pts.to_vec();
+    if !(min_len > 0.0) {
+        return v;
+    }
+    let min_len2 = min_len * min_len;
     loop {
         let n = v.len();
         let lim = if closed { 3 } else { 2 };
@@ -1820,7 +2127,7 @@ pub fn merge_short(pts: &[P2], min_len: f64, closed: bool) -> Vec<P2> {
             return v;
         }
         let segs = if closed { n } else { n - 1 };
-        let Some(i) = (0..segs).find(|&i| dist(v[i], v[(i + 1) % n]) < min_len) else {
+        let Some(i) = (0..segs).find(|&i| dist_sq(v[i], v[(i + 1) % n]) < min_len2) else {
             return v;
         };
         let j = (i + 1) % n;
@@ -1867,7 +2174,7 @@ pub fn simplify_dp(pts: &[P2], tol: f64, closed: bool) -> Vec<P2> {
     if closed {
         // Split at the vertex farthest from vertex 0 and simplify both chains.
         let far = (1..n)
-            .max_by(|&i, &j| dist(pts[i], pts[0]).total_cmp(&dist(pts[j], pts[0])))
+            .max_by(|&i, &j| dist_sq(pts[i], pts[0]).total_cmp(&dist_sq(pts[j], pts[0])))
             .unwrap();
         let mut a: Vec<P2> = simplify_dp(&pts[..=far], tol, false);
         let mut tail: Vec<P2> = pts[far..].to_vec();
@@ -1878,6 +2185,7 @@ pub fn simplify_dp(pts: &[P2], tol: f64, closed: bool) -> Vec<P2> {
         a.extend(b);
         return a;
     }
+    let tol2 = if tol >= 0.0 { tol * tol } else { -1.0 };
     let mut keep = vec![false; n];
     keep[0] = true;
     keep[n - 1] = true;
@@ -1886,12 +2194,12 @@ pub fn simplify_dp(pts: &[P2], tol: f64, closed: bool) -> Vec<P2> {
         let mut best = (0.0, 0usize);
         for i in s + 1..e {
             let (q, _) = closest_on_segment(pts[i], pts[s], pts[e]);
-            let dd = dist(pts[i], q);
-            if dd > best.0 {
-                best = (dd, i);
+            let dd2 = dist_sq(pts[i], q);
+            if dd2 > best.0 {
+                best = (dd2, i);
             }
         }
-        if best.0 > tol {
+        if best.0 > tol2 {
             keep[best.1] = true;
             stack.push((s, best.1));
             stack.push((best.1, e));
@@ -1909,7 +2217,7 @@ pub fn simplify_dp(pts: &[P2], tol: f64, closed: bool) -> Vec<P2> {
 pub(crate) fn line_hit(a: P2, b: P2, c: P2, d: P2) -> Option<(f64, f64)> {
     let (ab, cd, ca) = (sub(b, a), sub(d, c), sub(c, a));
     let den = cross(ab, cd);
-    if den.abs() <= 1e-12 * norm(ab) * norm(cd) {
+    if den * den <= 1e-24 * norm_sq(ab) * norm_sq(cd) {
         return None;
     }
     Some((cross(ca, cd) / den, cross(ca, ab) / den))
@@ -2155,19 +2463,328 @@ pub fn snap_bench(z: f64, z0: f64, h: f64) -> i64 {
     (((z - z0) + 1e-9 * h) / h).floor() as i64
 }
 
+fn winding_with_bbs(p: P2, rings: &[Ring], bbs: &[Option<[f64; 4]>]) -> i32 {
+    let mut w = 0;
+    for (ring, bb) in rings.iter().zip(bbs) {
+        let Some(bb) = bb else { continue };
+        if !bbox_contains(bb, p) {
+            continue;
+        }
+        let n = ring.len();
+        for i in 0..n {
+            let a = ring[i];
+            let b = ring[(i + 1) % n];
+            if a[1] <= p[1] {
+                if b[1] > p[1] && cross(sub(b, a), sub(p, a)) > 0.0 {
+                    w += 1;
+                }
+            } else if b[1] <= p[1] && cross(sub(b, a), sub(p, a)) < 0.0 {
+                w -= 1;
+            }
+        }
+    }
+    w
+}
+
+/// Area of `region` inside `[x0, x1] x [y0, y1]`, reusing caller scratch buffers
+/// and skipping rings disjoint from or wholly inside the query box.
+pub(crate) fn box_overlap_area_with_bufs(
+    region: &[Ring],
+    ring_bbs: &[Option<[f64; 4]>],
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    buf_a: &mut Vec<P2>,
+    buf_b: &mut Vec<P2>,
+) -> f64 {
+    let mut total = 0.0;
+    for (ring, bb) in region.iter().zip(ring_bbs) {
+        let Some(rb) = bb else { continue };
+        if rb[2] <= x0 || rb[0] >= x1 || rb[3] <= y0 || rb[1] >= y1 {
+            continue;
+        }
+        if rb[0] >= x0 && rb[2] <= x1 && rb[1] >= y0 && rb[3] <= y1 {
+            total += signed_area(ring);
+            continue;
+        }
+        buf_a.clear();
+        buf_a.extend_from_slice(ring);
+        if rb[0] < x0 {
+            clip_linear_into(buf_a, buf_b, |p| p[0] - x0);
+            std::mem::swap(buf_a, buf_b);
+            if buf_a.len() < 3 {
+                continue;
+            }
+        }
+        if rb[2] > x1 {
+            clip_linear_into(buf_a, buf_b, |p| x1 - p[0]);
+            std::mem::swap(buf_a, buf_b);
+            if buf_a.len() < 3 {
+                continue;
+            }
+        }
+        if rb[1] < y0 {
+            clip_linear_into(buf_a, buf_b, |p| p[1] - y0);
+            std::mem::swap(buf_a, buf_b);
+            if buf_a.len() < 3 {
+                continue;
+            }
+        }
+        if rb[3] > y1 {
+            clip_linear_into(buf_a, buf_b, |p| y1 - p[1]);
+            std::mem::swap(buf_a, buf_b);
+            if buf_a.len() < 3 {
+                continue;
+            }
+        }
+        total += signed_area(buf_a);
+    }
+    total
+}
+
 /// Area of `region` inside the box `[x0, x1] x [y0, y1]` (Sutherland-Hodgman per
 /// ring; signed ring areas sum, so holes subtract).
 pub fn box_overlap_area(region: &[Ring], x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
-    region
-        .iter()
-        .map(|ring| {
-            let poly = clip_linear(ring, |p| p[0] - x0);
-            let poly = clip_linear(&poly, |p| x1 - p[0]);
-            let poly = clip_linear(&poly, |p| p[1] - y0);
-            let poly = clip_linear(&poly, |p| y1 - p[1]);
-            signed_area(&poly)
+    if region.is_empty() || x1 <= x0 || y1 <= y0 {
+        return 0.0;
+    }
+    let mut buf_a: Vec<P2> = Vec::new();
+    let mut buf_b: Vec<P2> = Vec::new();
+    let mut total = 0.0;
+    for ring in region {
+        let Some(rb) = bbox_of_pts(ring.iter().copied()) else {
+            continue;
+        };
+        if rb[2] <= x0 || rb[0] >= x1 || rb[3] <= y0 || rb[1] >= y1 {
+            continue;
+        }
+        if rb[0] >= x0 && rb[2] <= x1 && rb[1] >= y0 && rb[3] <= y1 {
+            total += signed_area(ring);
+            continue;
+        }
+        buf_a.clear();
+        buf_a.extend_from_slice(ring);
+        if rb[0] < x0 {
+            clip_linear_into(&buf_a, &mut buf_b, |p| p[0] - x0);
+            std::mem::swap(&mut buf_a, &mut buf_b);
+            if buf_a.len() < 3 {
+                continue;
+            }
+        }
+        if rb[2] > x1 {
+            clip_linear_into(&buf_a, &mut buf_b, |p| x1 - p[0]);
+            std::mem::swap(&mut buf_a, &mut buf_b);
+            if buf_a.len() < 3 {
+                continue;
+            }
+        }
+        if rb[1] < y0 {
+            clip_linear_into(&buf_a, &mut buf_b, |p| p[1] - y0);
+            std::mem::swap(&mut buf_a, &mut buf_b);
+            if buf_a.len() < 3 {
+                continue;
+            }
+        }
+        if rb[3] > y1 {
+            clip_linear_into(&buf_a, &mut buf_b, |p| y1 - p[1]);
+            std::mem::swap(&mut buf_a, &mut buf_b);
+            if buf_a.len() < 3 {
+                continue;
+            }
+        }
+        total += signed_area(&buf_a);
+    }
+    total
+}
+
+/// Grid-classified accelerator for repeated `box_overlap_area` queries against a
+/// fixed region: interior cells return full box area in O(1), exterior cells return
+/// 0 in O(1), and only boxes touching boundary cells run zero-alloc clipping.
+pub(crate) struct SectionIndex<'a> {
+    region: &'a [Ring],
+    ring_bbs: Vec<Option<[f64; 4]>>,
+    bb: [f64; 4],
+    inv_cx: f64,
+    inv_cy: f64,
+    nx: usize,
+    ny: usize,
+    /// 0 = exterior (winding 0), 1 = interior (winding 1), 2 = boundary or other winding.
+    state: Vec<u8>,
+}
+
+impl<'a> SectionIndex<'a> {
+    pub(crate) fn new(region: &'a [Ring]) -> Option<Self> {
+        let bb = bbox(region)?;
+        let w = bb[2] - bb[0];
+        let h = bb[3] - bb[1];
+        if !(w > 0.0 && h > 0.0) {
+            return None;
+        }
+        let ring_bbs: Vec<Option<[f64; 4]>> = region
+            .iter()
+            .map(|r| bbox_of_pts(r.iter().copied()))
+            .collect();
+        let max_dim = w.max(h);
+        let cell = (max_dim / 128.0).max(1e-9);
+        let nx = ((w / cell).ceil() as usize).clamp(1, 128);
+        let ny = ((h / cell).ceil() as usize).clamp(1, 128);
+        let cx = w / nx as f64;
+        let cy = h / ny as f64;
+        let inv_cx = nx as f64 / w;
+        let inv_cy = ny as f64 / h;
+        let eps = 1e-9 * max_dim.max(1.0);
+        let mut state = vec![0u8; nx * ny];
+
+        for ring in region {
+            let n = ring.len();
+            if n < 2 {
+                continue;
+            }
+            for i in 0..n {
+                let a = ring[i];
+                let b = ring[(i + 1) % n];
+                let (ex0, ex1) = (a[0].min(b[0]), a[0].max(b[0]));
+                let (ey0, ey1) = (a[1].min(b[1]), a[1].max(b[1]));
+                let ix0_all = (((ex0 - eps - bb[0]) * inv_cx).floor() as isize)
+                    .clamp(0, nx as isize - 1) as usize;
+                let ix1_all = (((ex1 + eps - bb[0]) * inv_cx).floor() as isize)
+                    .clamp(0, nx as isize - 1) as usize;
+                let iy0 = (((ey0 - eps - bb[1]) * inv_cy).floor() as isize)
+                    .clamp(0, ny as isize - 1) as usize;
+                let iy1 = (((ey1 + eps - bb[1]) * inv_cy).floor() as isize)
+                    .clamp(0, ny as isize - 1) as usize;
+                let dy = b[1] - a[1];
+                if (ix1_all - ix0_all + 1) * (iy1 - iy0 + 1) <= 8 || dy.abs() <= 1e-12 * max_dim {
+                    for iy in iy0..=iy1 {
+                        let row = iy * nx;
+                        for ix in ix0_all..=ix1_all {
+                            state[row + ix] = 2;
+                        }
+                    }
+                } else {
+                    let dx = b[0] - a[0];
+                    for iy in iy0..=iy1 {
+                        let ry0 = bb[1] + iy as f64 * cy - eps;
+                        let ry1 = bb[1] + (iy + 1) as f64 * cy + eps;
+                        let t0 = ((ry0 - a[1]) / dy).clamp(0.0, 1.0);
+                        let t1 = ((ry1 - a[1]) / dy).clamp(0.0, 1.0);
+                        let xa = a[0] + t0 * dx;
+                        let xb = a[0] + t1 * dx;
+                        let sx0 = xa.min(xb) - eps;
+                        let sx1 = xa.max(xb) + eps;
+                        let cx0 = (((sx0 - bb[0]) * inv_cx).floor() as isize)
+                            .clamp(ix0_all as isize, ix1_all as isize)
+                            as usize;
+                        let cx1 = (((sx1 - bb[0]) * inv_cx).floor() as isize)
+                            .clamp(ix0_all as isize, ix1_all as isize)
+                            as usize;
+                        let row = iy * nx;
+                        for ix in cx0..=cx1 {
+                            state[row + ix] = 2;
+                        }
+                    }
+                }
+            }
+        }
+
+        for iy in 0..ny {
+            let py = bb[1] + (iy as f64 + 0.5) * cy;
+            let row = iy * nx;
+            let mut ix = 0;
+            while ix < nx {
+                if state[row + ix] == 2 {
+                    ix += 1;
+                    continue;
+                }
+                let start = ix;
+                while ix < nx && state[row + ix] != 2 {
+                    ix += 1;
+                }
+                let px = bb[0] + (start as f64 + 0.5) * cx;
+                let w_num = winding_with_bbs([px, py], region, &ring_bbs);
+                let tag = match w_num {
+                    0 => 0u8,
+                    1 => 1u8,
+                    _ => 2u8,
+                };
+                if tag != 0 {
+                    for v in &mut state[row + start..row + ix] {
+                        *v = tag;
+                    }
+                }
+            }
+        }
+
+        Some(Self {
+            region,
+            ring_bbs,
+            bb,
+            inv_cx,
+            inv_cy,
+            nx,
+            ny,
+            state,
         })
-        .sum()
+    }
+
+    pub(crate) fn overlap_area(
+        &self,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        buf_a: &mut Vec<P2>,
+        buf_b: &mut Vec<P2>,
+    ) -> f64 {
+        if x1 <= self.bb[0] || x0 >= self.bb[2] || y1 <= self.bb[1] || y0 >= self.bb[3] {
+            return 0.0;
+        }
+        let inside_bb =
+            x0 >= self.bb[0] && x1 <= self.bb[2] && y0 >= self.bb[1] && y1 <= self.bb[3];
+        let cx0 = (((x0 - self.bb[0]) * self.inv_cx).floor() as isize)
+            .clamp(0, self.nx as isize - 1) as usize;
+        let cx1 = (((x1 - self.bb[0]) * self.inv_cx).floor() as isize)
+            .clamp(0, self.nx as isize - 1) as usize;
+        let cy0 = (((y0 - self.bb[1]) * self.inv_cy).floor() as isize)
+            .clamp(0, self.ny as isize - 1) as usize;
+        let cy1 = (((y1 - self.bb[1]) * self.inv_cy).floor() as isize)
+            .clamp(0, self.ny as isize - 1) as usize;
+
+        let mut all_zero = true;
+        let mut all_one = inside_bb;
+        'scan: for iy in cy0..=cy1 {
+            let row = iy * self.nx;
+            for ix in cx0..=cx1 {
+                match self.state[row + ix] {
+                    0 => {
+                        all_one = false;
+                        if !all_zero {
+                            break 'scan;
+                        }
+                    }
+                    1 => {
+                        all_zero = false;
+                        if !all_one {
+                            break 'scan;
+                        }
+                    }
+                    _ => {
+                        all_zero = false;
+                        all_one = false;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if all_zero {
+            return 0.0;
+        }
+        if all_one {
+            return (x1 - x0) * (y1 - y0);
+        }
+        box_overlap_area_with_bufs(self.region, &self.ring_bbs, x0, y0, x1, y1, buf_a, buf_b)
+    }
 }
 
 #[cfg(test)]
@@ -2537,6 +3154,37 @@ mod tests {
         let r = offset_open(&[[0.0, 0.0], [5.0, 0.0], [5.0, 5.0]], -1.0).unwrap();
         for (a, b) in r.iter().zip([[0.0, -1.0], [6.0, -1.0], [6.0, 5.0]]) {
             assert!(dist(*a, b) < 1e-12);
+        }
+    }
+
+    #[test]
+    fn section_index_matches_box_overlap_area_with_holes_and_subboxes() {
+        let outer = vec![
+            [0.0, 0.0],
+            [100.0, 10.0],
+            [120.0, 80.0],
+            [60.0, 110.0],
+            [-10.0, 70.0],
+        ];
+        let mut hole = rect(35.0, 35.0, 65.0, 65.0);
+        hole.reverse();
+        let region = vec![outer, hole];
+        let idx = SectionIndex::new(&region).unwrap();
+        let mut buf_a = Vec::new();
+        let mut buf_b = Vec::new();
+        for gy in -2..14 {
+            for gx in -2..14 {
+                let x0 = gx as f64 * 10.0;
+                let y0 = gy as f64 * 10.0;
+                for &sz in &[1.5, 10.0, 27.3] {
+                    let got = idx.overlap_area(x0, y0, x0 + sz, y0 + sz, &mut buf_a, &mut buf_b);
+                    let want = box_overlap_area(&region, x0, y0, x0 + sz, y0 + sz);
+                    assert!(
+                        (got - want).abs() <= 1e-9 * (sz * sz).max(1.0),
+                        "box ({x0},{y0},+{sz}): {got} vs {want}"
+                    );
+                }
+            }
         }
     }
 }

@@ -7,10 +7,8 @@
 //! segments. No vertex is added or removed, so regions that share a ring share its
 //! vertices and the triangles of neighbouring regions meet edge to edge.
 
-use std::collections::{HashMap, HashSet};
-
 use crate::geom2d::{P2, Ring, bbox_contains, cross, signed_area, sub};
-use crate::util::assign_holes_to_outers;
+use crate::util::{FastBuildHasher, FastMap, assign_holes_to_outers};
 
 #[derive(Clone, Copy, Debug)]
 struct Node {
@@ -156,16 +154,17 @@ impl List {
             return false;
         }
         let (na, nb, nc) = (self.n[a], self.n[b], self.n[c]);
-        let bb = [
-            na.p[0].min(nb.p[0]).min(nc.p[0]),
-            na.p[1].min(nb.p[1]).min(nc.p[1]),
-            na.p[0].max(nb.p[0]).max(nc.p[0]),
-            na.p[1].max(nb.p[1]).max(nc.p[1]),
-        ];
+        let min_x = na.p[0].min(nb.p[0]).min(nc.p[0]);
+        let min_y = na.p[1].min(nb.p[1]).min(nc.p[1]);
+        let max_x = na.p[0].max(nb.p[0]).max(nc.p[0]);
+        let max_y = na.p[1].max(nb.p[1]).max(nc.p[1]);
         let mut p = nc.next;
         while p != a {
             let np = self.n[p];
-            if bbox_contains(&bb, np.p)
+            if np.p[0] >= min_x
+                && np.p[0] <= max_x
+                && np.p[1] >= min_y
+                && np.p[1] <= max_y
                 && !(equals(&np, &na) || equals(&np, &nb) || equals(&np, &nc))
                 && point_in_triangle(na.p, nb.p, nc.p, np.p)
                 && self.a(np.prev, p, np.next) >= 0.0
@@ -209,16 +208,26 @@ impl List {
     }
 
     fn intersects_polygon(&self, a: usize, b: usize) -> bool {
-        let (ia, ib) = (self.n[a].i, self.n[b].i);
+        let (na, nb) = (&self.n[a], &self.n[b]);
+        let (ia, ib) = (na.i, nb.i);
+        let min_x = na.p[0].min(nb.p[0]);
+        let max_x = na.p[0].max(nb.p[0]);
+        let min_y = na.p[1].min(nb.p[1]);
+        let max_y = na.p[1].max(nb.p[1]);
         let mut p = a;
         loop {
             let nx = self.n[p].next;
-            let (ip, inx) = (self.n[p].i, self.n[nx].i);
+            let (np, nn) = (&self.n[p], &self.n[nx]);
+            let (ip, inx) = (np.i, nn.i);
             if ip != ia
                 && inx != ia
                 && ip != ib
                 && inx != ib
-                && intersects(&self.n[p], &self.n[nx], &self.n[a], &self.n[b])
+                && np.p[0].max(nn.p[0]) >= min_x
+                && np.p[0].min(nn.p[0]) <= max_x
+                && np.p[1].max(nn.p[1]) >= min_y
+                && np.p[1].min(nn.p[1]) <= max_y
+                && intersects(np, nn, na, nb)
             {
                 return true;
             }
@@ -454,8 +463,8 @@ fn earcut_polygon(
     }
 }
 
-fn edge_owners(tris: &[[usize; 3]]) -> HashMap<(usize, usize), usize> {
-    let mut owner = HashMap::with_capacity(3 * tris.len());
+fn edge_owners(tris: &[[usize; 3]]) -> FastMap<(usize, usize), usize> {
+    let mut owner = FastMap::with_capacity_and_hasher(3 * tris.len(), FastBuildHasher);
     for (t, tr) in tris.iter().enumerate() {
         for k in 0..3 {
             owner.insert((tr[k], tr[(k + 1) % 3]), t);
@@ -539,38 +548,83 @@ fn incircle(a: P2, b: P2, c: P2, d: P2) -> (f64, f64) {
 }
 
 /// Lawson flips of every non-constraint edge until all are locally Delaunay.
-fn delaunay_flips(pts: &[P2], tris: &mut [[usize; 3]], constraints: &HashSet<(usize, usize)>) {
-    let mut owner = edge_owners(tris);
-    let key = |a: usize, b: usize| (a.min(b), a.max(b));
-    let mut stack: Vec<(usize, usize)> = Vec::new();
-    for tr in tris.iter() {
-        for k in 0..3 {
-            let (a, b) = (tr[k], tr[(k + 1) % 3]);
-            if a < b && !constraints.contains(&(a, b)) {
-                stack.push((a, b));
-            }
+fn delaunay_flips(pts: &[P2], tris: &mut [[usize; 3]], ranges: &[(usize, usize)]) {
+    let nt = tris.len();
+    if nt <= 1 {
+        return;
+    }
+    let mut ring_next = vec![usize::MAX; pts.len()];
+    for &(s, e) in ranges {
+        for i in s..e {
+            ring_next[i] = if i + 1 == e { s } else { i + 1 };
         }
     }
-    stack.sort_unstable();
-    let budget = 64 * tris.len() * tris.len().max(1) + 64;
+    let is_constrained = |u: usize, v: usize| ring_next[u] == v || ring_next[v] == u;
+
+    let mut adj = vec![[u32::MAX; 3]; nt];
+    let mut opp = vec![[0u8; 3]; nt];
+    let mut constrained = vec![0u8; 3 * nt];
+
+    let mut half_edges: Vec<(u32, u32, u32, u8, bool)> = Vec::with_capacity(3 * nt);
+    let mut stack: Vec<(usize, usize, u32, u8)> = Vec::with_capacity(3 * nt);
+    for (t, tr) in tris.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (tr[k], tr[(k + 1) % 3]);
+            if is_constrained(a, b) {
+                constrained[3 * t + k] = 1;
+            } else if a < b {
+                stack.push((a, b, t as u32, k as u8));
+            }
+            let (u, v, fwd) = if a < b {
+                (a as u32, b as u32, true)
+            } else {
+                (b as u32, a as u32, false)
+            };
+            half_edges.push((u, v, t as u32, k as u8, fwd));
+        }
+    }
+    half_edges.sort_unstable_by_key(|&(u, v, _, _, _)| (u, v));
+    let mut idx = 0;
+    while idx < half_edges.len() {
+        let (u, v, t1, k1, fwd1) = half_edges[idx];
+        if idx + 1 < half_edges.len() {
+            let (u2, v2, t2, k2, fwd2) = half_edges[idx + 1];
+            if u == u2 && v == v2 && fwd1 != fwd2 {
+                adj[t1 as usize][k1 as usize] = t2;
+                opp[t1 as usize][k1 as usize] = k2;
+                adj[t2 as usize][k2 as usize] = t1;
+                opp[t2 as usize][k2 as usize] = k1;
+                idx += 2;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+
+    stack.sort_unstable_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)));
+    let budget = 64 * nt * nt.max(1) + 64;
     let mut flips = 0usize;
-    while let Some((a, b)) = stack.pop() {
-        if constraints.contains(&key(a, b)) {
+    while let Some((ea, eb, t_raw, k_raw)) = stack.pop() {
+        let t = t_raw as usize;
+        let k = k_raw as usize;
+        if tris[t][k] != ea || tris[t][(k + 1) % 3] != eb {
             continue;
         }
-        let (Some(&t1), Some(&t2)) = (owner.get(&(a, b)), owner.get(&(b, a))) else {
+        if constrained[3 * t + k] != 0 {
             continue;
+        }
+        let nb = adj[t][k];
+        if nb == u32::MAX {
+            continue;
+        }
+        let nb_k = opp[t][k] as usize;
+        let (a, b, t1, k1, t2, k2) = if ea < eb {
+            (ea, eb, t, k, nb as usize, nb_k)
+        } else {
+            (eb, ea, nb as usize, nb_k, t, k)
         };
-        let c = tris[t1]
-            .iter()
-            .copied()
-            .find(|&v| v != a && v != b)
-            .unwrap();
-        let d = tris[t2]
-            .iter()
-            .copied()
-            .find(|&v| v != a && v != b)
-            .unwrap();
+        let c = tris[t1][(k1 + 2) % 3];
+        let d = tris[t2][(k2 + 2) % 3];
         let (pa, pb, pc, pd) = (pts[a], pts[b], pts[c], pts[d]);
         // Strictly convex quad a, d, b, c: a and b on opposite sides of c d.
         let sa = cross(sub(pd, pc), sub(pa, pc));
@@ -586,26 +640,59 @@ fn delaunay_flips(pts: &[P2], tris: &mut [[usize; 3]], constraints: &HashSet<(us
         if flips > budget {
             return;
         }
-        for (t, tr) in [(t1, tris[t1]), (t2, tris[t2])] {
-            for k in 0..3 {
-                if owner.get(&(tr[k], tr[(k + 1) % 3])) == Some(&t) {
-                    owner.remove(&(tr[k], tr[(k + 1) % 3]));
-                }
-            }
-        }
+        let k_bc = (k1 + 1) % 3;
+        let k_ca = (k1 + 2) % 3;
+        let k_ad = (k2 + 1) % 3;
+        let k_db = (k2 + 2) % 3;
+
+        let (n_bc, o_bc, c_bc) = (adj[t1][k_bc], opp[t1][k_bc], constrained[3 * t1 + k_bc]);
+        let (n_ca, o_ca, c_ca) = (adj[t1][k_ca], opp[t1][k_ca], constrained[3 * t1 + k_ca]);
+        let (n_ad, o_ad, c_ad) = (adj[t2][k_ad], opp[t2][k_ad], constrained[3 * t2 + k_ad]);
+        let (n_db, o_db, c_db) = (adj[t2][k_db], opp[t2][k_db], constrained[3 * t2 + k_db]);
+
         tris[t1] = [a, d, c];
         tris[t2] = [d, b, c];
-        for t in [t1, t2] {
-            let tr = tris[t];
-            for k in 0..3 {
-                owner.insert((tr[k], tr[(k + 1) % 3]), t);
-            }
+
+        adj[t1] = [n_ad, t2 as u32, n_ca];
+        opp[t1] = [o_ad, 2, o_ca];
+        constrained[3 * t1] = c_ad;
+        constrained[3 * t1 + 1] = 0;
+        constrained[3 * t1 + 2] = c_ca;
+
+        adj[t2] = [n_db, n_bc, t1 as u32];
+        opp[t2] = [o_db, o_bc, 1];
+        constrained[3 * t2] = c_db;
+        constrained[3 * t2 + 1] = c_bc;
+        constrained[3 * t2 + 2] = 0;
+
+        if n_ad != u32::MAX {
+            adj[n_ad as usize][o_ad as usize] = t1 as u32;
+            opp[n_ad as usize][o_ad as usize] = 0;
         }
-        for (u, v) in [(a, d), (d, b), (b, c), (c, a)] {
-            let e = key(u, v);
-            if !constraints.contains(&e) {
-                stack.push(e);
-            }
+        if n_ca != u32::MAX {
+            adj[n_ca as usize][o_ca as usize] = t1 as u32;
+            opp[n_ca as usize][o_ca as usize] = 2;
+        }
+        if n_db != u32::MAX {
+            adj[n_db as usize][o_db as usize] = t2 as u32;
+            opp[n_db as usize][o_db as usize] = 0;
+        }
+        if n_bc != u32::MAX {
+            adj[n_bc as usize][o_bc as usize] = t2 as u32;
+            opp[n_bc as usize][o_bc as usize] = 1;
+        }
+
+        if c_ad == 0 && n_ad != u32::MAX {
+            stack.push((a, d, t1 as u32, 0));
+        }
+        if c_db == 0 && n_db != u32::MAX {
+            stack.push((d, b, t2 as u32, 0));
+        }
+        if c_bc == 0 && n_bc != u32::MAX {
+            stack.push((b, c, t2 as u32, 1));
+        }
+        if c_ca == 0 && n_ca != u32::MAX {
+            stack.push((c, a, t1 as u32, 2));
         }
     }
 }
@@ -686,14 +773,7 @@ pub fn triangulate(rings: &[(Vec<u32>, Vec<P2>)]) -> Result<Vec<[u32; 3]>, Strin
                 ranges.len() - 1
             ));
         }
-        let mut constraints = HashSet::new();
-        for &(s, e) in &ranges {
-            for i in s..e {
-                let j = if i + 1 == e { s } else { i + 1 };
-                constraints.insert((i.min(j), i.max(j)));
-            }
-        }
-        delaunay_flips(&pts, &mut tris, &constraints);
+        delaunay_flips(&pts, &mut tris, &ranges);
         if tris.iter().any(|t| folded(&pts, t)) {
             return Err(format!("edge flips folded a triangle of outer ring {o}"));
         }
