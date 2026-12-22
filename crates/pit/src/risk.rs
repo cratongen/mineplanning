@@ -2,26 +2,554 @@
 //! probabilities, probability shells, the spread and downside risk of block-set totals over
 //! realisations, and the frontier of pits that trade expected value against downside risk.
 
+use std::collections::HashMap;
+
 use mineplanning_core::{
-    BlockGrid, BlockValuation, Column, EconomicModel, MemoryBudget, MineplanningError, NeumaierSum,
-    ScenarioAttributes, Table, check_probabilities, evaluate_expected_economics,
-    evaluate_realisation_economics, from_json_str, to_json_string,
+    BlockGrid, BlockValuation, Column, DestinationKind, EconomicModel, Layout, MemoryBudget,
+    MineplanningError, NeumaierSum, ScenarioAttributes, Table, check_density, check_probabilities,
+    from_json_str, is_air_density, to_json_string,
 };
 use mineplanning_solver::{
-    PrecedenceGraph, PseudoflowWorkspace, SelectionRule, SolveRecord, solve_max_closure,
+    PrecedenceGraph, PseudoflowWorkspace, SelectionRule, SolveRecord,
+    pseudoflow::{run_workspace, scaled_tie_threshold},
+    solve_max_closure,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::upit::{
-    PitResult, check_nodes, pit_result_from_valuation, pit_summary_columns, solve_closure_step,
+    InducedSubgraph, PitResult, check_nodes, induce_subgraph, pit_result_from_valuation,
+    pit_summary_columns, solve_closure_step, solve_closure_step_with_threshold,
 };
 
 /// Probabilities sum to 1 within this tolerance (as in `evaluate_expected_economics`), so
 /// thresholds on summed probabilities use it too.
 const PROBABILITY_TOL: f64 = 1e-9;
 
+/// Destination routing tie threshold, matching `mineplanning_core::economics`.
+const ROUTE_TIE_EPS: f64 = 1e-12;
+
+/// Tile width in blocks for L1/L2-friendly block-major scenario passes.
+const BLOCK_TILE: usize = 512;
+
+/// Tile width in f64 elements (16 KB) for L1-resident parallel AVX2+FMA GEMV.
+const GEMV_TILE: usize = 2048;
+
 /// Lower-tail share of the probability behind the CVaR when the caller gives none.
 pub const DEFAULT_TAIL: f64 = 0.1;
+
+#[derive(Clone, Copy)]
+struct EvalDest {
+    index: usize,
+    kind: DestinationKind,
+    unit_cost: f64,
+    mining: f64,
+    depth: f64,
+    z_ref: f64,
+    scale_rec_net: f64,
+    rev_coeff: f64,
+    recovery: f64,
+    scale: f64,
+    grade_slot: Option<usize>,
+    revenue_slot: Option<usize>,
+    cost_slot: Option<usize>,
+}
+
+struct EvalAttr {
+    name: String,
+    signed: bool,
+}
+
+impl EvalAttr {
+    #[inline]
+    fn check(&self, value: f64, i: usize) -> Result<(), MineplanningError> {
+        if value.is_finite() && (self.signed || value >= 0.0) {
+            return Ok(());
+        }
+        let floor = if self.signed { "" } else { " and >= 0" };
+        Err(MineplanningError::InvalidInput(format!(
+            "attribute {} at block {i} must be finite{floor} on a rock block",
+            self.name
+        )))
+    }
+}
+
+struct ScenarioEvalPlan<'a> {
+    rho_stride: usize,
+    lambda: f64,
+    eval_dests: Vec<EvalDest>,
+    attributes: Vec<EvalAttr>,
+    grade_cols: Vec<(&'a [f64], usize)>,
+    any_depth_cost: bool,
+    has_value_attrs: bool,
+}
+
+#[inline]
+fn scenario_at(stride: usize, i: usize, k: usize) -> usize {
+    if stride == 0 { i } else { i * stride + k }
+}
+
+fn scenario_stride(len: usize, n: usize, s: usize, what: &str) -> Result<usize, MineplanningError> {
+    if len == n {
+        Ok(0)
+    } else if len == n * s {
+        Ok(s)
+    } else {
+        Err(MineplanningError::InvalidInput(format!(
+            "{what} has {len} values; pass N = {n} or N * S = {} block-major values",
+            n * s
+        )))
+    }
+}
+
+impl<'a> ScenarioEvalPlan<'a> {
+    fn build(
+        grid: &BlockGrid,
+        econ: &EconomicModel,
+        attrs: &ScenarioAttributes<'a>,
+        revenue_factor: f64,
+    ) -> Result<Self, MineplanningError> {
+        if !(revenue_factor.is_finite() && revenue_factor > 0.0) {
+            return Err(MineplanningError::InvalidInput(
+                "revenue_factor must be finite and > 0".into(),
+            ));
+        }
+        grid.check_level_benches("depth costs")?;
+        let (n, s) = (grid.n_blocks(), attrs.n_scenarios);
+        let rho_stride = scenario_stride(attrs.density.len(), n, s, "density")?;
+        let default_z = grid.top_centroid_z();
+        let mut attributes: Vec<EvalAttr> = Vec::new();
+        let mut slot_of = |name: &String, signed: bool| -> Result<usize, MineplanningError> {
+            if !attrs.grades.contains_key(name.as_str()) {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "attribute {name} is not on the block model"
+                )));
+            }
+            if let Some(slot) = attributes.iter().position(|a| &a.name == name) {
+                attributes[slot].signed &= signed;
+                return Ok(slot);
+            }
+            attributes.push(EvalAttr {
+                name: name.clone(),
+                signed,
+            });
+            Ok(attributes.len() - 1)
+        };
+
+        let mut eval_dests = Vec::with_capacity(econ.destinations().len());
+        for (index, dest) in econ.destinations().iter().enumerate() {
+            let grade_slot = match dest.kind {
+                DestinationKind::Waste => None,
+                DestinationKind::Process => {
+                    let name = dest.grade_attr.as_ref().ok_or_else(|| {
+                        MineplanningError::InvalidInput(format!(
+                            "process destination {} needs grade_attr",
+                            dest.name
+                        ))
+                    })?;
+                    Some(slot_of(name, false)?)
+                }
+            };
+            let revenue_slot = match &dest.revenue_per_t_attr {
+                Some(name) => Some(slot_of(name, false)?),
+                None => None,
+            };
+            let cost_slot = match &dest.cost_per_t_attr {
+                Some(name) => Some(slot_of(name, true)?),
+                None => None,
+            };
+            let scale_rec_net = dest.grade_scale * dest.recovery * (dest.price - dest.selling_cost);
+            eval_dests.push(EvalDest {
+                index,
+                kind: dest.kind,
+                unit_cost: dest.mining_cost_per_t + dest.processing_cost_per_t,
+                mining: dest.mining_cost_per_t,
+                depth: dest.depth_cost_per_t_m,
+                z_ref: dest.reference_z.unwrap_or(default_z),
+                scale_rec_net,
+                rev_coeff: revenue_factor * scale_rec_net,
+                recovery: dest.recovery,
+                scale: dest.grade_scale,
+                grade_slot,
+                revenue_slot,
+                cost_slot,
+            });
+        }
+        eval_dests.sort_by(|a, b| {
+            let rank = |k: DestinationKind| match k {
+                DestinationKind::Waste => 0,
+                DestinationKind::Process => 1,
+            };
+            rank(a.kind)
+                .cmp(&rank(b.kind))
+                .then(a.unit_cost.total_cmp(&b.unit_cost))
+                .then(a.index.cmp(&b.index))
+        });
+
+        let mut grade_cols = Vec::with_capacity(attributes.len());
+        for EvalAttr { name, .. } in &attributes {
+            let col = attrs
+                .grades
+                .get(name.as_str())
+                .expect("attribute checked above")
+                .as_slice();
+            grade_cols.push((
+                col,
+                scenario_stride(col.len(), n, s, &format!("grade {name}"))?,
+            ));
+        }
+        let any_depth_cost = eval_dests.iter().any(|d| d.depth != 0.0);
+        let has_value_attrs = eval_dests
+            .iter()
+            .any(|d| d.revenue_slot.is_some() || d.cost_slot.is_some());
+        Ok(Self {
+            rho_stride,
+            lambda: revenue_factor,
+            eval_dests,
+            attributes,
+            grade_cols,
+            any_depth_cost,
+            has_value_attrs,
+        })
+    }
+}
+
+#[inline]
+fn route_fast(
+    tonnes: f64,
+    attribute: impl Fn(usize) -> f64,
+    dests: &[EvalDest],
+) -> (f64, i32, f64, f64, f64) {
+    let mut best_f = f64::NEG_INFINITY;
+    let mut best_pos = 0usize;
+    let mut best_grade = 0.0;
+    let mut has_best = false;
+    for (pos, dest) in dests.iter().enumerate() {
+        let (f, grade) = match dest.kind {
+            DestinationKind::Waste => (tonnes * (-dest.mining), 0.0),
+            DestinationKind::Process => {
+                let grade = attribute(dest.grade_slot.expect("process dest has grade"));
+                (tonnes * (grade * dest.rev_coeff - dest.unit_cost), grade)
+            }
+        };
+        let replace = !has_best || f > best_f + ROUTE_TIE_EPS * 1.0_f64.max(best_f.abs());
+        if replace {
+            best_f = f;
+            best_pos = pos;
+            best_grade = grade;
+            has_best = true;
+        }
+    }
+    let dest = &dests[best_pos];
+    if dest.kind == DestinationKind::Process {
+        let contained = (tonnes * best_grade) * dest.scale;
+        (
+            best_f,
+            dest.index as i32,
+            tonnes,
+            contained,
+            dest.recovery * contained,
+        )
+    } else {
+        (best_f, dest.index as i32, 0.0, 0.0, 0.0)
+    }
+}
+
+#[inline]
+fn route_general_depth(
+    tonnes: f64,
+    attribute: impl Fn(usize) -> f64,
+    dests: &[EvalDest],
+    lambda: f64,
+    depth_adj: &[f64],
+) -> (f64, i32, f64, f64, f64) {
+    let mut best_f = f64::NEG_INFINITY;
+    let mut best_pos = 0usize;
+    let mut best_grade = 0.0;
+    let mut has_best = false;
+    let use_depth = !depth_adj.is_empty();
+    for (pos, dest) in dests.iter().enumerate() {
+        let d_adj = if use_depth { depth_adj[pos] } else { 0.0 };
+        let cost_extra = dest.cost_slot.map_or(0.0, &attribute);
+        let (f, grade) = match dest.kind {
+            DestinationKind::Waste => {
+                let mining = dest.mining + d_adj + cost_extra;
+                (-tonnes * mining, 0.0)
+            }
+            DestinationKind::Process => {
+                let grade = attribute(dest.grade_slot.expect("process dest has grade"));
+                let rev_extra = dest.revenue_slot.map_or(0.0, &attribute);
+                let revenue = tonnes * (grade * dest.scale_rec_net) + tonnes * rev_extra;
+                let cost = tonnes * (dest.unit_cost + d_adj + cost_extra);
+                (lambda * revenue - cost, grade)
+            }
+        };
+        let replace = !has_best || f > best_f + ROUTE_TIE_EPS * 1.0_f64.max(best_f.abs());
+        if replace {
+            best_f = f;
+            best_pos = pos;
+            best_grade = grade;
+            has_best = true;
+        }
+    }
+    let dest = &dests[best_pos];
+    if dest.kind == DestinationKind::Process {
+        let contained = (tonnes * best_grade) * dest.scale;
+        (
+            best_f,
+            dest.index as i32,
+            tonnes,
+            contained,
+            dest.recovery * contained,
+        )
+    } else {
+        (best_f, dest.index as i32, 0.0, 0.0, 0.0)
+    }
+}
+
+#[inline]
+fn min_key_err<K: Ord>(
+    a: Option<(K, MineplanningError)>,
+    b: Option<(K, MineplanningError)>,
+) -> Option<(K, MineplanningError)> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(ea), Some(eb)) => Some(if ea.0 <= eb.0 { ea } else { eb }),
+    }
+}
+
+fn tag_realisation_error(k: usize, err: MineplanningError) -> MineplanningError {
+    match err {
+        MineplanningError::InvalidInput(msg) => {
+            MineplanningError::InvalidInput(format!("realisation {k}: {msg}"))
+        }
+        other => other,
+    }
+}
+
+/// Band contraction `[X_min, X_max]` such that every closure with elementwise weights in
+/// `[w_min, w_max]` (and tie threshold `<= eps_hi`) satisfies `X_min <= X <= X_max`.
+struct BandContraction {
+    x_min: Vec<bool>,
+    band: InducedSubgraph,
+}
+
+fn build_band_contraction(
+    graph: &PrecedenceGraph,
+    w_min: &[f64],
+    w_max: &[f64],
+    eps_hi: f64,
+    rule: SelectionRule,
+) -> Result<BandContraction, MineplanningError> {
+    let n = graph.n_nodes() as usize;
+    graph.check_covers(|i| w_max[i] > 0.0)?;
+    let out_off = graph.out_offsets();
+    let in_off = graph.in_offsets();
+    let node_guard = |i: usize| -> f64 {
+        let deg = (out_off[i + 1] - out_off[i]) + (in_off[i + 1] - in_off[i]);
+        eps_hi * (3.0 + f64::from(deg))
+    };
+
+    // Solve inclusive upper bound X_max with positive degree guard on covered blocks.
+    let w_max_guard: Vec<f64> = (0..n)
+        .map(|i| {
+            if graph.covers(i as u32) {
+                w_max[i] + node_guard(i)
+            } else {
+                w_max[i]
+            }
+        })
+        .collect();
+    let mut ws_max = PseudoflowWorkspace::with_tie_threshold(graph, &w_max_guard, eps_hi)?;
+    run_workspace(graph, &mut ws_max, rule, false)?;
+    let x_max = ws_max.closure_mask(graph);
+
+    let sub_max = induce_subgraph(graph, &x_max, None)?;
+    if sub_max.nodes.is_empty() {
+        return Ok(BandContraction {
+            x_min: vec![false; n],
+            band: sub_max,
+        });
+    }
+
+    // Solve strict lower bound X_min inside G[X_max] with negative degree guard.
+    let w_min_sub: Vec<f64> = sub_max
+        .nodes
+        .iter()
+        .map(|&orig| w_min[orig as usize] - node_guard(orig as usize))
+        .collect();
+    let mut ws_min = PseudoflowWorkspace::with_tie_threshold(&sub_max.graph, &w_min_sub, eps_hi)?;
+    run_workspace(&sub_max.graph, &mut ws_min, rule, false)?;
+    let sub_x_min = ws_min.closure_mask(&sub_max.graph);
+
+    let mut x_min = vec![false; n];
+    let mut keep_band = vec![false; sub_max.nodes.len()];
+    for (u, &in_min) in sub_x_min.iter().enumerate() {
+        if in_min {
+            x_min[sub_max.nodes[u] as usize] = true;
+        } else {
+            keep_band[u] = true;
+        }
+    }
+    let band = induce_subgraph(&sub_max.graph, &keep_band, Some(&sub_max.nodes))?;
+    Ok(BandContraction { x_min, band })
+}
+
+#[inline]
+fn use_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Scalar FMA GEMV tile: `out[j] = sum_k weights[k] * cols[k][base + j]`.
+fn gemv_tile_scalar(weights: &[f64], cols: &[Vec<f64>], base: usize, out: &mut [f64]) {
+    out.fill(0.0);
+    let len = out.len();
+    for (&wk, col) in weights.iter().zip(cols) {
+        if wk == 0.0 {
+            continue;
+        }
+        let src = &col[base..base + len];
+        for j in 0..len {
+            out[j] = wk.mul_add(src[j], out[j]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemv_tile_avx2_fma(weights: &[f64], cols: &[Vec<f64>], base: usize, out: &mut [f64]) {
+    use std::arch::x86_64::{_mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_storeu_pd};
+
+    out.fill(0.0);
+    let len = out.len();
+    if len == 0 {
+        return;
+    }
+    let out_ptr = out.as_mut_ptr();
+    let s = weights.len();
+    let mut k = 0usize;
+
+    // Unroll 4 scenarios per pass to cut L1 load/store traffic on `out` by 4x.
+    while k + 4 <= s {
+        let (w0, w1, w2, w3) = (weights[k], weights[k + 1], weights[k + 2], weights[k + 3]);
+        if w0 == 0.0 && w1 == 0.0 && w2 == 0.0 && w3 == 0.0 {
+            k += 4;
+            continue;
+        }
+        // SAFETY: `base + len <= col.len()` is guaranteed by caller; pointer offsets stay in bounds.
+        let (c0, c1, c2, c3) = unsafe {
+            (
+                cols[k].as_ptr().add(base),
+                cols[k + 1].as_ptr().add(base),
+                cols[k + 2].as_ptr().add(base),
+                cols[k + 3].as_ptr().add(base),
+            )
+        };
+        let (vw0, vw1, vw2, vw3) = (
+            _mm256_set1_pd(w0),
+            _mm256_set1_pd(w1),
+            _mm256_set1_pd(w2),
+            _mm256_set1_pd(w3),
+        );
+        let mut j = 0usize;
+        while j + 8 <= len {
+            unsafe {
+                let mut a0 = _mm256_loadu_pd(out_ptr.add(j));
+                let mut a1 = _mm256_loadu_pd(out_ptr.add(j + 4));
+                a0 = _mm256_fmadd_pd(vw0, _mm256_loadu_pd(c0.add(j)), a0);
+                a1 = _mm256_fmadd_pd(vw0, _mm256_loadu_pd(c0.add(j + 4)), a1);
+                a0 = _mm256_fmadd_pd(vw1, _mm256_loadu_pd(c1.add(j)), a0);
+                a1 = _mm256_fmadd_pd(vw1, _mm256_loadu_pd(c1.add(j + 4)), a1);
+                a0 = _mm256_fmadd_pd(vw2, _mm256_loadu_pd(c2.add(j)), a0);
+                a1 = _mm256_fmadd_pd(vw2, _mm256_loadu_pd(c2.add(j + 4)), a1);
+                a0 = _mm256_fmadd_pd(vw3, _mm256_loadu_pd(c3.add(j)), a0);
+                a1 = _mm256_fmadd_pd(vw3, _mm256_loadu_pd(c3.add(j + 4)), a1);
+                _mm256_storeu_pd(out_ptr.add(j), a0);
+                _mm256_storeu_pd(out_ptr.add(j + 4), a1);
+            }
+            j += 8;
+        }
+        while j + 4 <= len {
+            unsafe {
+                let mut a0 = _mm256_loadu_pd(out_ptr.add(j));
+                a0 = _mm256_fmadd_pd(vw0, _mm256_loadu_pd(c0.add(j)), a0);
+                a0 = _mm256_fmadd_pd(vw1, _mm256_loadu_pd(c1.add(j)), a0);
+                a0 = _mm256_fmadd_pd(vw2, _mm256_loadu_pd(c2.add(j)), a0);
+                a0 = _mm256_fmadd_pd(vw3, _mm256_loadu_pd(c3.add(j)), a0);
+                _mm256_storeu_pd(out_ptr.add(j), a0);
+            }
+            j += 4;
+        }
+        while j < len {
+            let mut acc = out[j];
+            acc = w0.mul_add(cols[k][base + j], acc);
+            acc = w1.mul_add(cols[k + 1][base + j], acc);
+            acc = w2.mul_add(cols[k + 2][base + j], acc);
+            acc = w3.mul_add(cols[k + 3][base + j], acc);
+            out[j] = acc;
+            j += 1;
+        }
+        k += 4;
+    }
+
+    while k < s {
+        let wk = weights[k];
+        if wk != 0.0 {
+            let ck = unsafe { cols[k].as_ptr().add(base) };
+            let vwk = _mm256_set1_pd(wk);
+            let mut j = 0usize;
+            while j + 4 <= len {
+                unsafe {
+                    let a = _mm256_loadu_pd(out_ptr.add(j));
+                    let v = _mm256_loadu_pd(ck.add(j));
+                    _mm256_storeu_pd(out_ptr.add(j), _mm256_fmadd_pd(vwk, v, a));
+                }
+                j += 4;
+            }
+            while j < len {
+                out[j] = wk.mul_add(cols[k][base + j], out[j]);
+                j += 1;
+            }
+        }
+        k += 1;
+    }
+}
+
+/// Tiled parallel weighted column sum `out[i] = sum_k weights[k] * cols[k][i]` using AVX2+FMA
+/// when available, with exact scalar FMA fallback.
+fn gemv_weighted_sum(weights: &[f64], cols: &[Vec<f64>], out: &mut [f64]) {
+    let avx2 = use_avx2_fma();
+    let run_tile = |tile_idx: usize, tile_out: &mut [f64]| {
+        let base = tile_idx * GEMV_TILE;
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // SAFETY: runtime AVX2 + FMA feature detection succeeded.
+            unsafe {
+                gemv_tile_avx2_fma(weights, cols, base, tile_out);
+            }
+            return;
+        }
+        let _ = avx2;
+        gemv_tile_scalar(weights, cols, base, tile_out);
+    };
+
+    if out.len() >= GEMV_TILE * 2 {
+        out.par_chunks_mut(GEMV_TILE)
+            .enumerate()
+            .for_each(|(tile_idx, tile_out)| run_tile(tile_idx, tile_out));
+    } else {
+        for (tile_idx, tile_out) in out.chunks_mut(GEMV_TILE).enumerate() {
+            run_tile(tile_idx, tile_out);
+        }
+    }
+}
 
 /// One ultimate pit per realisation and the mining probability of each block.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -118,26 +646,413 @@ pub fn solve_realisation_pits(
     rule: SelectionRule,
 ) -> Result<RealisationPits, MineplanningError> {
     check_nodes(grid, graph)?;
-    let probabilities = attrs.validate_probabilities(grid.n_blocks())?;
-    let mut mining_probability = vec![0.0; grid.n_blocks()];
-    let mut pits = Vec::with_capacity(attrs.n_scenarios);
-    for (k, &p) in probabilities.iter().enumerate() {
-        let val = realisation_valuation(grid, econ, attrs, k, revenue_factor)?;
-        let (mask, _, record) = solve_max_closure(graph, &val.value, rule)?;
-        // Plain sums in realisation order: a block mined in a superset of realisations
-        // never gets a smaller float sum, which keeps every probability shell closed.
-        for (m, &mined) in mining_probability.iter_mut().zip(&mask) {
-            if mined {
-                *m += p;
+    let n = grid.n_blocks();
+    let probabilities = attrs.validate_probabilities(n)?;
+    let s = probabilities.len();
+    let plan = ScenarioEvalPlan::build(grid, econ, attrs, revenue_factor)?;
+    let volume = grid.cell_volume();
+    let is_regular = grid.layout == Layout::Regular;
+    let slice_len = (grid.nx() as usize) * (grid.ny() as usize);
+    let fast_no_depth = !plan.any_depth_cost && !plan.has_value_attrs;
+    let n_dest = econ.destinations().len();
+
+    // Compute all S realisations' block values + destination_idx + per-block [w_min, w_max]
+    // in ONE parallel block-major pass (zero strided cache misses).
+    let mut val_values: Vec<Vec<f64>> = (0..s).map(|_| vec![0.0; n]).collect();
+    let mut dest_idxs: Vec<Vec<i32>> = (0..s).map(|_| vec![-1i32; n]).collect();
+    let mut w_min = vec![0.0_f64; n];
+    let mut w_max = vec![0.0_f64; n];
+
+    let n_chunks = n.div_ceil(BLOCK_TILE);
+    let mut val_chunks: Vec<Vec<&mut [f64]>> =
+        (0..n_chunks).map(|_| Vec::with_capacity(s)).collect();
+    let mut dest_chunks: Vec<Vec<&mut [i32]>> =
+        (0..n_chunks).map(|_| Vec::with_capacity(s)).collect();
+    for row in &mut val_values {
+        for (c, sl) in row.chunks_mut(BLOCK_TILE).enumerate() {
+            val_chunks[c].push(sl);
+        }
+    }
+    for row in &mut dest_idxs {
+        for (c, sl) in row.chunks_mut(BLOCK_TILE).enumerate() {
+            dest_chunks[c].push(sl);
+        }
+    }
+
+    let first_err = val_chunks
+        .into_par_iter()
+        .zip(dest_chunks.into_par_iter())
+        .zip(w_min.par_chunks_mut(BLOCK_TILE))
+        .zip(w_max.par_chunks_mut(BLOCK_TILE))
+        .enumerate()
+        .map(
+            |(chunk, (((mut v_cols, mut d_cols), min_c), max_c))| -> Option<((usize, usize), MineplanningError)> {
+                let base = chunk * BLOCK_TILE;
+                let len = min_c.len();
+                let mut err: Option<((usize, usize), MineplanningError)> = None;
+                let mut record_err = |k: usize, i: usize, e: MineplanningError| {
+                    let cand = (k, i);
+                    if err.as_ref().is_none_or(|(prev, _)| cand < *prev) {
+                        err = Some((cand, tag_realisation_error(k, e)));
+                    }
+                };
+                let mut depth_adj = if plan.any_depth_cost {
+                    vec![0.0_f64; n_dest]
+                } else {
+                    Vec::new()
+                };
+                let mut iz = if plan.any_depth_cost && is_regular {
+                    (base / slice_len) as u32
+                } else {
+                    0
+                };
+                let mut rem = if plan.any_depth_cost && is_regular {
+                    slice_len - (base % slice_len)
+                } else {
+                    0
+                };
+                let mut z = if plan.any_depth_cost && is_regular {
+                    grid.centroid_z(iz)
+                } else {
+                    0.0
+                };
+
+                for j in 0..len {
+                    let i = base + j;
+                    let cur_z = if !plan.any_depth_cost {
+                        0.0
+                    } else if is_regular {
+                        let cz = z;
+                        rem -= 1;
+                        if rem == 0 {
+                            iz += 1;
+                            rem = slice_len;
+                            z = grid.centroid_z(iz);
+                        }
+                        cz
+                    } else {
+                        grid.centroid_z(grid.ijk_of_node(i).2)
+                    };
+                    if plan.any_depth_cost {
+                        for (d_pos, d) in plan.eval_dests.iter().enumerate() {
+                            depth_adj[d_pos] = if d.depth != 0.0 {
+                                d.depth * (d.z_ref - cur_z).max(0.0)
+                            } else {
+                                0.0
+                            };
+                        }
+                    }
+
+                    if plan.rho_stride == 0 {
+                        let rho = match check_density(attrs.density[i], i) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                record_err(0, i, e);
+                                continue;
+                            }
+                        };
+                        if is_air_density(rho) {
+                            min_c[j] = 0.0;
+                            max_c[j] = 0.0;
+                            continue;
+                        }
+                        let tonnes = rho * volume;
+                        let mut b_min = f64::INFINITY;
+                        let mut b_max = f64::NEG_INFINITY;
+                        for k in 0..s {
+                            let mut attr_bad = false;
+                            for (slot, &(col, st)) in plan.grade_cols.iter().enumerate() {
+                                if let Err(e) =
+                                    plan.attributes[slot].check(col[scenario_at(st, i, k)], i)
+                                {
+                                    record_err(k, i, e);
+                                    attr_bad = true;
+                                    break;
+                                }
+                            }
+                            if attr_bad {
+                                continue;
+                            }
+                            let (v, d_idx, _, _, _) = if fast_no_depth {
+                                route_fast(
+                                    tonnes,
+                                    |slot| {
+                                        let (col, st) = plan.grade_cols[slot];
+                                        col[scenario_at(st, i, k)]
+                                    },
+                                    &plan.eval_dests,
+                                )
+                            } else {
+                                route_general_depth(
+                                    tonnes,
+                                    |slot| {
+                                        let (col, st) = plan.grade_cols[slot];
+                                        col[scenario_at(st, i, k)]
+                                    },
+                                    &plan.eval_dests,
+                                    plan.lambda,
+                                    &depth_adj,
+                                )
+                            };
+                            v_cols[k][j] = v;
+                            d_cols[k][j] = d_idx;
+                            if v < b_min {
+                                b_min = v;
+                            }
+                            if v > b_max {
+                                b_max = v;
+                            }
+                        }
+                        min_c[j] = b_min;
+                        max_c[j] = b_max;
+                    } else {
+                        let rho_row = i * plan.rho_stride;
+                        let mut b_min = f64::INFINITY;
+                        let mut b_max = f64::NEG_INFINITY;
+                        for k in 0..s {
+                            let rho = match check_density(attrs.density[rho_row + k], i) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    record_err(k, i, e);
+                                    continue;
+                                }
+                            };
+                            if is_air_density(rho) {
+                                if 0.0 < b_min {
+                                    b_min = 0.0;
+                                }
+                                if 0.0 > b_max {
+                                    b_max = 0.0;
+                                }
+                                continue;
+                            }
+                            let mut attr_bad = false;
+                            for (slot, &(col, st)) in plan.grade_cols.iter().enumerate() {
+                                if let Err(e) =
+                                    plan.attributes[slot].check(col[scenario_at(st, i, k)], i)
+                                {
+                                    record_err(k, i, e);
+                                    attr_bad = true;
+                                    break;
+                                }
+                            }
+                            if attr_bad {
+                                continue;
+                            }
+                            let tonnes = rho * volume;
+                            let (v, d_idx, _, _, _) = if fast_no_depth {
+                                route_fast(
+                                    tonnes,
+                                    |slot| {
+                                        let (col, st) = plan.grade_cols[slot];
+                                        col[scenario_at(st, i, k)]
+                                    },
+                                    &plan.eval_dests,
+                                )
+                            } else {
+                                route_general_depth(
+                                    tonnes,
+                                    |slot| {
+                                        let (col, st) = plan.grade_cols[slot];
+                                        col[scenario_at(st, i, k)]
+                                    },
+                                    &plan.eval_dests,
+                                    plan.lambda,
+                                    &depth_adj,
+                                )
+                            };
+                            v_cols[k][j] = v;
+                            d_cols[k][j] = d_idx;
+                            if v < b_min {
+                                b_min = v;
+                            }
+                            if v > b_max {
+                                b_max = v;
+                            }
+                        }
+                        min_c[j] = b_min;
+                        max_c[j] = b_max;
+                    }
+                }
+                err
+            },
+        )
+        .reduce(|| None, min_key_err);
+    if let Some((_, err)) = first_err {
+        return Err(err);
+    }
+
+    let is_process: Vec<bool> = econ
+        .destinations()
+        .iter()
+        .map(|d| d.kind == DestinationKind::Process)
+        .collect();
+    let rho_stride = plan.rho_stride;
+
+    let build_pit =
+        |k: usize, mask: Vec<bool>, values_k: &[f64], dest_k: Vec<i32>, record: SolveRecord| {
+            let mut total_tonnes = NeumaierSum::new();
+            let mut ore_tonnes = NeumaierSum::new();
+            let mut waste_tonnes = NeumaierSum::new();
+            let mut total_value = NeumaierSum::new();
+            for (i, &in_pit) in mask.iter().enumerate() {
+                if in_pit {
+                    let d = dest_k[i];
+                    let (t, o) = if d < 0 {
+                        (0.0, 0.0)
+                    } else {
+                        let t = attrs.density[scenario_at(rho_stride, i, k)] * volume;
+                        let o = if is_process[d as usize] { t } else { 0.0 };
+                        (t, o)
+                    };
+                    total_tonnes.add(t);
+                    ore_tonnes.add(o);
+                    waste_tonnes.add(t - o);
+                    total_value.add(values_k[i]);
+                }
+            }
+            let tot_t = total_tonnes.total();
+            let ore_t = ore_tonnes.total();
+            let waste_t = waste_tonnes.total();
+            let strip_ratio = if ore_t > 0.0 { waste_t / ore_t } else { 0.0 };
+            PitResult {
+                revenue_factor,
+                mask,
+                total_tonnes: tot_t,
+                ore_tonnes: ore_t,
+                waste_tonnes: waste_t,
+                strip_ratio,
+                total_value: total_value.total(),
+                destination_idx: dest_k,
+                record,
+            }
+        };
+
+    let pits: Vec<PitResult> = if s == 1 {
+        let dest_0 = dest_idxs.into_iter().next().unwrap();
+        let (mask, _, record) = solve_max_closure(graph, &val_values[0], rule)?;
+        vec![build_pit(0, mask, &val_values[0], dest_0, record)]
+    } else {
+        let eps_k: Vec<f64> = val_values
+            .par_iter()
+            .map(|v| scaled_tie_threshold(v))
+            .collect();
+        let eps_hi = eps_k.iter().copied().fold(0.0_f64, f64::max);
+        let contraction = build_band_contraction(graph, &w_min, &w_max, eps_hi, rule)?;
+
+        // Cap parallel solve batch size to fit inside available RAM budget.
+        let band_n = contraction.band.nodes.len();
+        let band_arcs = contraction.band.graph.n_arcs();
+        let ws_bytes = (band_n as u64)
+            .saturating_mul(64)
+            .saturating_add((band_arcs as u64).saturating_mul(16))
+            .max(1);
+        let budget = MemoryBudget::resolve(None).bytes();
+        let max_concurrent = (budget / ws_bytes).max(1) as usize;
+        let solve_one = |k: usize,
+                         values_k: &[f64],
+                         dest_k: Vec<i32>|
+         -> Result<PitResult, MineplanningError> {
+            if band_n == 0 {
+                let record = SolveRecord {
+                    variant_used: match rule {
+                        SelectionRule::HighestLabel => SelectionRule::HighestLabel,
+                        SelectionRule::LowestLabel | SelectionRule::Race => {
+                            SelectionRule::LowestLabel
+                        }
+                    },
+                    solve_time_s: 0.0,
+                    warm_started: false,
+                    mergers: 0,
+                };
+                return Ok(build_pit(
+                    k,
+                    contraction.x_min.clone(),
+                    values_k,
+                    dest_k,
+                    record,
+                ));
+            }
+            let sub_w: Vec<f64> = contraction
+                .band
+                .nodes
+                .iter()
+                .map(|&u| values_k[u as usize])
+                .collect();
+            let mut ws =
+                PseudoflowWorkspace::with_tie_threshold(&contraction.band.graph, &sub_w, eps_k[k])?;
+            let record = run_workspace(&contraction.band.graph, &mut ws, rule, false)?;
+            let sub_mask = ws.closure_mask(&contraction.band.graph);
+            let mut mask = contraction.x_min.clone();
+            for (u, &on) in sub_mask.iter().enumerate() {
+                if on {
+                    mask[contraction.band.nodes[u] as usize] = true;
+                }
+            }
+            Ok(build_pit(k, mask, values_k, dest_k, record))
+        };
+
+        let items: Vec<(usize, Vec<f64>, Vec<i32>)> = val_values
+            .into_iter()
+            .zip(dest_idxs)
+            .enumerate()
+            .map(|(k, (v, d))| (k, v, d))
+            .collect();
+        if max_concurrent <= 1 {
+            items
+                .into_iter()
+                .map(|(k, v, d)| solve_one(k, &v, d))
+                .collect::<Result<Vec<_>, _>>()?
+        } else if max_concurrent >= s {
+            items
+                .into_par_iter()
+                .map(|(k, v, d)| solve_one(k, &v, d))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut out = Vec::with_capacity(s);
+            let mut iter = items.into_iter();
+            loop {
+                let batch: Vec<_> = iter.by_ref().take(max_concurrent).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                let solved: Vec<PitResult> = batch
+                    .into_par_iter()
+                    .map(|(k, v, d)| solve_one(k, &v, d))
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.extend(solved);
+            }
+            out
+        }
+    };
+
+    // Plain sums in exact realisation order `0..s`, parallelized across blocks.
+    let mut mining_probability = vec![0.0_f64; n];
+    if n >= 4096 {
+        mining_probability
+            .par_chunks_mut(4096)
+            .enumerate()
+            .for_each(|(chunk, out_c)| {
+                let base = chunk * 4096;
+                for (k, &p) in probabilities.iter().enumerate() {
+                    let mask = &pits[k].mask[base..base + out_c.len()];
+                    for (m, &mined) in out_c.iter_mut().zip(mask) {
+                        if mined {
+                            *m += p;
+                        }
+                    }
+                }
+            });
+    } else {
+        for (k, &p) in probabilities.iter().enumerate() {
+            for (m, &mined) in mining_probability.iter_mut().zip(&pits[k].mask) {
+                if mined {
+                    *m += p;
+                }
             }
         }
-        pits.push(pit_result_from_valuation(
-            revenue_factor,
-            mask,
-            &val,
-            record,
-        ));
     }
+
     Ok(RealisationPits {
         probabilities,
         pits,
@@ -174,6 +1089,7 @@ pub fn evaluate_set_risk(
 /// [`evaluate_set_risk`] with the `target` and the tail `alpha` of the downside columns
 /// `value_target`, `value_semi_deviation`, `value_cvar` and `value_cv` (see
 /// [`DownsideRisk`]). A `target` of None measures each set against its own expected value.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_set_risk_with(
     grid: &BlockGrid,
     econ: &EconomicModel,
@@ -215,31 +1131,458 @@ pub fn evaluate_set_risk_with(
     }
     let probabilities = attrs.validate_probabilities(n)?;
     let s = probabilities.len();
-    // totals[set][total][realisation]
-    let mut totals = vec![[(); 5].map(|_| vec![0.0; s]); sets.len()];
-    for k in 0..s {
-        let val = realisation_valuation(grid, econ, attrs, k, revenue_factor)?;
-        let fields: [&[f64]; 5] = [
-            &val.tonnes,
-            &val.ore_tonnes,
-            &val.contained_metal,
-            &val.recovered_metal,
-            &val.value,
-        ];
-        for (set, out) in sets.iter().zip(totals.iter_mut()) {
-            let mut sums = [(); 5].map(|_| NeumaierSum::new());
-            for (i, _) in set.iter().enumerate().filter(|(_, b)| **b) {
-                for (sum, f) in sums.iter_mut().zip(fields) {
-                    sum.add(f[i]);
+    let plan = ScenarioEvalPlan::build(grid, econ, attrs, revenue_factor)?;
+    let volume = grid.cell_volume();
+    let is_regular = grid.layout == Layout::Regular;
+    let slice_len = (grid.nx() as usize) * (grid.ny() as usize);
+    let fast_no_depth = !plan.any_depth_cost && !plan.has_value_attrs;
+    let n_dest = econ.destinations().len();
+    let n_sets = sets.len();
+
+    let mut any_set = vec![false; n];
+    for set in sets {
+        for (a, &on) in any_set.iter_mut().zip(set.iter()) {
+            *a |= on;
+        }
+    }
+
+    // Bound tile memory to ~10 MB while keeping exact block-major L1/L2 locality and exact
+    // 0..N NeumaierSum accumulation order per (set, realisation).
+    let tile_size = (256 * 1024 / s.max(1)).clamp(64, 1024);
+    // sums[k * n_sets + set_idx] holds [tonnes, ore, cont, rec, value]
+    let mut sums: Vec<[NeumaierSum; 5]> = vec![[NeumaierSum::new(); 5]; s * n_sets];
+    // Per-tile flat buffer: scenario `k` owns `5 * tile_len` entries `[ton, ore, cont, rec, val]`.
+    let mut tile_buf = vec![0.0_f64; s * 5 * tile_size];
+    let mut active_in_tile: Vec<Vec<u32>> = vec![Vec::new(); n_sets];
+    let mut first_err: Option<((usize, usize), MineplanningError)> = None;
+
+    for base in (0..n).step_by(tile_size) {
+        let tlen = (n - base).min(tile_size);
+        let tile_stride = 5 * tlen;
+
+        // Pre-extract mined block offsets within this tile for each set.
+        for (set_idx, set) in sets.iter().enumerate() {
+            let out = &mut active_in_tile[set_idx];
+            out.clear();
+            for (local_i, &on) in set[base..base + tlen].iter().enumerate() {
+                if on {
+                    out.push(local_i as u32);
                 }
             }
-            for (o, sum) in out.iter_mut().zip(sums) {
-                o[k] = sum.total();
+        }
+
+        // Step 1: validate every block in `base..base + tlen` across all scenarios in block-major
+        // order, and route active blocks into the tile buffer.
+        let sub_chunk = 64usize;
+        let n_sub = tlen.div_ceil(sub_chunk);
+        // Split tile_buf[..s * tile_stride] into mutable views per sub-chunk? Even cleaner:
+        // transpose a tiny sub-chunk [sub_len] per thread or write into disjoint slices.
+        // Here we produce per-sub-chunk routed blocks for active entries only when parallelizing.
+        let tile_err = if tlen >= 128 && s >= 2 {
+            // Each sub-chunk processes `sub_chunk` blocks in block-major order and returns
+            // `(sub_base, active_offsets, packed_5_fields_per_active_per_k)`.
+            let sub_results: Vec<(
+                Option<((usize, usize), MineplanningError)>,
+                Vec<u32>,
+                Vec<[f64; 5]>,
+            )> = (0..n_sub)
+                .into_par_iter()
+                .map(|sc| {
+                    let s_start = sc * sub_chunk;
+                    let s_end = (s_start + sub_chunk).min(tlen);
+                    let mut local_err: Option<((usize, usize), MineplanningError)> = None;
+                    let mut record_err = |k: usize, i: usize, e: MineplanningError| {
+                        let cand = (k, i);
+                        if local_err.as_ref().is_none_or(|(prev, _)| cand < *prev) {
+                            local_err = Some((cand, tag_realisation_error(k, e)));
+                        }
+                    };
+                    let mut depth_adj = if plan.any_depth_cost {
+                        vec![0.0_f64; n_dest]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut active_locals = Vec::new();
+                    let mut packed = Vec::new();
+                    for local_i in s_start..s_end {
+                        let i = base + local_i;
+                        let is_active = any_set[i];
+                        if plan.any_depth_cost && is_active {
+                            let cur_z = if is_regular {
+                                grid.centroid_z((i / slice_len) as u32)
+                            } else {
+                                grid.centroid_z(grid.ijk_of_node(i).2)
+                            };
+                            for (d_pos, d) in plan.eval_dests.iter().enumerate() {
+                                depth_adj[d_pos] = if d.depth != 0.0 {
+                                    d.depth * (d.z_ref - cur_z).max(0.0)
+                                } else {
+                                    0.0
+                                };
+                            }
+                        }
+                        if is_active {
+                            active_locals.push(local_i as u32);
+                            packed.resize(packed.len() + s, [0.0; 5]);
+                        }
+                        let row_base = packed.len().saturating_sub(s);
+                        if plan.rho_stride == 0 {
+                            let rho = match check_density(attrs.density[i], i) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    record_err(0, i, e);
+                                    continue;
+                                }
+                            };
+                            if is_air_density(rho) {
+                                continue;
+                            }
+                            let tonnes = rho * volume;
+                            for k in 0..s {
+                                let mut bad = false;
+                                for (slot, &(col, st)) in plan.grade_cols.iter().enumerate() {
+                                    if let Err(e) =
+                                        plan.attributes[slot].check(col[scenario_at(st, i, k)], i)
+                                    {
+                                        record_err(k, i, e);
+                                        bad = true;
+                                        break;
+                                    }
+                                }
+                                if bad || !is_active {
+                                    continue;
+                                }
+                                let (v, _, ore, cont, rec) = if fast_no_depth {
+                                    route_fast(
+                                        tonnes,
+                                        |slot| {
+                                            let (col, st) = plan.grade_cols[slot];
+                                            col[scenario_at(st, i, k)]
+                                        },
+                                        &plan.eval_dests,
+                                    )
+                                } else {
+                                    route_general_depth(
+                                        tonnes,
+                                        |slot| {
+                                            let (col, st) = plan.grade_cols[slot];
+                                            col[scenario_at(st, i, k)]
+                                        },
+                                        &plan.eval_dests,
+                                        plan.lambda,
+                                        &depth_adj,
+                                    )
+                                };
+                                packed[row_base + k] = [tonnes, ore, cont, rec, v];
+                            }
+                        } else {
+                            let rho_row = i * plan.rho_stride;
+                            for k in 0..s {
+                                let rho = match check_density(attrs.density[rho_row + k], i) {
+                                    Ok(r) => r,
+                                    Err(e) => {
+                                        record_err(k, i, e);
+                                        continue;
+                                    }
+                                };
+                                if is_air_density(rho) {
+                                    continue;
+                                }
+                                let mut bad = false;
+                                for (slot, &(col, st)) in plan.grade_cols.iter().enumerate() {
+                                    if let Err(e) =
+                                        plan.attributes[slot].check(col[scenario_at(st, i, k)], i)
+                                    {
+                                        record_err(k, i, e);
+                                        bad = true;
+                                        break;
+                                    }
+                                }
+                                if bad || !is_active {
+                                    continue;
+                                }
+                                let tonnes = rho * volume;
+                                let (v, _, ore, cont, rec) = if fast_no_depth {
+                                    route_fast(
+                                        tonnes,
+                                        |slot| {
+                                            let (col, st) = plan.grade_cols[slot];
+                                            col[scenario_at(st, i, k)]
+                                        },
+                                        &plan.eval_dests,
+                                    )
+                                } else {
+                                    route_general_depth(
+                                        tonnes,
+                                        |slot| {
+                                            let (col, st) = plan.grade_cols[slot];
+                                            col[scenario_at(st, i, k)]
+                                        },
+                                        &plan.eval_dests,
+                                        plan.lambda,
+                                        &depth_adj,
+                                    )
+                                };
+                                packed[row_base + k] = [tonnes, ore, cont, rec, v];
+                            }
+                        }
+                    }
+                    (local_err, active_locals, packed)
+                })
+                .collect();
+
+            let mut merged_err: Option<((usize, usize), MineplanningError)> = None;
+            for (e, active_locals, packed) in sub_results {
+                merged_err = min_key_err(merged_err, e);
+                if merged_err.is_some() {
+                    continue;
+                }
+                for (a_idx, &local_i) in active_locals.iter().enumerate() {
+                    let li = local_i as usize;
+                    let src_row = &packed[a_idx * s..(a_idx + 1) * s];
+                    for k in 0..s {
+                        let dst = k * tile_stride;
+                        let vals = src_row[k];
+                        tile_buf[dst + li] = vals[0];
+                        tile_buf[dst + tlen + li] = vals[1];
+                        tile_buf[dst + 2 * tlen + li] = vals[2];
+                        tile_buf[dst + 3 * tlen + li] = vals[3];
+                        tile_buf[dst + 4 * tlen + li] = vals[4];
+                    }
+                }
+            }
+            merged_err
+        } else {
+            let mut local_err: Option<((usize, usize), MineplanningError)> = None;
+            let mut record_err = |k: usize, i: usize, e: MineplanningError| {
+                let cand = (k, i);
+                if local_err.as_ref().is_none_or(|(prev, _)| cand < *prev) {
+                    local_err = Some((cand, tag_realisation_error(k, e)));
+                }
+            };
+            let mut depth_adj = if plan.any_depth_cost {
+                vec![0.0_f64; n_dest]
+            } else {
+                Vec::new()
+            };
+            for local_i in 0..tlen {
+                let i = base + local_i;
+                let is_active = any_set[i];
+                if plan.any_depth_cost && is_active {
+                    let cur_z = if is_regular {
+                        grid.centroid_z((i / slice_len) as u32)
+                    } else {
+                        grid.centroid_z(grid.ijk_of_node(i).2)
+                    };
+                    for (d_pos, d) in plan.eval_dests.iter().enumerate() {
+                        depth_adj[d_pos] = if d.depth != 0.0 {
+                            d.depth * (d.z_ref - cur_z).max(0.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                if plan.rho_stride == 0 {
+                    let rho = match check_density(attrs.density[i], i) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            record_err(0, i, e);
+                            continue;
+                        }
+                    };
+                    if is_air_density(rho) {
+                        if is_active {
+                            for k in 0..s {
+                                let dst = k * tile_stride;
+                                tile_buf[dst + local_i] = 0.0;
+                                tile_buf[dst + tlen + local_i] = 0.0;
+                                tile_buf[dst + 2 * tlen + local_i] = 0.0;
+                                tile_buf[dst + 3 * tlen + local_i] = 0.0;
+                                tile_buf[dst + 4 * tlen + local_i] = 0.0;
+                            }
+                        }
+                        continue;
+                    }
+                    let tonnes = rho * volume;
+                    for k in 0..s {
+                        let mut bad = false;
+                        for (slot, &(col, st)) in plan.grade_cols.iter().enumerate() {
+                            if let Err(e) =
+                                plan.attributes[slot].check(col[scenario_at(st, i, k)], i)
+                            {
+                                record_err(k, i, e);
+                                bad = true;
+                                break;
+                            }
+                        }
+                        if bad || !is_active {
+                            continue;
+                        }
+                        let (v, _, ore, cont, rec) = if fast_no_depth {
+                            route_fast(
+                                tonnes,
+                                |slot| {
+                                    let (col, st) = plan.grade_cols[slot];
+                                    col[scenario_at(st, i, k)]
+                                },
+                                &plan.eval_dests,
+                            )
+                        } else {
+                            route_general_depth(
+                                tonnes,
+                                |slot| {
+                                    let (col, st) = plan.grade_cols[slot];
+                                    col[scenario_at(st, i, k)]
+                                },
+                                &plan.eval_dests,
+                                plan.lambda,
+                                &depth_adj,
+                            )
+                        };
+                        let dst = k * tile_stride;
+                        tile_buf[dst + local_i] = tonnes;
+                        tile_buf[dst + tlen + local_i] = ore;
+                        tile_buf[dst + 2 * tlen + local_i] = cont;
+                        tile_buf[dst + 3 * tlen + local_i] = rec;
+                        tile_buf[dst + 4 * tlen + local_i] = v;
+                    }
+                } else {
+                    let rho_row = i * plan.rho_stride;
+                    for k in 0..s {
+                        let rho = match check_density(attrs.density[rho_row + k], i) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                record_err(k, i, e);
+                                continue;
+                            }
+                        };
+                        if is_air_density(rho) {
+                            if is_active {
+                                let dst = k * tile_stride;
+                                tile_buf[dst + local_i] = 0.0;
+                                tile_buf[dst + tlen + local_i] = 0.0;
+                                tile_buf[dst + 2 * tlen + local_i] = 0.0;
+                                tile_buf[dst + 3 * tlen + local_i] = 0.0;
+                                tile_buf[dst + 4 * tlen + local_i] = 0.0;
+                            }
+                            continue;
+                        }
+                        let mut bad = false;
+                        for (slot, &(col, st)) in plan.grade_cols.iter().enumerate() {
+                            if let Err(e) =
+                                plan.attributes[slot].check(col[scenario_at(st, i, k)], i)
+                            {
+                                record_err(k, i, e);
+                                bad = true;
+                                break;
+                            }
+                        }
+                        if bad || !is_active {
+                            continue;
+                        }
+                        let tonnes = rho * volume;
+                        let (v, _, ore, cont, rec) = if fast_no_depth {
+                            route_fast(
+                                tonnes,
+                                |slot| {
+                                    let (col, st) = plan.grade_cols[slot];
+                                    col[scenario_at(st, i, k)]
+                                },
+                                &plan.eval_dests,
+                            )
+                        } else {
+                            route_general_depth(
+                                tonnes,
+                                |slot| {
+                                    let (col, st) = plan.grade_cols[slot];
+                                    col[scenario_at(st, i, k)]
+                                },
+                                &plan.eval_dests,
+                                plan.lambda,
+                                &depth_adj,
+                            )
+                        };
+                        let dst = k * tile_stride;
+                        tile_buf[dst + local_i] = tonnes;
+                        tile_buf[dst + tlen + local_i] = ore;
+                        tile_buf[dst + 2 * tlen + local_i] = cont;
+                        tile_buf[dst + 3 * tlen + local_i] = rec;
+                        tile_buf[dst + 4 * tlen + local_i] = v;
+                    }
+                }
+            }
+            local_err
+        };
+
+        first_err = min_key_err(first_err, tile_err);
+        if first_err.is_some() {
+            // Continue validating remaining tiles only if an earlier realisation index could fail.
+            if first_err.as_ref().is_some_and(|((k, _), _)| *k == 0) {
+                break;
+            }
+            continue;
+        }
+
+        // Step 2: accumulate each (realisation, set) in exact ascending block order.
+        let tile_slice = &tile_buf[..s * tile_stride];
+        if s * n_sets >= 16 && tlen >= 64 {
+            sums.par_chunks_mut(n_sets)
+                .enumerate()
+                .for_each(|(k, k_sums)| {
+                    let src = &tile_slice[k * tile_stride..(k + 1) * tile_stride];
+                    let f0 = &src[0..tlen];
+                    let f1 = &src[tlen..2 * tlen];
+                    let f2 = &src[2 * tlen..3 * tlen];
+                    let f3 = &src[3 * tlen..4 * tlen];
+                    let f4 = &src[4 * tlen..5 * tlen];
+                    for (set_idx, acc) in k_sums.iter_mut().enumerate() {
+                        for &li in &active_in_tile[set_idx] {
+                            let idx = li as usize;
+                            acc[0].add(f0[idx]);
+                            acc[1].add(f1[idx]);
+                            acc[2].add(f2[idx]);
+                            acc[3].add(f3[idx]);
+                            acc[4].add(f4[idx]);
+                        }
+                    }
+                });
+        } else {
+            for (k, k_sums) in sums.chunks_mut(n_sets).enumerate() {
+                let src = &tile_slice[k * tile_stride..(k + 1) * tile_stride];
+                let f0 = &src[0..tlen];
+                let f1 = &src[tlen..2 * tlen];
+                let f2 = &src[2 * tlen..3 * tlen];
+                let f3 = &src[3 * tlen..4 * tlen];
+                let f4 = &src[4 * tlen..5 * tlen];
+                for (set_idx, acc) in k_sums.iter_mut().enumerate() {
+                    for &li in &active_in_tile[set_idx] {
+                        let idx = li as usize;
+                        acc[0].add(f0[idx]);
+                        acc[1].add(f1[idx]);
+                        acc[2].add(f2[idx]);
+                        acc[3].add(f3[idx]);
+                        acc[4].add(f4[idx]);
+                    }
+                }
             }
         }
     }
 
-    let n_sets = sets.len();
+    if let Some((_, err)) = first_err {
+        return Err(err);
+    }
+
+    // totals[set][total][realisation]
+    let mut totals = vec![[(); 5].map(|_| vec![0.0; s]); n_sets];
+    for k in 0..s {
+        for set_idx in 0..n_sets {
+            let acc = &sums[k * n_sets + set_idx];
+            for t in 0..5 {
+                totals[set_idx][t][k] = acc[t].total();
+            }
+        }
+    }
+
     let mut summary = vec![
         Column::i32("set", (0..n_sets as i32).collect()),
         Column::i64(
@@ -644,28 +1987,342 @@ pub fn pit_risk_frontier(
     let n = grid.n_blocks();
     let p = attrs.validate_probabilities(n)?;
     let s = p.len();
-    let ev = evaluate_expected_economics(grid, econ, attrs, Some(revenue_factor))?;
+    let plan = ScenarioEvalPlan::build(grid, econ, attrs, revenue_factor)?;
     MemoryBudget::resolve(None).ensure(
         8u64.saturating_mul(n as u64).saturating_mul(s as u64),
         "pit_risk_frontier holds one value per block and realisation",
     )?;
-    let mut values = Vec::with_capacity(s);
-    for k in 0..s {
-        values.push(realisation_valuation(grid, econ, attrs, k, revenue_factor)?.value);
+
+    // Fused parallel block-major pass: compute expected-value BlockValuation,
+    // per-realisation values[k][i], and per-block [w_min[i], w_max[i]] simultaneously.
+    let volume = grid.cell_volume();
+    let n_dest = econ.destinations().len();
+    let prob_sum: f64 = p.iter().sum();
+    let is_regular = grid.layout == Layout::Regular;
+    let slice_len = (grid.nx() as usize) * (grid.ny() as usize);
+    let fast_no_depth = !plan.any_depth_cost && !plan.has_value_attrs;
+
+    let mut ev = BlockValuation {
+        value: vec![0.0; n],
+        destination_idx: vec![0; n],
+        tonnes: vec![0.0; n],
+        ore_tonnes: vec![0.0; n],
+        contained_metal: vec![0.0; n],
+        recovered_metal: vec![0.0; n],
+    };
+    let mut values: Vec<Vec<f64>> = (0..s).map(|_| vec![0.0; n]).collect();
+    let mut w_min = vec![0.0_f64; n];
+    let mut w_max = vec![0.0_f64; n];
+
+    let n_chunks = n.div_ceil(BLOCK_TILE);
+    let mut val_chunks: Vec<Vec<&mut [f64]>> =
+        (0..n_chunks).map(|_| Vec::with_capacity(s)).collect();
+    for row in &mut values {
+        for (c, sl) in row.chunks_mut(BLOCK_TILE).enumerate() {
+            val_chunks[c].push(sl);
+        }
     }
 
-    let mut solves = 0;
-    let mut workspace: Option<PseudoflowWorkspace> = None;
-    let mut solve = |weights: &[f64]| -> Result<(Vec<bool>, SolveRecord), MineplanningError> {
-        solves += 1;
-        solve_closure_step(&mut workspace, graph, weights, rule, options.warm_start)
-    };
+    let first_err = ev
+        .value
+        .par_chunks_mut(BLOCK_TILE)
+        .zip(ev.destination_idx.par_chunks_mut(BLOCK_TILE))
+        .zip(ev.tonnes.par_chunks_mut(BLOCK_TILE))
+        .zip(ev.ore_tonnes.par_chunks_mut(BLOCK_TILE))
+        .zip(ev.contained_metal.par_chunks_mut(BLOCK_TILE))
+        .zip(ev.recovered_metal.par_chunks_mut(BLOCK_TILE))
+        .zip(val_chunks.into_par_iter())
+        .zip(w_min.par_chunks_mut(BLOCK_TILE))
+        .zip(w_max.par_chunks_mut(BLOCK_TILE))
+        .enumerate()
+        .map(
+            |(
+                chunk,
+                (
+                    (((((((val_c, dest_c), ton_c), ore_c), cont_c), rec_c), mut v_cols), min_c),
+                    max_c,
+                ),
+            )|
+             -> Option<((usize, usize), MineplanningError)> {
+                let base = chunk * BLOCK_TILE;
+                let len = val_c.len();
+                let mut stack_mass = [0.0_f64; 16];
+                let mut heap_mass = if n_dest > 16 {
+                    vec![0.0_f64; n_dest]
+                } else {
+                    Vec::new()
+                };
+                let mass: &mut [f64] = if n_dest <= 16 {
+                    &mut stack_mass[..n_dest]
+                } else {
+                    &mut heap_mass
+                };
+                let mut stack_depth = [0.0_f64; 16];
+                let mut heap_depth = if plan.any_depth_cost && n_dest > 16 {
+                    vec![0.0_f64; n_dest]
+                } else {
+                    Vec::new()
+                };
+                let depth_adj: &mut [f64] = if !plan.any_depth_cost {
+                    &mut []
+                } else if n_dest <= 16 {
+                    &mut stack_depth[..n_dest]
+                } else {
+                    &mut heap_depth
+                };
+
+                let mut iz = if plan.any_depth_cost && is_regular {
+                    (base / slice_len) as u32
+                } else {
+                    0
+                };
+                let mut rem = if plan.any_depth_cost && is_regular {
+                    slice_len - (base % slice_len)
+                } else {
+                    0
+                };
+                let mut z = if plan.any_depth_cost && is_regular {
+                    grid.centroid_z(iz)
+                } else {
+                    0.0
+                };
+
+                if plan.rho_stride == 0 {
+                    for j in 0..len {
+                        let i = base + j;
+                        let cur_z = if !plan.any_depth_cost {
+                            0.0
+                        } else if is_regular {
+                            let cz = z;
+                            rem -= 1;
+                            if rem == 0 {
+                                iz += 1;
+                                rem = slice_len;
+                                z = grid.centroid_z(iz);
+                            }
+                            cz
+                        } else {
+                            grid.centroid_z(grid.ijk_of_node(i).2)
+                        };
+                        let rho = match check_density(attrs.density[i], i) {
+                            Ok(r) => r,
+                            Err(e) => return Some(((i, 0), e)),
+                        };
+                        if is_air_density(rho) {
+                            dest_c[j] = -1;
+                            min_c[j] = 0.0;
+                            max_c[j] = 0.0;
+                            continue;
+                        }
+                        let tonnes = rho * volume;
+                        if plan.any_depth_cost {
+                            for (d_pos, d) in plan.eval_dests.iter().enumerate() {
+                                depth_adj[d_pos] = if d.depth != 0.0 {
+                                    d.depth * (d.z_ref - cur_z).max(0.0)
+                                } else {
+                                    0.0
+                                };
+                            }
+                        }
+                        mass.fill(0.0);
+                        let mut acc_val = 0.0;
+                        let mut acc_ore = 0.0;
+                        let mut acc_cont = 0.0;
+                        let mut acc_rec = 0.0;
+                        let mut b_min = f64::INFINITY;
+                        let mut b_max = f64::NEG_INFINITY;
+                        for (k, &pk) in p.iter().enumerate() {
+                            for (slot, &(col, st)) in plan.grade_cols.iter().enumerate() {
+                                if let Err(e) =
+                                    plan.attributes[slot].check(col[scenario_at(st, i, k)], i)
+                                {
+                                    return Some(((i, k), e));
+                                }
+                            }
+                            let (v, d_idx, ore, cont, rec) = if fast_no_depth {
+                                route_fast(
+                                    tonnes,
+                                    |slot| {
+                                        let (col, st) = plan.grade_cols[slot];
+                                        col[scenario_at(st, i, k)]
+                                    },
+                                    &plan.eval_dests,
+                                )
+                            } else {
+                                route_general_depth(
+                                    tonnes,
+                                    |slot| {
+                                        let (col, st) = plan.grade_cols[slot];
+                                        col[scenario_at(st, i, k)]
+                                    },
+                                    &plan.eval_dests,
+                                    plan.lambda,
+                                    depth_adj,
+                                )
+                            };
+                            v_cols[k][j] = v;
+                            if v < b_min {
+                                b_min = v;
+                            }
+                            if v > b_max {
+                                b_max = v;
+                            }
+                            acc_val += pk * v;
+                            acc_ore += pk * ore;
+                            acc_cont += pk * cont;
+                            acc_rec += pk * rec;
+                            mass[d_idx as usize] += pk;
+                        }
+                        let mut modal = -1i32;
+                        let mut best = 0.0;
+                        for d in &plan.eval_dests {
+                            if mass[d.index] > best {
+                                best = mass[d.index];
+                                modal = d.index as i32;
+                            }
+                        }
+                        val_c[j] = acc_val;
+                        dest_c[j] = modal;
+                        ton_c[j] = prob_sum * tonnes;
+                        ore_c[j] = acc_ore;
+                        cont_c[j] = acc_cont;
+                        rec_c[j] = acc_rec;
+                        min_c[j] = b_min;
+                        max_c[j] = b_max;
+                    }
+                } else {
+                    for j in 0..len {
+                        let i = base + j;
+                        let cur_z = if !plan.any_depth_cost {
+                            0.0
+                        } else if is_regular {
+                            let cz = z;
+                            rem -= 1;
+                            if rem == 0 {
+                                iz += 1;
+                                rem = slice_len;
+                                z = grid.centroid_z(iz);
+                            }
+                            cz
+                        } else {
+                            grid.centroid_z(grid.ijk_of_node(i).2)
+                        };
+                        if plan.any_depth_cost {
+                            for (d_pos, d) in plan.eval_dests.iter().enumerate() {
+                                depth_adj[d_pos] = if d.depth != 0.0 {
+                                    d.depth * (d.z_ref - cur_z).max(0.0)
+                                } else {
+                                    0.0
+                                };
+                            }
+                        }
+                        mass.fill(0.0);
+                        let mut acc_val = 0.0;
+                        let mut acc_ton = 0.0;
+                        let mut acc_ore = 0.0;
+                        let mut acc_cont = 0.0;
+                        let mut acc_rec = 0.0;
+                        let mut b_min = f64::INFINITY;
+                        let mut b_max = f64::NEG_INFINITY;
+                        let rho_row = i * plan.rho_stride;
+                        for (k, &pk) in p.iter().enumerate() {
+                            let rho = match check_density(attrs.density[rho_row + k], i) {
+                                Ok(r) => r,
+                                Err(e) => return Some(((i, k), e)),
+                            };
+                            if is_air_density(rho) {
+                                if 0.0 < b_min {
+                                    b_min = 0.0;
+                                }
+                                if 0.0 > b_max {
+                                    b_max = 0.0;
+                                }
+                                continue;
+                            }
+                            for (slot, &(col, st)) in plan.grade_cols.iter().enumerate() {
+                                if let Err(e) =
+                                    plan.attributes[slot].check(col[scenario_at(st, i, k)], i)
+                                {
+                                    return Some(((i, k), e));
+                                }
+                            }
+                            let tonnes = rho * volume;
+                            let (v, d_idx, ore, cont, rec) = if fast_no_depth {
+                                route_fast(
+                                    tonnes,
+                                    |slot| {
+                                        let (col, st) = plan.grade_cols[slot];
+                                        col[scenario_at(st, i, k)]
+                                    },
+                                    &plan.eval_dests,
+                                )
+                            } else {
+                                route_general_depth(
+                                    tonnes,
+                                    |slot| {
+                                        let (col, st) = plan.grade_cols[slot];
+                                        col[scenario_at(st, i, k)]
+                                    },
+                                    &plan.eval_dests,
+                                    plan.lambda,
+                                    depth_adj,
+                                )
+                            };
+                            v_cols[k][j] = v;
+                            if v < b_min {
+                                b_min = v;
+                            }
+                            if v > b_max {
+                                b_max = v;
+                            }
+                            acc_val += pk * v;
+                            acc_ton += pk * tonnes;
+                            acc_ore += pk * ore;
+                            acc_cont += pk * cont;
+                            acc_rec += pk * rec;
+                            mass[d_idx as usize] += pk;
+                        }
+                        let mut modal = -1i32;
+                        let mut best = 0.0;
+                        for d in &plan.eval_dests {
+                            if mass[d.index] > best {
+                                best = mass[d.index];
+                                modal = d.index as i32;
+                            }
+                        }
+                        val_c[j] = acc_val;
+                        dest_c[j] = modal;
+                        ton_c[j] = acc_ton;
+                        ore_c[j] = acc_ore;
+                        cont_c[j] = acc_cont;
+                        rec_c[j] = acc_rec;
+                        min_c[j] = b_min;
+                        max_c[j] = b_max;
+                    }
+                }
+                None
+            },
+        )
+        .reduce(|| None, min_key_err);
+    if let Some((_, err)) = first_err {
+        return Err(err);
+    }
+
+    let mut solves = 0usize;
+    let mut full_workspace: Option<PseudoflowWorkspace> = None;
     let candidate = |mask: Vec<bool>, record, weights: Vec<f64>| {
         let mined: Vec<u32> = (0..n as u32).filter(|&i| mask[i as usize]).collect();
-        let v: Vec<f64> = values
-            .iter()
-            .map(|col| NeumaierSum::sum(mined.iter().map(|&i| col[i as usize])))
-            .collect();
+        let v: Vec<f64> = if s >= 4 && mined.len() >= 256 {
+            values
+                .par_iter()
+                .map(|col| NeumaierSum::sum(mined.iter().map(|&i| col[i as usize])))
+                .collect()
+        } else {
+            values
+                .iter()
+                .map(|col| NeumaierSum::sum(mined.iter().map(|&i| col[i as usize])))
+                .collect()
+        };
         let (risk, _) = downside(&v, &p, options.target, options.alpha);
         Candidate {
             mask,
@@ -679,12 +2336,25 @@ pub fn pit_risk_frontier(
         NeumaierSum::sum(a.iter().enumerate().map(|(k, &ak)| ak * b(k)))
     };
 
-    let (mask, record) = solve(&ev.value)?;
+    solves += 1;
+    let (mask, record) = solve_closure_step(
+        &mut full_workspace,
+        graph,
+        &ev.value,
+        rule,
+        options.warm_start,
+    )?;
     let first = candidate(mask, record, p.clone());
     // (kappa, upper bound on F over every closure); the expected-value pit is the maximum at 0.
     let mut bounds = vec![(0.0, first.risk.expected_value)];
     // With no shortfall the expected-value pit has the most value and no risk.
     let flat = first.risk.semi_deviation == 0.0;
+
+    // Memoize identical scenario weight vectors (e.g., `semi_deviation == 0` -> `w == p`).
+    let w_key = |w: &[f64]| -> Vec<u64> { w.iter().map(|&x| x.to_bits()).collect() };
+    let mut memo: HashMap<Vec<u64>, (Vec<bool>, SolveRecord)> = HashMap::new();
+    memo.insert(w_key(&p), (first.mask.clone(), first.record.clone()));
+
     let mut front = vec![first];
     if !flat {
         // No solve: the empty set is the minimal maximum closure of zero weights.
@@ -699,6 +2369,67 @@ pub fn pit_risk_frontier(
             candidate(vec![false; n], unsolved, vec![0.0; s]),
         );
     }
+
+    // Lazily precompute band contraction [X_min, X_max] for all non-negative weight sweeps.
+    struct FrontierBand {
+        contraction: BandContraction,
+        band_values: Vec<Vec<f64>>,
+        /// Outside-band indices that can achieve `max_i |sum_k w_k v_{k,i}|` for `w >= 0`.
+        /// `None` when too many blocks qualify (fall back to full GEMV for `eps`).
+        max_candidates: Option<Vec<u32>>,
+        band_workspace: Option<PseudoflowWorkspace>,
+        band_weights: Vec<f64>,
+    }
+
+    let mut band_state: Option<FrontierBand> = if !flat && !ladder.is_empty() && s >= 2 {
+        let global_max_abs = w_min
+            .iter()
+            .zip(&w_max)
+            .fold(1.0_f64, |acc, (&lo, &hi)| acc.max(lo.abs()).max(hi.abs()));
+        let eps_hi = 1e-9 * global_max_abs;
+        let contraction = build_band_contraction(graph, &w_min, &w_max, eps_hi, rule)?;
+        let band_n = contraction.band.nodes.len();
+        let band_values: Vec<Vec<f64>> = values
+            .par_iter()
+            .map(|col| {
+                contraction
+                    .band
+                    .nodes
+                    .iter()
+                    .map(|&u| col[u as usize])
+                    .collect()
+            })
+            .collect();
+        let mut in_band = vec![false; n];
+        for &u in &contraction.band.nodes {
+            in_band[u as usize] = true;
+        }
+        let lower_bound = w_min.iter().zip(&w_max).fold(0.0_f64, |acc, (&lo, &hi)| {
+            let lb = if lo > 0.0 {
+                lo
+            } else if hi < 0.0 {
+                -hi
+            } else {
+                0.0
+            };
+            acc.max(lb)
+        });
+        let cands: Vec<u32> = (0..n)
+            .filter(|&i| !in_band[i] && w_min[i].abs().max(w_max[i].abs()) >= lower_bound)
+            .map(|i| i as u32)
+            .collect();
+        let max_candidates = (cands.len() <= n / 4).then_some(cands);
+        Some(FrontierBand {
+            contraction,
+            band_values,
+            max_candidates,
+            band_workspace: None,
+            band_weights: vec![0.0; band_n],
+        })
+    } else {
+        None
+    };
+
     let mut block_weights = vec![0.0; n];
     for &kappa in if flat { &[][..] } else { ladder } {
         let best = |front: &[Candidate]| {
@@ -728,13 +2459,84 @@ pub fn pit_risk_frontier(
                     }
                 })
                 .collect();
-            block_weights.iter_mut().for_each(|b| *b = 0.0);
-            for (wk, col) in w.iter().zip(&values) {
-                for (b, v) in block_weights.iter_mut().zip(col) {
-                    *b += wk * v;
-                }
-            }
-            let (mask, record) = solve(&block_weights)?;
+            let key = w_key(&w);
+            let (mask, record) = if let Some((cached_mask, cached_rec)) = memo.get(&key) {
+                (cached_mask.clone(), cached_rec.clone())
+            } else {
+                let all_nonneg = w.iter().all(|&wk| wk >= 0.0);
+                let w_sum: f64 = w.iter().sum();
+                let res = if all_nonneg
+                    && w_sum >= 1.0 - PROBABILITY_TOL
+                    && let Some(bs) = band_state.as_mut()
+                {
+                    solves += 1;
+                    if bs.contraction.band.nodes.is_empty() {
+                        let rec = SolveRecord {
+                            variant_used: match rule {
+                                SelectionRule::HighestLabel => SelectionRule::HighestLabel,
+                                SelectionRule::LowestLabel | SelectionRule::Race => {
+                                    SelectionRule::LowestLabel
+                                }
+                            },
+                            solve_time_s: 0.0,
+                            warm_started: false,
+                            mergers: 0,
+                        };
+                        (bs.contraction.x_min.clone(), rec)
+                    } else {
+                        let eps = if let Some(cands) = &bs.max_candidates {
+                            gemv_weighted_sum(&w, &bs.band_values, &mut bs.band_weights);
+                            let mut max_abs = bs
+                                .band_weights
+                                .iter()
+                                .fold(1.0_f64, |acc, &v| acc.max(v.abs()));
+                            for &idx_u32 in cands {
+                                let idx = idx_u32 as usize;
+                                let mut acc = 0.0_f64;
+                                for (k, &wk) in w.iter().enumerate() {
+                                    acc = wk.mul_add(values[k][idx], acc);
+                                }
+                                max_abs = max_abs.max(acc.abs());
+                            }
+                            1e-9 * max_abs
+                        } else {
+                            gemv_weighted_sum(&w, &values, &mut block_weights);
+                            for (u, &orig) in bs.contraction.band.nodes.iter().enumerate() {
+                                bs.band_weights[u] = block_weights[orig as usize];
+                            }
+                            scaled_tie_threshold(&block_weights)
+                        };
+                        let (sub_mask, rec) = solve_closure_step_with_threshold(
+                            &mut bs.band_workspace,
+                            &bs.contraction.band.graph,
+                            &bs.band_weights,
+                            eps,
+                            rule,
+                            options.warm_start,
+                        )?;
+                        let mut full_mask = bs.contraction.x_min.clone();
+                        for (u, &on) in sub_mask.iter().enumerate() {
+                            if on {
+                                full_mask[bs.contraction.band.nodes[u] as usize] = true;
+                            }
+                        }
+                        (full_mask, rec)
+                    }
+                } else {
+                    solves += 1;
+                    gemv_weighted_sum(&w, &values, &mut block_weights);
+                    solve_closure_step(
+                        &mut full_workspace,
+                        graph,
+                        &block_weights,
+                        rule,
+                        options.warm_start,
+                    )?
+                };
+                memo.insert(key, res.clone());
+                res
+            };
+
             let next = candidate(mask, record, w);
             bound = bound.min(
                 at.expected_value - kappa * at.semi_deviation
@@ -829,6 +2631,7 @@ fn spread(x: &[f64], p: &[f64], quantiles: &[f64]) -> Vec<f64> {
 }
 
 /// Block valuation of realisation `k` alone, tagging validation errors with the realisation index.
+#[cfg(test)]
 fn realisation_valuation(
     grid: &BlockGrid,
     econ: &EconomicModel,
@@ -836,14 +2639,13 @@ fn realisation_valuation(
     k: usize,
     revenue_factor: f64,
 ) -> Result<BlockValuation, MineplanningError> {
-    evaluate_realisation_economics(grid, econ, attrs, k, Some(revenue_factor)).map_err(
-        |e| match e {
+    mineplanning_core::evaluate_realisation_economics(grid, econ, attrs, k, Some(revenue_factor))
+        .map_err(|e| match e {
             MineplanningError::InvalidInput(msg) => {
                 MineplanningError::InvalidInput(format!("realisation {k}: {msg}"))
             }
             other => other,
-        },
-    )
+        })
 }
 
 #[cfg(test)]
@@ -1584,5 +3386,31 @@ mod tests {
         assert_eq!((f.points.len(), f.solves), (2, 1));
         assert!(!f.points[1].pit.mask.iter().any(|&b| b));
         assert!(PitRiskFrontier::from_json("{}").is_err());
+    }
+
+    #[test]
+    fn gemv_avx2_fma_matches_scalar_exactly() {
+        let mut state = 0xA7C2_F4A0_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 11) as f64 / (1u64 << 53) as f64) * 200.0 - 100.0
+        };
+        for &s in &[1usize, 2, 3, 4, 5, 7, 13] {
+            let weights: Vec<f64> = (0..s)
+                .map(|k| if k == 2 { 0.0 } else { next() * 0.01 })
+                .collect();
+            for &len in &[0usize, 1, 3, 4, 7, 8, 15, 16, 17, 2048, 4500] {
+                let cols: Vec<Vec<f64>> =
+                    (0..s).map(|_| (0..len).map(|_| next()).collect()).collect();
+                let mut got = vec![0.0_f64; len];
+                gemv_weighted_sum(&weights, &cols, &mut got);
+
+                let mut want = vec![0.0_f64; len];
+                gemv_tile_scalar(&weights, &cols, 0, &mut want);
+                assert_eq!(got, want, "s={s} len={len}");
+            }
+        }
     }
 }

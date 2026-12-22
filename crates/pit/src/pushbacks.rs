@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use mineplanning_core::{
-    BlockGrid, BlockValuation, EconomicModel, MineplanningError, NeumaierSum, evaluate_economics,
-    from_json_str, to_json_string,
+    BlockGrid, BlockValuation, EconomicModel, Layout, MineplanningError, NeumaierSum,
+    evaluate_economics, from_json_str, to_json_string,
 };
 use mineplanning_solver::{MipSettings, PrecedenceGraph};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::morphology::{UnionFind, disc_offsets, min_width_mip, open};
+use crate::morphology::{DiscRuns, MorphScratch, UnionFind, disc_offsets};
 use crate::reserves::{PitReserves, evaluate_pit_reserves};
 use crate::shells::NestedShellsResult;
 use crate::upit::check_nodes;
@@ -232,9 +233,6 @@ fn ordering(
     n: usize,
     source: PhaseOrdering,
 ) -> Result<Ordering, MineplanningError> {
-    // Integer keys make the monotonicity check exact.
-    let mut key: Vec<Option<i64>> = vec![None; n];
-    let mut key_value: BTreeMap<i64, f64> = BTreeMap::new();
     match source {
         PhaseOrdering::Shells(shells) => {
             let m = shells.shells.len();
@@ -245,6 +243,9 @@ fn ordering(
                 )));
             }
             let increasing = shells.revenue_factors.first() <= shells.revenue_factors.last();
+            let mut raw_key = vec![OUTSIDE; n];
+            let mut present = vec![false; m];
+            let mut key_rf = vec![0.0_f64; m];
             for (b, &s) in shells.shell_of_block.iter().enumerate() {
                 if s < 0 {
                     continue;
@@ -255,18 +256,54 @@ fn ordering(
                         "shell_of_block[{b}] = {s} is outside 0..{m}"
                     )));
                 }
-                let k = if increasing { s } else { m - 1 - s } as i64;
-                key[b] = Some(k);
-                key_value.insert(k, shells.revenue_factors[s]);
+                let k = if increasing { s } else { m - 1 - s };
+                raw_key[b] = k as u32;
+                present[k] = true;
+                key_rf[k] = shells.revenue_factors[s];
             }
+            graph.check_covers(|b| raw_key[b] != OUTSIDE)?;
+            for (b, &kb) in raw_key.iter().enumerate() {
+                if kb == OUTSIDE {
+                    continue;
+                }
+                for &p in graph.predecessors(b as u32) {
+                    // `OUTSIDE == u32::MAX > kb` automatically rejects uncovered predecessors.
+                    if raw_key[p as usize] > kb {
+                        return Err(MineplanningError::InvalidInput(format!(
+                            "the ordering is not precedence-monotone: block {b} needs block {p}, \
+                             which is outside the envelope or ordered later"
+                        )));
+                    }
+                }
+            }
+            let mut rank_map = vec![OUTSIDE; m];
+            let mut values = Vec::with_capacity(m);
+            for k in 0..m {
+                if present[k] {
+                    rank_map[k] = values.len() as u32;
+                    values.push(key_rf[k]);
+                }
+            }
+            for r in &mut raw_key {
+                if *r != OUTSIDE {
+                    *r = rank_map[*r as usize];
+                }
+            }
+            Ok(Ordering {
+                rank: raw_key,
+                values,
+            })
         }
         PhaseOrdering::ExtractionTime { times, periods } => {
+            // Integer keys make the monotonicity check exact.
             if times.len() != n {
                 return Err(MineplanningError::InvalidInput(format!(
                     "extraction_time has {} entries; the block model has {n} blocks",
                     times.len()
                 )));
             }
+            let mut key: Vec<Option<i64>> = vec![None; n];
+            let mut key_value: BTreeMap<i64, f64> = BTreeMap::new();
             let cutoff = periods.map(|t| f64::from(t) + 0.5);
             for (b, &t) in times.iter().enumerate() {
                 if !t.is_finite() || cutoff.is_some_and(|c| t > c) {
@@ -281,33 +318,33 @@ fn ordering(
                 key[b] = Some(k);
                 key_value.insert(k, k as f64 / 100.0);
             }
-        }
-    }
-    graph.check_covers(|b| key[b].is_some())?;
-    for b in 0..n {
-        let Some(kb) = key[b] else { continue };
-        for &p in graph.predecessors(b as u32) {
-            match key[p as usize] {
-                Some(kp) if kp <= kb => {}
-                _ => {
-                    return Err(MineplanningError::InvalidInput(format!(
-                        "the ordering is not precedence-monotone: block {b} needs block {p}, \
-                         which is outside the envelope or ordered later"
-                    )));
+            graph.check_covers(|b| key[b].is_some())?;
+            for b in 0..n {
+                let Some(kb) = key[b] else { continue };
+                for &p in graph.predecessors(b as u32) {
+                    match key[p as usize] {
+                        Some(kp) if kp <= kb => {}
+                        _ => {
+                            return Err(MineplanningError::InvalidInput(format!(
+                                "the ordering is not precedence-monotone: block {b} needs block {p}, \
+                                 which is outside the envelope or ordered later"
+                            )));
+                        }
+                    }
                 }
             }
+            let keys: Vec<i64> = key_value.keys().copied().collect();
+            let values: Vec<f64> = key_value.values().copied().collect();
+            let rank = key
+                .iter()
+                .map(|k| match k {
+                    Some(k) => keys.binary_search(k).map(|r| r as u32).unwrap_or(OUTSIDE),
+                    None => OUTSIDE,
+                })
+                .collect();
+            Ok(Ordering { rank, values })
         }
     }
-    let keys: Vec<i64> = key_value.keys().copied().collect();
-    let values: Vec<f64> = key_value.values().copied().collect();
-    let rank = key
-        .iter()
-        .map(|k| match k {
-            Some(k) => keys.binary_search(k).map(|r| r as u32).unwrap_or(OUTSIDE),
-            None => OUTSIDE,
-        })
-        .collect();
-    Ok(Ordering { rank, values })
 }
 
 /// Weighted sum of squared errors of contiguous value groups from prefix sums.
@@ -337,11 +374,13 @@ impl SegmentCost {
         Self { w, p, q }
     }
 
+    #[inline]
     fn mass(&self, i: usize, j: usize) -> f64 {
         self.w[j] - self.w[i]
     }
 
     /// Cost of values `i..j` (half open).
+    #[inline]
     fn sse(&self, i: usize, j: usize) -> f64 {
         let m = self.mass(i, j);
         if m <= 0.0 {
@@ -352,11 +391,11 @@ impl SegmentCost {
     }
 }
 
-fn backtrack_ends(arg: &[Vec<usize>], k: usize, mut j: usize) -> Vec<usize> {
+fn backtrack_ends_flat(arg: &[usize], stride: usize, k: usize, mut j: usize) -> Vec<usize> {
     let mut ends = vec![0; k];
     for kk in (1..=k).rev() {
         ends[kk - 1] = j;
-        j = arg[kk][j];
+        j = arg[kk * stride + j];
     }
     ends
 }
@@ -382,35 +421,91 @@ pub fn cluster_phases_dp(
     let hi = bounds_ratio.1 * total / k as f64;
     let tol = 1e-12 * total.abs().max(1.0);
     let inf = f64::INFINITY;
-    let mut d = vec![vec![inf; n + 1]; k + 1];
-    let mut arg = vec![vec![usize::MAX; n + 1]; k + 1];
-    d[0][0] = 0.0;
-    for kk in 1..=k {
-        for j in kk..=n {
-            let mut best = inf;
-            let mut best_i = usize::MAX;
-            for i in (kk - 1..j).rev() {
-                let m = cost.mass(i, j);
-                if m > hi + tol {
-                    break;
-                }
-                if m < lo - tol || d[kk - 1][i] == inf {
-                    continue;
-                }
-                let c = d[kk - 1][i] + cost.sse(i, j);
-                if c < best {
-                    best = c;
-                    best_i = i;
-                }
-            }
-            d[kk][j] = best;
-            arg[kk][j] = best_i;
+    let stride = n + 1;
+
+    // Precompute monotone two-pointer feasible `i` windows `[win_lo[j], win_hi[j])`
+    // where `lo - tol <= mass(i, j) <= hi + tol`.
+    let mut win_lo = vec![0usize; stride];
+    let mut win_hi = vec![0usize; stride];
+    let mut ptr_lo = 0usize;
+    let mut ptr_hi = 0usize;
+    for j in 1..=n {
+        while ptr_lo < j && cost.mass(ptr_lo, j) > hi + tol {
+            ptr_lo += 1;
         }
+        if ptr_hi < ptr_lo {
+            ptr_hi = ptr_lo;
+        }
+        while ptr_hi < j && cost.mass(ptr_hi, j) >= lo - tol {
+            ptr_hi += 1;
+        }
+        win_lo[j] = ptr_lo;
+        win_hi[j] = ptr_hi;
     }
-    if d[k][n] == inf {
+
+    let mut d_prev = vec![inf; stride];
+    let mut d_cur = vec![inf; stride];
+    let mut arg = vec![usize::MAX; (k + 1) * stride];
+    d_prev[0] = 0.0;
+
+    let use_par = n >= 256;
+    for kk in 1..=k {
+        d_cur[..kk].fill(inf);
+        let arg_row = &mut arg[kk * stride..(kk + 1) * stride];
+        let min_i = kk - 1;
+        if use_par {
+            d_cur[kk..=n]
+                .par_iter_mut()
+                .zip(arg_row[kk..=n].par_iter_mut())
+                .enumerate()
+                .for_each(|(off, (dj, aj))| {
+                    let j = kk + off;
+                    let i_start = win_lo[j].max(min_i);
+                    let i_end = win_hi[j].min(j);
+                    let mut best = inf;
+                    let mut best_i = usize::MAX;
+                    // Descending `i` with strict `<` preserves exact largest-`i` tie-breaking.
+                    for i in (i_start..i_end).rev() {
+                        let prev = d_prev[i];
+                        if prev == inf {
+                            continue;
+                        }
+                        let c = prev + cost.sse(i, j);
+                        if c < best {
+                            best = c;
+                            best_i = i;
+                        }
+                    }
+                    *dj = best;
+                    *aj = best_i;
+                });
+        } else {
+            for j in kk..=n {
+                let i_start = win_lo[j].max(min_i);
+                let i_end = win_hi[j].min(j);
+                let mut best = inf;
+                let mut best_i = usize::MAX;
+                for i in (i_start..i_end).rev() {
+                    let prev = d_prev[i];
+                    if prev == inf {
+                        continue;
+                    }
+                    let c = prev + cost.sse(i, j);
+                    if c < best {
+                        best = c;
+                        best_i = i;
+                    }
+                }
+                d_cur[j] = best;
+                arg_row[j] = best_i;
+            }
+        }
+        std::mem::swap(&mut d_prev, &mut d_cur);
+    }
+    if d_prev[n] == inf {
         return None;
     }
-    Some((backtrack_ends(&arg, k, n), d[k][n]))
+    Some((backtrack_ends_flat(&arg, stride, k, n), d_prev[n]))
 }
 
 /// Shell matching: the `k` cut ends whose cumulative masses are closest (least
@@ -425,33 +520,39 @@ fn match_shells(masses: &[f64], k: usize) -> Vec<usize> {
     let total = w[n];
     let target = |i: usize| i as f64 * total / k as f64;
     let inf = f64::INFINITY;
-    // d[i][j]: best cost with cut i ending at j.
-    let mut d = vec![vec![inf; n + 1]; k + 1];
-    let mut arg = vec![vec![0usize; n + 1]; k + 1];
-    d[0][0] = 0.0;
+    let stride = n + 1;
+    let mut d_prev = vec![inf; stride];
+    let mut d_cur = vec![inf; stride];
+    let mut arg = vec![0usize; (k + 1) * stride];
+    d_prev[0] = 0.0;
     for i in 1..=k {
+        d_cur.fill(inf);
+        let arg_row = &mut arg[i * stride..(i + 1) * stride];
+        let mut best_prev = inf;
+        let mut best_prev_idx = 0usize;
         for j in i..=n {
+            let p = j - 1;
+            if d_prev[p] < best_prev {
+                best_prev = d_prev[p];
+                best_prev_idx = p;
+            }
             if i == k && j != n {
                 continue;
             }
-            let c = (w[j] - target(i)).powi(2);
-            for prev in (i - 1)..j {
-                if d[i - 1][prev] == inf {
-                    continue;
-                }
-                let v = d[i - 1][prev] + c;
-                if v < d[i][j] {
-                    d[i][j] = v;
-                    arg[i][j] = prev;
-                }
+            if best_prev != inf {
+                let c = (w[j] - target(i)).powi(2);
+                d_cur[j] = best_prev + c;
+                arg_row[j] = best_prev_idx;
             }
         }
+        std::mem::swap(&mut d_prev, &mut d_cur);
     }
-    backtrack_ends(&arg, k, n)
+    backtrack_ends_flat(&arg, stride, k, n)
 }
 
 /// Largest subset of `set` closed under `graph`: drop every member with a
 /// predecessor outside, then every dependent of a dropped member.
+#[cfg(test)]
 fn largest_closed_subset(graph: &PrecedenceGraph, set: &mut [bool]) {
     let mut stack: Vec<u32> = Vec::new();
     for b in 0..set.len() {
@@ -478,76 +579,172 @@ fn largest_closed_subset(graph: &PrecedenceGraph, set: &mut [bool]) {
 struct Benches {
     nx: usize,
     ny: usize,
-    cell: Vec<usize>,
-    bench: Vec<usize>,
+    slice_len: usize,
+    is_regular: bool,
+    cell: Vec<u32>,
+    bench: Vec<u32>,
     nodes_of_bench: Vec<Range<usize>>,
 }
 
 impl Benches {
     fn new(grid: &BlockGrid) -> Self {
         let (nx, ny) = (grid.nx() as usize, grid.ny() as usize);
-        let n = grid.n_blocks();
-        let mut cell = Vec::with_capacity(n);
-        let mut bench = Vec::with_capacity(n);
-        for b in 0..n {
-            let (ix, iy, iz) = grid.ijk_of_node(b);
-            cell.push(ix as usize + nx * iy as usize);
-            bench.push(iz as usize);
-        }
+        let slice_len = nx * ny;
+        let is_regular = grid.layout == Layout::Regular;
+        let (cell, bench) = if is_regular {
+            (Vec::new(), Vec::new())
+        } else {
+            let n = grid.n_blocks();
+            let mut cell = Vec::with_capacity(n);
+            let mut bench = Vec::with_capacity(n);
+            for b in 0..n {
+                let (ix, iy, iz) = grid.ijk_of_node(b);
+                cell.push((ix as usize + nx * iy as usize) as u32);
+                bench.push(iz);
+            }
+            (cell, bench)
+        };
         let nodes_of_bench = (0..grid.nz()).map(|iz| grid.bench_node_range(iz)).collect();
         Self {
             nx,
             ny,
+            slice_len,
+            is_regular,
             cell,
             bench,
             nodes_of_bench,
         }
     }
+
+    #[inline]
+    fn cell_in_bench(&self, b: usize, z: usize) -> usize {
+        if self.is_regular {
+            b - z * self.slice_len
+        } else {
+            self.cell[b] as usize
+        }
+    }
+
+    #[inline]
+    fn bench_of(&self, b: usize) -> usize {
+        if self.is_regular {
+            b / self.slice_len
+        } else {
+            self.bench[b] as usize
+        }
+    }
 }
 
-/// Shrink the candidate cumulative phase `cand` (a superset of the closed
+/// Shrink the candidate cumulative phase `cand` (a closed superset of the closed
 /// `prev`) until every bench increment over `prev` is a union of width discs
 /// and the set is closed.
 fn shrinking_deferral(
     graph: &PrecedenceGraph,
     benches: &Benches,
-    disc: &[(i32, i32)],
+    disc_runs: &DiscRuns,
     prev: &[bool],
     cand: &mut [bool],
-    weight: &dyn Fn(usize) -> f64,
+    weight: &(impl Fn(usize) -> f64 + Sync),
     rules: &PushbackRules,
 ) -> Result<(), MineplanningError> {
     let (nx, ny) = (benches.nx, benches.ny);
-    let mut mask = vec![false; nx * ny];
-    let mut w = vec![0.0; nx * ny];
-    loop {
-        let mut changed = false;
-        for nodes in &benches.nodes_of_bench {
-            let inc: Vec<usize> = nodes.clone().filter(|&b| cand[b] && !prev[b]).collect();
-            if inc.is_empty() {
-                continue;
+    let nz = benches.nodes_of_bench.len();
+    let check_weights = rules.width_method == WidthMethod::Mip;
+    let mut dirty_bench = vec![true; nz];
+    let mut active_benches: Vec<usize> = Vec::with_capacity(nz);
+    let mut dropped: Vec<u32> = Vec::new();
+    let mut seq_scratch = MorphScratch::default();
+
+    let process_bench = |z: usize,
+                         cand: &[bool],
+                         scratch: &mut MorphScratch|
+     -> Result<Vec<u32>, MineplanningError> {
+        let nodes = &benches.nodes_of_bench[z];
+        let mut has_any = false;
+        scratch.ensure(nx, ny);
+        scratch.clear_input();
+        for b in nodes.clone() {
+            if cand[b] && !prev[b] {
+                scratch.set_input(benches.cell_in_bench(b, z), nx);
+                has_any = true;
             }
-            mask.fill(false);
-            for &b in &inc {
-                mask[benches.cell[b]] = true;
-                w[benches.cell[b]] = weight(b);
-            }
-            let kept = match rules.width_method {
-                WidthMethod::Morphology => open(&mask, nx, ny, disc),
-                WidthMethod::Mip => min_width_mip(&mask, &w, nx, ny, disc, &rules.mip)?,
-            };
-            for &b in &inc {
-                if !kept[benches.cell[b]] {
-                    cand[b] = false;
-                    changed = true;
+        }
+        if !has_any {
+            return Ok(Vec::new());
+        }
+        disc_runs.open_bits_into(nx, ny, scratch);
+        let mut bench_dropped = Vec::new();
+        for b in nodes.clone() {
+            if cand[b] && !prev[b] {
+                let cell = benches.cell_in_bench(b, z);
+                if !scratch.get_output(cell, nx) {
+                    bench_dropped.push(b as u32);
+                } else if check_weights {
+                    let w = weight(b);
+                    if !(w.is_finite() && w > 0.0) {
+                        return Err(MineplanningError::InvalidInput(format!(
+                            "minimum-width weight of bench cell {cell} must be finite and > 0; got {w}"
+                        )));
+                    }
                 }
             }
         }
-        let before = cand.iter().filter(|&&c| c).count();
-        largest_closed_subset(graph, cand);
-        changed |= cand.iter().filter(|&&c| c).count() != before;
-        if !changed {
+        Ok(bench_dropped)
+    };
+
+    loop {
+        active_benches.clear();
+        for (z, dirty) in dirty_bench.iter_mut().enumerate() {
+            if *dirty {
+                active_benches.push(z);
+                *dirty = false;
+            }
+        }
+        if active_benches.is_empty() {
             return Ok(());
+        }
+
+        let per_bench_dropped: Vec<Vec<u32>> = if active_benches.len() >= 2 && nx * ny >= 64 {
+            active_benches
+                .par_iter()
+                .map_init(MorphScratch::default, |scratch, &z| {
+                    process_bench(z, cand, scratch)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            active_benches
+                .iter()
+                .map(|&z| process_bench(z, cand, &mut seq_scratch))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        dropped.clear();
+        for bd in per_bench_dropped {
+            for b in bd {
+                if cand[b as usize] {
+                    cand[b as usize] = false;
+                    dropped.push(b);
+                }
+            }
+        }
+        if dropped.is_empty() {
+            return Ok(());
+        }
+
+        // Incremental reverse-DFS closure propagation seeded only from newly dropped blocks.
+        // Opening is idempotent, so only benches that lose a block via closure propagation
+        // need to be re-opened on the next pass.
+        while let Some(u) = dropped.pop() {
+            for &s in graph.successors(u) {
+                let si = s as usize;
+                if cand[si] {
+                    cand[si] = false;
+                    dropped.push(s);
+                    if !prev[si] {
+                        dirty_bench[benches.bench_of(si)] = true;
+                    }
+                }
+            }
         }
     }
 }
@@ -556,38 +753,66 @@ fn shrinking_deferral(
 /// along precedence arcs and same-bench edge-adjacent cells, ordered by ascending
 /// tonnage-weighted mean ordering value, then by smallest block id.
 fn increment_components(
+    grid: &BlockGrid,
     graph: &PrecedenceGraph,
     benches: &Benches,
     members: &[usize],
     rank_value: &dyn Fn(usize) -> f64,
     tonnes: &[f64],
+    pos: &mut [u32],
 ) -> Vec<Vec<usize>> {
-    let pos: std::collections::HashMap<usize, usize> =
-        members.iter().enumerate().map(|(i, &b)| (b, i)).collect();
-    let mut uf = UnionFind::new(members.len());
-    let mut by_cell: std::collections::HashMap<(usize, usize), usize> = Default::default();
     for (i, &b) in members.iter().enumerate() {
-        by_cell.insert((benches.bench[b], benches.cell[b]), i);
+        pos[b] = i as u32;
     }
+    let mut uf = UnionFind::new(members.len());
     let nx = benches.nx;
+    let ny = benches.ny;
+    let slice_len = benches.slice_len;
     for (i, &b) in members.iter().enumerate() {
         for &p in graph.predecessors(b as u32) {
-            if let Some(&j) = pos.get(&(p as usize)) {
-                uf.union(i, j);
+            let j = pos[p as usize];
+            if j != u32::MAX {
+                uf.union(i, j as usize);
             }
         }
-        let (z, c) = (benches.bench[b], benches.cell[b]);
-        let (ix, iy) = (c % nx, c / nx);
-        if ix + 1 < nx
-            && let Some(&j) = by_cell.get(&(z, c + 1))
-        {
-            uf.union(i, j);
+        if benches.is_regular {
+            let c = b % slice_len;
+            let iy = c / nx;
+            let ix = c - iy * nx;
+            if ix + 1 < nx {
+                let j = pos[b + 1];
+                if j != u32::MAX {
+                    uf.union(i, j as usize);
+                }
+            }
+            if iy + 1 < ny {
+                let j = pos[b + nx];
+                if j != u32::MAX {
+                    uf.union(i, j as usize);
+                }
+            }
+        } else {
+            let (ix, iy, iz) = grid.ijk_of_node(b);
+            if (ix as usize) + 1 < nx
+                && let Some(nb) = grid.node_at(ix as i32 + 1, iy as i32, iz as i32)
+            {
+                let j = pos[nb as usize];
+                if j != u32::MAX {
+                    uf.union(i, j as usize);
+                }
+            }
+            if (iy as usize) + 1 < ny
+                && let Some(nb) = grid.node_at(ix as i32, iy as i32 + 1, iz as i32)
+            {
+                let j = pos[nb as usize];
+                if j != u32::MAX {
+                    uf.union(i, j as usize);
+                }
+            }
         }
-        if iy + 1 < benches.ny
-            && let Some(&j) = by_cell.get(&(z, c + nx))
-        {
-            uf.union(i, j);
-        }
+    }
+    for &b in members {
+        pos[b] = u32::MAX;
     }
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (i, &b) in members.iter().enumerate() {
@@ -697,6 +922,7 @@ pub fn select_pushbacks(
 
     let benches = Benches::new(grid);
     let disc = disc_offsets(rules.min_pushback_width_m, grid.size[0], grid.size[1]);
+    let disc_runs = DiscRuns::new(&disc);
     let mut prev = vec![false; n];
     let mut phases: Vec<Vec<usize>> = Vec::new();
     let mut dropped = dropped_raw;
@@ -713,7 +939,9 @@ pub fn select_pushbacks(
             .map(|b| prev[b] || (ord.rank[b] != OUTSIDE && (ord.rank[b] as usize) < e))
             .collect();
         let weight = |b: usize| val.tonnes[b].max(1e-6) * (tau - v_of(b) + span).max(1e-6);
-        shrinking_deferral(graph, &benches, &disc, &prev, &mut cand, &weight, rules)?;
+        shrinking_deferral(
+            graph, &benches, &disc_runs, &prev, &mut cand, &weight, rules,
+        )?;
         let inc: Vec<usize> = (0..n).filter(|&b| cand[b] && !prev[b]).collect();
         if inc.is_empty() {
             dropped += 1;
@@ -735,8 +963,17 @@ pub fn select_pushbacks(
     let mut phase_of_block = vec![-1i32; n];
     let mut component_tonnes_per_phase = Vec::with_capacity(phases.len());
     let mut phase_parent = Vec::new();
+    let mut pos_scratch = vec![u32::MAX; n];
     for (p, inc) in phases.iter().enumerate() {
-        let comps = increment_components(graph, &benches, inc, &v_of, &val.tonnes);
+        let comps = increment_components(
+            grid,
+            graph,
+            &benches,
+            inc,
+            &v_of,
+            &val.tonnes,
+            &mut pos_scratch,
+        );
         component_tonnes_per_phase.push(
             comps
                 .iter()

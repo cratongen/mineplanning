@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use mineplanning_core::{
     BlockGrid, BlockValuation, Column, EconomicModel, MineplanningError, NeumaierSum,
-    ScenarioAttributes, Table, evaluate_economics, evaluate_expected_economics, from_json_str,
-    to_json_string,
+    ScenarioAttributes, Table, evaluate_economics_slices, evaluate_expected_economics,
+    from_json_str, to_json_string,
 };
 use mineplanning_solver::{
     PrecedenceGraph, PseudoflowWorkspace, SelectionRule, SolveRecord, pseudoflow::run_workspace,
@@ -110,13 +110,108 @@ pub(crate) fn solve_closure_step(
     Ok((mask, record))
 }
 
-/// Assemble a [`PitResult`] from a closure `mask`, `val`, and `record`.
-pub fn pit_result_from_valuation(
-    revenue_factor: f64,
-    mask: Vec<bool>,
-    val: &BlockValuation,
-    record: SolveRecord,
-) -> PitResult {
+pub(crate) fn solve_closure_step_with_threshold(
+    workspace: &mut Option<PseudoflowWorkspace>,
+    graph: &PrecedenceGraph,
+    weights: &[f64],
+    tie_threshold: f64,
+    rule: SelectionRule,
+    warm_start: bool,
+) -> Result<(Vec<bool>, SolveRecord), MineplanningError> {
+    if let Some(ws) = workspace.as_mut() {
+        ws.warm_update_with(graph, weights, tie_threshold)?;
+        let record = run_workspace(graph, ws, rule, true)?;
+        return Ok((ws.closure_mask(graph), record));
+    }
+    let mut ws = PseudoflowWorkspace::with_tie_threshold(graph, weights, tie_threshold)?;
+    let record = run_workspace(graph, &mut ws, rule, false)?;
+    let mask = ws.closure_mask(graph);
+    if warm_start {
+        *workspace = Some(ws);
+    }
+    Ok((mask, record))
+}
+
+/// Induced subgraph `G[keep]` retaining kept nodes in strictly ascending order.
+pub(crate) struct InducedSubgraph {
+    pub(crate) graph: PrecedenceGraph,
+    /// `nodes[local]` is the original full-graph node id (strictly increasing).
+    pub(crate) nodes: Vec<u32>,
+}
+
+/// Build the induced subgraph on nodes where `keep[u]` is true. When `parent_orig`
+/// is `Some`, `nodes` stores the composed mapping back to the root full graph.
+pub(crate) fn induce_subgraph(
+    graph: &PrecedenceGraph,
+    keep: &[bool],
+    parent_orig: Option<&[u32]>,
+) -> Result<InducedSubgraph, MineplanningError> {
+    let n = graph.n_nodes() as usize;
+    debug_assert_eq!(keep.len(), n);
+    let mut local_of = vec![u32::MAX; n];
+    let mut nodes = Vec::new();
+    for (u, &on) in keep.iter().enumerate() {
+        if on {
+            local_of[u] = nodes.len() as u32;
+            nodes.push(match parent_orig {
+                Some(orig) => orig[u],
+                None => u as u32,
+            });
+        }
+    }
+    let m = nodes.len();
+    if m == 0 {
+        return Ok(InducedSubgraph {
+            graph: PrecedenceGraph::from_arcs(0, Vec::new())?,
+            nodes,
+        });
+    }
+    let mut lengths = Vec::with_capacity(m);
+    let mut targets = Vec::new();
+    let mut all_ascending = true;
+    for (u, &lu) in local_of.iter().enumerate() {
+        if lu == u32::MAX {
+            continue;
+        }
+        let start = targets.len();
+        for &v in graph.predecessors(u as u32) {
+            let lv = local_of[v as usize];
+            if lv != u32::MAX {
+                if lv <= lu {
+                    all_ascending = false;
+                }
+                targets.push(lv);
+            }
+        }
+        lengths.push((targets.len() - start) as u32);
+    }
+    let sub_graph = if all_ascending {
+        let sub_covered = graph.covered().map(|c| {
+            keep.iter()
+                .enumerate()
+                .filter_map(|(u, &on)| on.then_some(c[u]))
+                .collect()
+        });
+        PrecedenceGraph::from_ascending_lists(m as u32, vec![(lengths, targets)], sub_covered)?
+    } else {
+        let mut arcs = Vec::with_capacity(targets.len());
+        let mut pos = 0usize;
+        for (lu, &len) in lengths.iter().enumerate() {
+            let end = pos + len as usize;
+            for &lv in &targets[pos..end] {
+                arcs.push((lu as u32, lv));
+            }
+            pos = end;
+        }
+        PrecedenceGraph::from_arcs(m as u32, arcs)?
+    };
+    Ok(InducedSubgraph {
+        graph: sub_graph,
+        nodes,
+    })
+}
+
+fn pit_totals(mask: &[bool], val: &BlockValuation) -> (f64, f64, f64, f64, f64) {
     let mut total_tonnes = NeumaierSum::new();
     let mut ore_tonnes = NeumaierSum::new();
     let mut waste_tonnes = NeumaierSum::new();
@@ -135,15 +230,48 @@ pub fn pit_result_from_valuation(
     let ore_t = ore_tonnes.total();
     let waste_t = waste_tonnes.total();
     let strip_ratio = if ore_t > 0.0 { waste_t / ore_t } else { 0.0 };
+    (tot_t, ore_t, waste_t, strip_ratio, total_value.total())
+}
+
+/// Assemble a [`PitResult`] from a closure `mask`, `val`, and `record`.
+pub fn pit_result_from_valuation(
+    revenue_factor: f64,
+    mask: Vec<bool>,
+    val: &BlockValuation,
+    record: SolveRecord,
+) -> PitResult {
+    let (total_tonnes, ore_tonnes, waste_tonnes, strip_ratio, total_value) = pit_totals(&mask, val);
     PitResult {
         revenue_factor,
         mask,
-        total_tonnes: tot_t,
-        ore_tonnes: ore_t,
-        waste_tonnes: waste_t,
+        total_tonnes,
+        ore_tonnes,
+        waste_tonnes,
         strip_ratio,
-        total_value: total_value.total(),
+        total_value,
         destination_idx: val.destination_idx.clone(),
+        record,
+    }
+}
+
+/// Assemble a [`PitResult`] moving `val.destination_idx` without cloning it.
+pub(crate) fn pit_result_from_owned_valuation(
+    revenue_factor: f64,
+    mask: Vec<bool>,
+    val: BlockValuation,
+    record: SolveRecord,
+) -> PitResult {
+    let (total_tonnes, ore_tonnes, waste_tonnes, strip_ratio, total_value) =
+        pit_totals(&mask, &val);
+    PitResult {
+        revenue_factor,
+        mask,
+        total_tonnes,
+        ore_tonnes,
+        waste_tonnes,
+        strip_ratio,
+        total_value,
+        destination_idx: val.destination_idx,
         record,
     }
 }
@@ -158,9 +286,34 @@ pub fn solve_ultimate_pit(
     revenue_factor: f64,
     rule: SelectionRule,
 ) -> Result<PitResult, MineplanningError> {
+    let grade_slices: Vec<(&str, &[f64])> = grades
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    solve_ultimate_pit_slices(
+        grid,
+        graph,
+        econ,
+        density,
+        &grade_slices,
+        revenue_factor,
+        rule,
+    )
+}
+
+/// Zero-copy slice version of [`solve_ultimate_pit`].
+pub fn solve_ultimate_pit_slices(
+    grid: &BlockGrid,
+    graph: &PrecedenceGraph,
+    econ: &EconomicModel,
+    density: &[f64],
+    grades: &[(&str, &[f64])],
+    revenue_factor: f64,
+    rule: SelectionRule,
+) -> Result<PitResult, MineplanningError> {
     check_nodes(grid, graph)?;
-    let val = evaluate_economics(grid, econ, density, grades, Some(revenue_factor))?;
-    closure_pit(graph, &val, revenue_factor, rule)
+    let val = evaluate_economics_slices(grid, econ, density, grades, Some(revenue_factor))?;
+    closure_pit_owned(graph, val, revenue_factor, rule)
 }
 
 /// Solve the expected-value ultimate pit over realisations: block weights
@@ -175,7 +328,7 @@ pub fn solve_ultimate_pit_expected(
 ) -> Result<PitResult, MineplanningError> {
     check_nodes(grid, graph)?;
     let val = evaluate_expected_economics(grid, econ, attrs, Some(revenue_factor))?;
-    closure_pit(graph, &val, revenue_factor, rule)
+    closure_pit_owned(graph, val, revenue_factor, rule)
 }
 
 pub(crate) fn check_nodes(
@@ -192,12 +345,17 @@ pub(crate) fn check_nodes(
     Ok(())
 }
 
-fn closure_pit(
+fn closure_pit_owned(
     graph: &PrecedenceGraph,
-    val: &BlockValuation,
+    val: BlockValuation,
     revenue_factor: f64,
     rule: SelectionRule,
 ) -> Result<PitResult, MineplanningError> {
     let (mask, _, record) = solve_max_closure(graph, &val.value, rule)?;
-    Ok(pit_result_from_valuation(revenue_factor, mask, val, record))
+    Ok(pit_result_from_owned_valuation(
+        revenue_factor,
+        mask,
+        val,
+        record,
+    ))
 }
