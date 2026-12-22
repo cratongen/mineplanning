@@ -31,6 +31,9 @@ too_many_arguments = "allow"
 # `!(x > 0.0)` also rejects NaN, which is the point of those guards.
 neg_cmp_op_on_partial_ord = "allow"
 
+[profile.release]
+lto = "thin"
+
 [profile.test]
 opt-level = 3
 

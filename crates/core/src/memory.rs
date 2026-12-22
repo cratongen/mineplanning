@@ -9,10 +9,12 @@ pub struct NeumaierSum {
 }
 
 impl NeumaierSum {
+    #[inline]
     pub fn new() -> Self {
         Self::default()
     }
 
+    #[inline]
     pub fn add(&mut self, x: f64) {
         let t = self.sum + x;
         if self.sum.abs() >= x.abs() {
@@ -23,10 +25,12 @@ impl NeumaierSum {
         self.sum = t;
     }
 
+    #[inline]
     pub fn total(self) -> f64 {
         self.sum + self.c
     }
 
+    #[inline]
     pub fn sum(iter: impl IntoIterator<Item = f64>) -> f64 {
         iter.into_iter().collect::<Self>().total()
     }

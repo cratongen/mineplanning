@@ -1,4 +1,5 @@
 /// Single SplitMix64 finalizer step.
+#[inline]
 pub const fn splitmix64_mix(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -6,6 +7,7 @@ pub const fn splitmix64_mix(mut z: u64) -> u64 {
 }
 
 /// Deterministic float in `[0, 1)` from a 64-bit integer via SplitMix64.
+#[inline]
 pub fn splitmix64_unit(z: u64) -> f64 {
     (splitmix64_mix(z) >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
 }
@@ -17,10 +19,12 @@ pub struct SplitMix64 {
 }
 
 impl SplitMix64 {
+    #[inline]
     pub const fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
+    #[inline]
     pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         splitmix64_mix(self.state)
@@ -35,6 +39,7 @@ pub struct Xoshiro256PlusPlus {
 }
 
 impl Xoshiro256PlusPlus {
+    #[inline]
     pub fn seed(seed: u64) -> Self {
         let mut mix = SplitMix64::new(seed);
         Self {
@@ -49,10 +54,12 @@ impl Xoshiro256PlusPlus {
 
     /// Independent stream for one numbered draw. `index` is mixed into the seed
     /// before SplitMix64 runs, so stream `i` does not depend on stream `i - 1`.
+    #[inline]
     pub fn stream(seed: u64, index: u64) -> Self {
         Self::seed(seed ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15))
     }
 
+    #[inline]
     pub fn next_u64(&mut self) -> u64 {
         let result = self.s[0]
             .wrapping_add(self.s[3])

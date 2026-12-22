@@ -1,6 +1,89 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 
 use crate::error::MineplanningError;
+use crate::rng::splitmix64_mix;
+
+/// Fast zero-dependency hasher for `u64` parent cell indices in sparse masked grids.
+#[derive(Clone, Copy, Debug, Default)]
+struct SplitMixBuildHasher;
+
+struct SplitMixHasher(u64);
+
+impl BuildHasher for SplitMixBuildHasher {
+    type Hasher = SplitMixHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SplitMixHasher(0)
+    }
+}
+
+impl Hasher for SplitMixHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut acc = self.0;
+        for &b in bytes {
+            acc = splitmix64_mix(acc ^ u64::from(b));
+        }
+        self.0 = acc;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = splitmix64_mix(i);
+    }
+}
+
+/// Branchless exact unsigned division of any `u64` by a non-zero `u32` using a
+/// Granlund-Montgomery reciprocal multiplier (zero hardware `div` instructions).
+#[derive(Clone, Copy, Debug)]
+struct FastDivU32 {
+    d: u64,
+    m_lo: u64,
+    sh1: u32,
+    sh2: u32,
+}
+
+impl FastDivU32 {
+    const fn new(d: u32) -> Self {
+        debug_assert!(d >= 1);
+        let d64 = d as u64;
+        if d == 1 {
+            return Self {
+                d: 1,
+                m_lo: 0,
+                sh1: 0,
+                sh2: 0,
+            };
+        }
+        // l = ceil(log2(d)), so 2^(l-1) < d <= 2^l and 1 <= l <= 32.
+        let l = 32 - (d - 1).leading_zeros();
+        let d128 = d64 as u128;
+        // m = ceil(2^(64 + l) / d) = 2^64 + m_lo, with 0 <= m_lo < 2^64.
+        let m = (1u128 << (64 + l)).div_ceil(d128);
+        let m_lo = (m - (1u128 << 64)) as u64;
+        Self {
+            d: d64,
+            m_lo,
+            sh1: 1,
+            sh2: l - 1,
+        }
+    }
+
+    #[inline]
+    fn div_rem(&self, x: u64) -> (u64, u32) {
+        let t = ((u128::from(x) * u128::from(self.m_lo)) >> 64) as u64;
+        let q = (((x - t) >> self.sh1) + t) >> self.sh2;
+        let r = (x - q * self.d) as u32;
+        (q, r)
+    }
+}
 
 /// `regular` is one node per parent cell. `masked` keeps a strictly increasing
 /// subset of those cells. Sub-blocked models are [`SubBlocks`] of a regular parent grid.
@@ -22,6 +105,11 @@ pub struct BlockGrid {
     /// Parent linear index of each masked row. Empty when `layout` is regular.
     index: Vec<u64>,
     lookup: Lookup,
+    div_nx: FastDivU32,
+    div_ny: FastDivU32,
+    /// Clamped axis bounds `count[k].min(0x8000_0000)` so `node_at` rejects both
+    /// negative and out-of-range `i32` coordinates in 3 unsigned comparisons.
+    bound: [u32; 3],
     pub crs: Option<String>,
     pub length_unit: Option<String>,
 }
@@ -33,7 +121,7 @@ enum Lookup {
     Identity,
     /// One entry per parent cell, `ABSENT` where the mask has no block.
     Dense(Vec<u32>),
-    Sparse(HashMap<u64, u32>),
+    Sparse(HashMap<u64, u32, SplitMixBuildHasher>),
 }
 
 const ABSENT: u32 = u32::MAX;
@@ -66,6 +154,13 @@ impl BlockGrid {
             layout: Layout::Regular,
             index: Vec::new(),
             lookup: Lookup::Identity,
+            div_nx: FastDivU32::new(count[0]),
+            div_ny: FastDivU32::new(count[1]),
+            bound: [
+                count[0].min(0x8000_0000),
+                count[1].min(0x8000_0000),
+                count[2].min(0x8000_0000),
+            ],
             crs,
             length_unit,
         })
@@ -91,7 +186,10 @@ impl BlockGrid {
         let mut lookup = if parent_n / DENSE_RATIO <= index.len() as u64 {
             Lookup::Dense(vec![ABSENT; parent_n as usize])
         } else {
-            Lookup::Sparse(HashMap::with_capacity(index.len()))
+            Lookup::Sparse(HashMap::with_capacity_and_hasher(
+                index.len(),
+                SplitMixBuildHasher,
+            ))
         };
         let mut prev: Option<u64> = None;
         for (row, &parent) in index.iter().enumerate() {
@@ -124,11 +222,19 @@ impl BlockGrid {
             layout: Layout::Masked,
             index,
             lookup,
+            div_nx: FastDivU32::new(count[0]),
+            div_ny: FastDivU32::new(count[1]),
+            bound: [
+                count[0].min(0x8000_0000),
+                count[1].min(0x8000_0000),
+                count[2].min(0x8000_0000),
+            ],
             crs,
             length_unit,
         })
     }
 
+    #[inline]
     pub fn n_blocks(&self) -> usize {
         match self.layout {
             Layout::Regular => {
@@ -138,52 +244,59 @@ impl BlockGrid {
         }
     }
 
+    #[inline]
     pub fn nx(&self) -> u32 {
         self.count[0]
     }
 
+    #[inline]
     pub fn ny(&self) -> u32 {
         self.count[1]
     }
 
+    #[inline]
     pub fn nz(&self) -> u32 {
         self.count[2]
     }
 
     /// `(nz, ny, nx)`, the C-contiguous 3D view of a regular column.
+    #[inline]
     pub fn shape(&self) -> (usize, usize, usize) {
         (self.nz() as usize, self.ny() as usize, self.nx() as usize)
     }
 
+    #[inline]
     pub fn cell_volume(&self) -> f64 {
         self.size[0] * self.size[1] * self.size[2]
     }
 
     /// `z0 + (nz - 0.5) * dz`, the default depth-cost reference.
+    #[inline]
     pub fn top_centroid_z(&self) -> f64 {
         let nz = self.nz();
         self.origin[2] + (f64::from(nz) - 0.5) * self.size[2]
     }
 
+    #[inline]
     pub fn centroid_z(&self, iz: u32) -> f64 {
         self.origin[2] + (f64::from(iz) + 0.5) * self.size[2]
     }
 
+    #[inline]
     pub fn parent_linear(&self, ix: u32, iy: u32, iz: u32) -> u64 {
         let nx = u64::from(self.nx());
         let ny = u64::from(self.ny());
         u64::from(ix) + nx * (u64::from(iy) + ny * u64::from(iz))
     }
 
+    #[inline]
     pub fn ijk(&self, parent: u64) -> (u32, u32, u32) {
-        let nx = u64::from(self.nx());
-        let ny = u64::from(self.ny());
-        let ix = (parent % nx) as u32;
-        let iy = ((parent / nx) % ny) as u32;
-        let iz = (parent / (nx * ny)) as u32;
-        (ix, iy, iz)
+        let (q, ix) = self.div_nx.div_rem(parent);
+        let (iz, iy) = self.div_ny.div_rem(q);
+        (ix, iy, iz as u32)
     }
 
+    #[inline]
     pub fn ijk_of_node(&self, node: usize) -> (u32, u32, u32) {
         match self.layout {
             Layout::Regular => self.ijk(node as u64),
@@ -192,6 +305,7 @@ impl BlockGrid {
     }
 
     /// Contiguous node-index range for bench `iz` (nodes are ordered by ascending `parent_linear`).
+    #[inline]
     pub fn bench_node_range(&self, iz: u32) -> std::ops::Range<usize> {
         let per = u64::from(self.nx()) * u64::from(self.ny());
         let lo = u64::from(iz) * per;
@@ -210,6 +324,7 @@ impl BlockGrid {
     }
 
     /// Rejects tilted grids (non-zero dip or rake) and returns the grid's vertical azimuth.
+    #[inline]
     pub fn check_level_benches(&self, context: &str) -> Result<f64, MineplanningError> {
         if self.rotation[1] != 0.0 || self.rotation[2] != 0.0 {
             return Err(MineplanningError::InvalidInput(format!(
@@ -222,18 +337,19 @@ impl BlockGrid {
 
     /// Node id of parent cell `(ix, iy, iz)`, or `None` when the cell is outside
     /// the grid or absent from a mask.
+    #[inline]
     pub fn node_at(&self, ix: i32, iy: i32, iz: i32) -> Option<u32> {
-        if ix < 0 || iy < 0 || iz < 0 {
+        let (ux, uy, uz) = (ix as u32, iy as u32, iz as u32);
+        if ux >= self.bound[0] || uy >= self.bound[1] || uz >= self.bound[2] {
             return None;
         }
-        let (ix, iy, iz) = (ix as u32, iy as u32, iz as u32);
-        if ix >= self.nx() || iy >= self.ny() || iz >= self.nz() {
-            return None;
-        }
-        let parent = self.parent_linear(ix, iy, iz);
+        let parent = self.parent_linear(ux, uy, uz);
         match &self.lookup {
             Lookup::Identity => Some(parent as u32),
-            Lookup::Dense(table) => Some(table[parent as usize]).filter(|&node| node != ABSENT),
+            Lookup::Dense(table) => {
+                let node = table[parent as usize];
+                if node != ABSENT { Some(node) } else { None }
+            }
             Lookup::Sparse(map) => map.get(&parent).copied(),
         }
     }
@@ -364,39 +480,50 @@ impl SubBlocks {
         Ok(Self { parent, lo, hi })
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.parent.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.parent.is_empty()
     }
 
+    #[inline]
     pub fn parent(&self) -> &[u64] {
         &self.parent
     }
 
+    #[inline]
     pub fn lo(&self) -> &[[f64; 3]] {
         &self.lo
     }
 
+    #[inline]
     pub fn hi(&self) -> &[[f64; 3]] {
         &self.hi
     }
 
     /// Rows of the sub-blocks in parent cell `p`.
+    #[inline]
     pub fn of_parent(&self, p: u64) -> std::ops::Range<usize> {
         self.parent.partition_point(|&q| q < p)..self.parent.partition_point(|&q| q <= p)
     }
 
     /// Volume of sub-block `i` on `grid`.
+    #[inline]
     pub fn volume(&self, grid: &BlockGrid, i: usize) -> f64 {
-        (0..3)
-            .map(|k| (self.hi[i][k] - self.lo[i][k]) * grid.size[k])
-            .product()
+        let lo = self.lo[i];
+        let hi = self.hi[i];
+        let dx = (hi[0] - lo[0]) * grid.size[0];
+        let dy = (hi[1] - lo[1]) * grid.size[1];
+        let dz = (hi[2] - lo[2]) * grid.size[2];
+        dx * dy * dz
     }
 
     /// Centroid elevation of sub-block `i` on `grid` (a turn about the vertical leaves it).
+    #[inline]
     pub fn centroid_z(&self, grid: &BlockGrid, i: usize) -> f64 {
         let iz = grid.ijk(self.parent[i]).2;
         grid.origin[2] + (f64::from(iz) + 0.5 * (self.lo[i][2] + self.hi[i][2])) * grid.size[2]
@@ -405,7 +532,106 @@ impl SubBlocks {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockGrid, SubBlocks};
+    use super::{BlockGrid, FastDivU32, SubBlocks};
+    use crate::rng::splitmix64_mix;
+
+    #[test]
+    fn fast_div_matches_exact_division_and_remainder() {
+        let divisors = [
+            1u32,
+            2,
+            3,
+            4,
+            5,
+            7,
+            8,
+            9,
+            10,
+            15,
+            16,
+            17,
+            31,
+            32,
+            63,
+            64,
+            100,
+            255,
+            256,
+            1000,
+            65535,
+            65536,
+            1_000_000,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        let mut xs = vec![
+            0u64,
+            1,
+            2,
+            3,
+            6,
+            7,
+            8,
+            u64::from(u32::MAX) - 1,
+            u64::from(u32::MAX),
+            u64::from(u32::MAX) + 1,
+            (1u64 << 40) - 1,
+            1u64 << 40,
+            u64::MAX - 2,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for i in 0..256u64 {
+            xs.push(splitmix64_mix(0xD1B5_4A32_D192_ED03 ^ i));
+        }
+        for &d in &divisors {
+            let fd = FastDivU32::new(d);
+            let d64 = u64::from(d);
+            for &x in &xs {
+                let (q, r) = fd.div_rem(x);
+                assert_eq!(q, x / d64, "quotient mismatch for x={x}, d={d}");
+                assert_eq!(r, (x % d64) as u32, "remainder mismatch for x={x}, d={d}");
+            }
+            // Boundary values around multiples of d.
+            for mult in [1u64, 2, 100, u64::MAX / d64] {
+                let base = mult * d64;
+                for delta in [-1i64, 0, 1] {
+                    if let Some(x) = base.checked_add_signed(delta) {
+                        let (q, r) = fd.div_rem(x);
+                        assert_eq!(q, x / d64, "quotient mismatch for x={x}, d={d}");
+                        assert_eq!(r, (x % d64) as u32, "remainder mismatch for x={x}, d={d}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ijk_matches_naive_div_rem_across_grid_shapes() {
+        for count in [[1, 1, 1], [7, 13, 19], [64, 32, 16], [100, 97, 53]] {
+            let grid = BlockGrid::regular([0.0; 3], [1.0; 3], count, [0.0; 3], None, None).unwrap();
+            let nx = u64::from(count[0]);
+            let ny = u64::from(count[1]);
+            let total = nx * ny * u64::from(count[2]);
+            let step = (total / 4096).max(1);
+            let mut p = 0;
+            while p < total {
+                let naive = (
+                    (p % nx) as u32,
+                    ((p / nx) % ny) as u32,
+                    (p / (nx * ny)) as u32,
+                );
+                assert_eq!(grid.ijk(p), naive, "ijk mismatch at p={p} for {count:?}");
+                p += step;
+            }
+            assert_eq!(
+                grid.ijk(total - 1),
+                (count[0] - 1, count[1] - 1, count[2] - 1)
+            );
+        }
+    }
 
     #[test]
     fn x_is_fastest_and_origin_is_the_minimum_corner() {

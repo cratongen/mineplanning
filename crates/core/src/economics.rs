@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MineplanningError, from_json_str, to_json_string};
-use crate::grid::{BlockGrid, SubBlocks};
+use crate::grid::{BlockGrid, Layout, SubBlocks};
 use crate::table::{Column, Table};
 
 /// Fixed chunk length. Parallel fills split on this size, not on the thread count.
@@ -374,13 +374,16 @@ impl Table {
 struct EvalDest {
     index: usize,
     kind: DestinationKind,
+    /// Constant mining + processing cost per tonne.
     unit_cost: f64,
     mining: f64,
-    processing: f64,
     depth: f64,
-    reference_z: Option<f64>,
-    price: f64,
-    selling: f64,
+    /// Resolved reference elevation (`dest.reference_z.unwrap_or(default_z)`).
+    z_ref: f64,
+    /// Precomputed `scale * recovery * (price - selling)`.
+    scale_rec_net: f64,
+    /// Precomputed `lambda * scale * recovery * (price - selling)`.
+    rev_coeff: f64,
     recovery: f64,
     scale: f64,
     /// Indices into the attribute list. `None` for waste.
@@ -397,6 +400,7 @@ struct Attribute {
 }
 
 impl Attribute {
+    #[inline]
     fn check(&self, value: f64, i: usize) -> Result<(), MineplanningError> {
         if value.is_finite() && (self.signed || value >= 0.0) {
             return Ok(());
@@ -409,14 +413,49 @@ impl Attribute {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Row {
-    value: f64,
-    destination_idx: i32,
-    tonnes: f64,
-    ore_tonnes: f64,
-    contained_metal: f64,
-    recovered_metal: f64,
+#[inline]
+fn alloc_valuation(n: usize) -> BlockValuation {
+    // Zero-initialized Vecs defer physical page commit until each rayon worker
+    // writes its own CHUNK slice (parallel OS first-touch on Windows and Linux).
+    BlockValuation {
+        value: vec![0.0; n],
+        destination_idx: vec![0; n],
+        tonnes: vec![0.0; n],
+        ore_tonnes: vec![0.0; n],
+        contained_metal: vec![0.0; n],
+        recovered_metal: vec![0.0; n],
+    }
+}
+
+#[inline]
+fn min_indexed_err<K: Ord>(
+    a: Option<(K, MineplanningError)>,
+    b: Option<(K, MineplanningError)>,
+) -> Option<(K, MineplanningError)> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(ea), Some(eb)) => Some(if ea.0 <= eb.0 { ea } else { eb }),
+    }
+}
+
+#[inline]
+fn use_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn find_grade<'a>(grades: &[(&str, &'a [f64])], name: &str) -> Option<&'a [f64]> {
+    grades
+        .iter()
+        .find(|&&(k, _)| k == name)
+        .map(|&(_, col)| col)
 }
 
 /// Value every block. `grades` is keyed by attribute name. `revenue_factor`
@@ -428,16 +467,245 @@ pub fn evaluate_economics(
     grades: &BTreeMap<String, Vec<f64>>,
     revenue_factor: Option<f64>,
 ) -> Result<BlockValuation, MineplanningError> {
+    let grade_slices: Vec<(&str, &[f64])> = grades
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    evaluate_economics_slices(grid, econ, density, &grade_slices, revenue_factor)
+}
+
+/// Zero-copy slice version of [`evaluate_economics`].
+pub fn evaluate_economics_slices(
+    grid: &BlockGrid,
+    econ: &EconomicModel,
+    density: &[f64],
+    grades: &[(&str, &[f64])],
+    revenue_factor: Option<f64>,
+) -> Result<BlockValuation, MineplanningError> {
+    let n = grid.n_blocks();
+    if density.len() != n {
+        return Err(MineplanningError::InvalidInput(format!(
+            "density length {} does not match the block count {n}",
+            density.len()
+        )));
+    }
+    for &(name, values) in grades {
+        if values.len() != n {
+            return Err(MineplanningError::InvalidInput(format!(
+                "grade {name} length {} does not match the block count {n}",
+                values.len()
+            )));
+        }
+    }
+    let lambda = econ.lambda(revenue_factor)?;
+    let default_z = grid.top_centroid_z();
+    let (eval_dests, attributes) = routing(grid, econ, lambda, default_z, |name| {
+        find_grade(grades, name).is_some()
+    })?;
+    let grade_cols: Vec<&[f64]> = attributes
+        .iter()
+        .map(|a| find_grade(grades, &a.name).expect("attribute checked in routing"))
+        .collect();
+
     let volume = grid.cell_volume();
-    value_blocks(
-        grid,
-        econ,
-        grid.n_blocks(),
-        density,
-        grades,
-        revenue_factor,
-        |i| (volume, grid.centroid_z(grid.ijk_of_node(i).2)),
-    )
+    let any_depth_cost = eval_dests.iter().any(|d| d.depth != 0.0);
+    let has_value_attrs = eval_dests
+        .iter()
+        .any(|d| d.revenue_slot.is_some() || d.cost_slot.is_some());
+
+    let mut out = alloc_valuation(n);
+
+    if !any_depth_cost && !has_value_attrs {
+        let avx2 = use_avx2_fma();
+        let first_err = out
+            .value
+            .par_chunks_mut(CHUNK)
+            .zip(out.destination_idx.par_chunks_mut(CHUNK))
+            .zip(out.tonnes.par_chunks_mut(CHUNK))
+            .zip(out.ore_tonnes.par_chunks_mut(CHUNK))
+            .zip(out.contained_metal.par_chunks_mut(CHUNK))
+            .zip(out.recovered_metal.par_chunks_mut(CHUNK))
+            .enumerate()
+            .map(
+                |(chunk, (((((val_c, dest_c), ton_c), ore_c), cont_c), rec_c))| {
+                    let base = chunk * CHUNK;
+                    #[cfg(target_arch = "x86_64")]
+                    if avx2 {
+                        // SAFETY: guarded by runtime AVX2 + FMA feature detection.
+                        return unsafe {
+                            eval_chunk_avx2_fma(
+                                base,
+                                density,
+                                &grade_cols,
+                                &attributes,
+                                &eval_dests,
+                                volume,
+                                val_c,
+                                dest_c,
+                                ton_c,
+                                ore_c,
+                                cont_c,
+                                rec_c,
+                            )
+                        };
+                    }
+                    let _ = avx2;
+                    eval_chunk_fast_scalar(
+                        base,
+                        density,
+                        &grade_cols,
+                        &attributes,
+                        &eval_dests,
+                        volume,
+                        val_c,
+                        dest_c,
+                        ton_c,
+                        ore_c,
+                        cont_c,
+                        rec_c,
+                    )
+                },
+            )
+            .reduce(|| None, min_indexed_err);
+        if let Some((_, err)) = first_err {
+            return Err(err);
+        }
+        return Ok(out);
+    }
+
+    let is_regular = grid.layout == Layout::Regular;
+    let slice_len = (grid.nx() as usize) * (grid.ny() as usize);
+
+    let first_err = out
+        .value
+        .par_chunks_mut(CHUNK)
+        .zip(out.destination_idx.par_chunks_mut(CHUNK))
+        .zip(out.tonnes.par_chunks_mut(CHUNK))
+        .zip(out.ore_tonnes.par_chunks_mut(CHUNK))
+        .zip(out.contained_metal.par_chunks_mut(CHUNK))
+        .zip(out.recovered_metal.par_chunks_mut(CHUNK))
+        .enumerate()
+        .map(
+            |(chunk, (((((val_c, dest_c), ton_c), ore_c), cont_c), rec_c))| {
+                let base = chunk * CHUNK;
+                let len = val_c.len();
+                if !any_depth_cost {
+                    for k in 0..len {
+                        let i = base + k;
+                        let rho = match check_density(density[i], i) {
+                            Ok(r) => r,
+                            Err(e) => return Some((i, e)),
+                        };
+                        if is_air_density(rho) {
+                            dest_c[k] = -1;
+                            continue;
+                        }
+                        for (slot, col) in grade_cols.iter().enumerate() {
+                            if let Err(e) = attributes[slot].check(col[i], i) {
+                                return Some((i, e));
+                            }
+                        }
+                        let tonnes = rho * volume;
+                        let (v, d_idx, ore, cont, rec) = route_general(
+                            tonnes,
+                            |slot| grade_cols[slot][i],
+                            &eval_dests,
+                            lambda,
+                            0.0,
+                            false,
+                        );
+                        val_c[k] = v;
+                        dest_c[k] = d_idx;
+                        ton_c[k] = tonnes;
+                        ore_c[k] = ore;
+                        cont_c[k] = cont;
+                        rec_c[k] = rec;
+                    }
+                } else if is_regular {
+                    let mut iz = (base / slice_len) as u32;
+                    let mut rem = slice_len - (base % slice_len);
+                    let mut z = grid.centroid_z(iz);
+                    for k in 0..len {
+                        let i = base + k;
+                        let cur_z = z;
+                        rem -= 1;
+                        if rem == 0 {
+                            iz += 1;
+                            rem = slice_len;
+                            z = grid.centroid_z(iz);
+                        }
+                        let rho = match check_density(density[i], i) {
+                            Ok(r) => r,
+                            Err(e) => return Some((i, e)),
+                        };
+                        if is_air_density(rho) {
+                            dest_c[k] = -1;
+                            continue;
+                        }
+                        for (slot, col) in grade_cols.iter().enumerate() {
+                            if let Err(e) = attributes[slot].check(col[i], i) {
+                                return Some((i, e));
+                            }
+                        }
+                        let tonnes = rho * volume;
+                        let (v, d_idx, ore, cont, rec) = route_general(
+                            tonnes,
+                            |slot| grade_cols[slot][i],
+                            &eval_dests,
+                            lambda,
+                            cur_z,
+                            true,
+                        );
+                        val_c[k] = v;
+                        dest_c[k] = d_idx;
+                        ton_c[k] = tonnes;
+                        ore_c[k] = ore;
+                        cont_c[k] = cont;
+                        rec_c[k] = rec;
+                    }
+                } else {
+                    for k in 0..len {
+                        let i = base + k;
+                        let rho = match check_density(density[i], i) {
+                            Ok(r) => r,
+                            Err(e) => return Some((i, e)),
+                        };
+                        if is_air_density(rho) {
+                            dest_c[k] = -1;
+                            continue;
+                        }
+                        for (slot, col) in grade_cols.iter().enumerate() {
+                            if let Err(e) = attributes[slot].check(col[i], i) {
+                                return Some((i, e));
+                            }
+                        }
+                        let tonnes = rho * volume;
+                        let cur_z = grid.centroid_z(grid.ijk_of_node(i).2);
+                        let (v, d_idx, ore, cont, rec) = route_general(
+                            tonnes,
+                            |slot| grade_cols[slot][i],
+                            &eval_dests,
+                            lambda,
+                            cur_z,
+                            true,
+                        );
+                        val_c[k] = v;
+                        dest_c[k] = d_idx;
+                        ton_c[k] = tonnes;
+                        ore_c[k] = ore;
+                        cont_c[k] = cont;
+                        rec_c[k] = rec;
+                    }
+                }
+                None
+            },
+        )
+        .reduce(|| None, min_indexed_err);
+
+    if let Some((_, err)) = first_err {
+        return Err(err);
+    }
+    Ok(out)
 }
 
 /// Value the sub-blocks of `grid`, one density and grade per sub-block. Each sub-block is
@@ -452,34 +720,30 @@ pub fn evaluate_subblock_economics(
     grades: &BTreeMap<String, Vec<f64>>,
     revenue_factor: Option<f64>,
 ) -> Result<BlockValuation, MineplanningError> {
-    value_blocks(
-        grid,
-        econ,
-        subs.len(),
-        density,
-        grades,
-        revenue_factor,
-        |i| (subs.volume(grid, i), subs.centroid_z(grid, i)),
-    )
+    let grade_slices: Vec<(&str, &[f64])> = grades
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    evaluate_subblock_economics_slices(grid, subs, econ, density, &grade_slices, revenue_factor)
 }
 
-/// Routes `n` blocks; `place(i)` is the volume and centroid elevation of block `i`.
-fn value_blocks(
+/// Zero-copy slice version of [`evaluate_subblock_economics`].
+pub fn evaluate_subblock_economics_slices(
     grid: &BlockGrid,
+    subs: &SubBlocks,
     econ: &EconomicModel,
-    n: usize,
     density: &[f64],
-    grades: &BTreeMap<String, Vec<f64>>,
+    grades: &[(&str, &[f64])],
     revenue_factor: Option<f64>,
-    place: impl Fn(usize) -> (f64, f64) + Sync,
 ) -> Result<BlockValuation, MineplanningError> {
+    let n = subs.len();
     if density.len() != n {
         return Err(MineplanningError::InvalidInput(format!(
             "density length {} does not match the block count {n}",
             density.len()
         )));
     }
-    for (name, values) in grades {
+    for &(name, values) in grades {
         if values.len() != n {
             return Err(MineplanningError::InvalidInput(format!(
                 "grade {name} length {} does not match the block count {n}",
@@ -488,43 +752,106 @@ fn value_blocks(
         }
     }
     let lambda = econ.lambda(revenue_factor)?;
-    let (eval_dests, attributes) = routing(grid, econ, |name| grades.contains_key(name))?;
     let default_z = grid.top_centroid_z();
-
+    let (eval_dests, attributes) = routing(grid, econ, lambda, default_z, |name| {
+        find_grade(grades, name).is_some()
+    })?;
     let grade_cols: Vec<&[f64]> = attributes
         .iter()
-        .map(|a| grades[&a.name].as_slice())
+        .map(|a| find_grade(grades, &a.name).expect("attribute checked in routing"))
         .collect();
 
-    for i in 0..n {
-        if is_air_density(check_density(density[i], i)?) {
-            continue;
-        }
-        for (slot, col) in grade_cols.iter().enumerate() {
-            attributes[slot].check(col[i], i)?;
-        }
-    }
+    let any_depth_cost = eval_dests.iter().any(|d| d.depth != 0.0);
+    let has_value_attrs = eval_dests
+        .iter()
+        .any(|d| d.revenue_slot.is_some() || d.cost_slot.is_some());
+    let avx2 = !any_depth_cost && !has_value_attrs && use_avx2_fma();
 
-    let mut rows = vec![Row::default(); n];
-    rows.par_chunks_mut(CHUNK)
+    let mut out = alloc_valuation(n);
+    let first_err = out
+        .value
+        .par_chunks_mut(CHUNK)
+        .zip(out.destination_idx.par_chunks_mut(CHUNK))
+        .zip(out.tonnes.par_chunks_mut(CHUNK))
+        .zip(out.ore_tonnes.par_chunks_mut(CHUNK))
+        .zip(out.contained_metal.par_chunks_mut(CHUNK))
+        .zip(out.recovered_metal.par_chunks_mut(CHUNK))
         .enumerate()
-        .for_each(|(chunk, part)| {
-            let base = chunk * CHUNK;
-            for (k, row) in part.iter_mut().enumerate() {
-                let i = base + k;
-                let (volume, z) = place(i);
-                *row = route(
-                    density[i],
-                    |slot| grade_cols[slot][i],
-                    &eval_dests,
-                    lambda,
-                    volume,
-                    z,
-                    default_z,
-                );
-            }
-        });
-    Ok(collect_rows(rows))
+        .map(
+            |(chunk, (((((val_c, dest_c), ton_c), ore_c), cont_c), rec_c))| {
+                let base = chunk * CHUNK;
+                let len = val_c.len();
+                #[cfg(target_arch = "x86_64")]
+                if avx2 {
+                    // SAFETY: guarded by runtime AVX2 + FMA feature detection.
+                    return unsafe {
+                        eval_subblock_chunk_fast_fma(
+                            grid,
+                            subs,
+                            base,
+                            density,
+                            &grade_cols,
+                            &attributes,
+                            &eval_dests,
+                            val_c,
+                            dest_c,
+                            ton_c,
+                            ore_c,
+                            cont_c,
+                            rec_c,
+                        )
+                    };
+                }
+                let _ = avx2;
+                for k in 0..len {
+                    let i = base + k;
+                    let rho = match check_density(density[i], i) {
+                        Ok(r) => r,
+                        Err(e) => return Some((i, e)),
+                    };
+                    if is_air_density(rho) {
+                        dest_c[k] = -1;
+                        continue;
+                    }
+                    for (slot, col) in grade_cols.iter().enumerate() {
+                        if let Err(e) = attributes[slot].check(col[i], i) {
+                            return Some((i, e));
+                        }
+                    }
+                    let tonnes = rho * subs.volume(grid, i);
+                    let (v, d_idx, ore, cont, rec) = if !any_depth_cost && !has_value_attrs {
+                        route_fast_scalar(tonnes, |slot| grade_cols[slot][i], &eval_dests)
+                    } else {
+                        let z = if any_depth_cost {
+                            subs.centroid_z(grid, i)
+                        } else {
+                            0.0
+                        };
+                        route_general(
+                            tonnes,
+                            |slot| grade_cols[slot][i],
+                            &eval_dests,
+                            lambda,
+                            z,
+                            any_depth_cost,
+                        )
+                    };
+                    val_c[k] = v;
+                    dest_c[k] = d_idx;
+                    ton_c[k] = tonnes;
+                    ore_c[k] = ore;
+                    cont_c[k] = cont;
+                    rec_c[k] = rec;
+                }
+                None
+            },
+        )
+        .reduce(|| None, min_indexed_err);
+
+    if let Some((_, err)) = first_err {
+        return Err(err);
+    }
+    Ok(out)
 }
 
 /// Block attributes over `n_scenarios` realisations. `density` and each grade array hold
@@ -564,37 +891,58 @@ impl ScenarioAttributes<'_> {
     /// Checks `n_scenarios`, `probabilities`, and every density/grade array length, returning
     /// the resolved probability vector of length `n_scenarios`.
     pub fn validate_probabilities(&self, n_blocks: usize) -> Result<Vec<f64>, MineplanningError> {
-        let s = self.n_scenarios;
-        if s == 0 {
-            return Err(MineplanningError::InvalidInput(
-                "n_scenarios must be at least 1".into(),
-            ));
-        }
-        scenario_stride(self.density.len(), n_blocks, s, "density")?;
-        for (name, values) in self.grades {
-            scenario_stride(values.len(), n_blocks, s, &format!("grade {name}"))?;
-        }
-        match self.probabilities {
-            Some(p) => {
-                if p.len() != s {
-                    return Err(MineplanningError::InvalidInput(format!(
-                        "probabilities has {} values for {s} realisations",
-                        p.len()
-                    )));
-                }
-                check_probabilities(p)?;
-                Ok(p.to_vec())
+        let grade_slices: Vec<(&str, &[f64])> = self
+            .grades
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        validate_scenario_probabilities(
+            self.density,
+            &grade_slices,
+            self.n_scenarios,
+            self.probabilities,
+            n_blocks,
+        )
+    }
+}
+
+fn validate_scenario_probabilities(
+    density: &[f64],
+    grades: &[(&str, &[f64])],
+    n_scenarios: usize,
+    probabilities: Option<&[f64]>,
+    n_blocks: usize,
+) -> Result<Vec<f64>, MineplanningError> {
+    let s = n_scenarios;
+    if s == 0 {
+        return Err(MineplanningError::InvalidInput(
+            "n_scenarios must be at least 1".into(),
+        ));
+    }
+    scenario_stride(density.len(), n_blocks, s, "density")?;
+    for &(name, values) in grades {
+        scenario_stride(values.len(), n_blocks, s, &format!("grade {name}"))?;
+    }
+    match probabilities {
+        Some(p) => {
+            if p.len() != s {
+                return Err(MineplanningError::InvalidInput(format!(
+                    "probabilities has {} values for {s} realisations",
+                    p.len()
+                )));
             }
-            None => Ok(vec![1.0 / s as f64; s]),
+            check_probabilities(p)?;
+            Ok(p.to_vec())
         }
+        None => Ok(vec![1.0 / s as f64; s]),
     }
 }
 
 fn scenario_stride(len: usize, n: usize, s: usize, what: &str) -> Result<usize, MineplanningError> {
-    if len == n * s {
-        Ok(s)
-    } else if len == n {
+    if len == n {
         Ok(0)
+    } else if len == n * s {
+        Ok(s)
     } else {
         Err(MineplanningError::InvalidInput(format!(
             "{what} has {len} values; pass N = {n} or N * S = {} block-major values",
@@ -614,75 +962,47 @@ struct ScenarioPlan<'a> {
     eval_dests: Vec<EvalDest>,
     attributes: Vec<Attribute>,
     grade_cols: Vec<(&'a [f64], usize)>,
+    any_depth_cost: bool,
+    has_value_attrs: bool,
 }
 
 impl<'a> ScenarioPlan<'a> {
     fn build(
         grid: &BlockGrid,
         econ: &EconomicModel,
-        attrs: &ScenarioAttributes<'a>,
+        density: &[f64],
+        grades: &[(&str, &'a [f64])],
+        n_scenarios: usize,
         revenue_factor: Option<f64>,
     ) -> Result<Self, MineplanningError> {
-        let (n, s) = (grid.n_blocks(), attrs.n_scenarios);
-        let rho_stride = scenario_stride(attrs.density.len(), n, s, "density")?;
+        let (n, s) = (grid.n_blocks(), n_scenarios);
+        let rho_stride = scenario_stride(density.len(), n, s, "density")?;
         let lambda = econ.lambda(revenue_factor)?;
-        let (eval_dests, attributes) = routing(grid, econ, |name| attrs.grades.contains_key(name))?;
+        let default_z = grid.top_centroid_z();
+        let (eval_dests, attributes) = routing(grid, econ, lambda, default_z, |name| {
+            find_grade(grades, name).is_some()
+        })?;
         let mut grade_cols = Vec::with_capacity(attributes.len());
         for Attribute { name, .. } in &attributes {
-            let col = attrs.grades[name].as_slice();
+            let col = find_grade(grades, name).expect("attribute checked in routing");
             grade_cols.push((
                 col,
                 scenario_stride(col.len(), n, s, &format!("grade {name}"))?,
             ));
         }
+        let any_depth_cost = eval_dests.iter().any(|d| d.depth != 0.0);
+        let has_value_attrs = eval_dests
+            .iter()
+            .any(|d| d.revenue_slot.is_some() || d.cost_slot.is_some());
         Ok(Self {
             rho_stride,
             lambda,
             eval_dests,
             attributes,
             grade_cols,
+            any_depth_cost,
+            has_value_attrs,
         })
-    }
-
-    fn check_block_scenario(
-        &self,
-        density: &[f64],
-        i: usize,
-        k: usize,
-    ) -> Result<(), MineplanningError> {
-        if is_air_density(check_density(
-            density[scenario_at(self.rho_stride, i, k)],
-            i,
-        )?) {
-            return Ok(());
-        }
-        for (slot, &(col, st)) in self.grade_cols.iter().enumerate() {
-            self.attributes[slot].check(col[scenario_at(st, i, k)], i)?;
-        }
-        Ok(())
-    }
-
-    fn route_at(
-        &self,
-        density: &[f64],
-        i: usize,
-        k: usize,
-        volume: f64,
-        z: f64,
-        default_z: f64,
-    ) -> Row {
-        route(
-            density[scenario_at(self.rho_stride, i, k)],
-            |slot| {
-                let (col, st) = self.grade_cols[slot];
-                col[scenario_at(st, i, k)]
-            },
-            &self.eval_dests,
-            self.lambda,
-            volume,
-            z,
-            default_z,
-        )
     }
 }
 
@@ -694,29 +1014,181 @@ pub fn evaluate_realisation_economics(
     k: usize,
     revenue_factor: Option<f64>,
 ) -> Result<BlockValuation, MineplanningError> {
-    let (n, s) = (grid.n_blocks(), attrs.n_scenarios);
+    let grade_slices: Vec<(&str, &[f64])> = attrs
+        .grades
+        .iter()
+        .map(|(name, values)| (name.as_str(), values.as_slice()))
+        .collect();
+    evaluate_realisation_economics_slices(
+        grid,
+        econ,
+        attrs.density,
+        &grade_slices,
+        attrs.n_scenarios,
+        k,
+        revenue_factor,
+    )
+}
+
+/// Zero-copy slice version of [`evaluate_realisation_economics`].
+pub fn evaluate_realisation_economics_slices(
+    grid: &BlockGrid,
+    econ: &EconomicModel,
+    density: &[f64],
+    grades: &[(&str, &[f64])],
+    n_scenarios: usize,
+    k: usize,
+    revenue_factor: Option<f64>,
+) -> Result<BlockValuation, MineplanningError> {
+    let (n, s) = (grid.n_blocks(), n_scenarios);
     if k >= s {
         return Err(MineplanningError::InvalidInput(format!(
             "realisation {k} is out of range for {s} realisations"
         )));
     }
-    let plan = ScenarioPlan::build(grid, econ, attrs, revenue_factor)?;
-    for i in 0..n {
-        plan.check_block_scenario(attrs.density, i, k)?;
-    }
-    let (volume, default_z) = (grid.cell_volume(), grid.top_centroid_z());
-    let mut rows = vec![Row::default(); n];
-    rows.par_chunks_mut(CHUNK)
+    let plan = ScenarioPlan::build(grid, econ, density, grades, n_scenarios, revenue_factor)?;
+    let volume = grid.cell_volume();
+    let is_regular = grid.layout == Layout::Regular;
+    let slice_len = (grid.nx() as usize) * (grid.ny() as usize);
+    let fast_path = !plan.any_depth_cost && !plan.has_value_attrs;
+    let avx2 = fast_path && use_avx2_fma();
+
+    let mut out = alloc_valuation(n);
+    let first_err = out
+        .value
+        .par_chunks_mut(CHUNK)
+        .zip(out.destination_idx.par_chunks_mut(CHUNK))
+        .zip(out.tonnes.par_chunks_mut(CHUNK))
+        .zip(out.ore_tonnes.par_chunks_mut(CHUNK))
+        .zip(out.contained_metal.par_chunks_mut(CHUNK))
+        .zip(out.recovered_metal.par_chunks_mut(CHUNK))
         .enumerate()
-        .for_each(|(chunk, part)| {
-            let base = chunk * CHUNK;
-            for (j, row) in part.iter_mut().enumerate() {
-                let i = base + j;
-                let z = grid.centroid_z(grid.ijk_of_node(i).2);
-                *row = plan.route_at(attrs.density, i, k, volume, z, default_z);
-            }
-        });
-    Ok(collect_rows(rows))
+        .map(
+            |(chunk, (((((val_c, dest_c), ton_c), ore_c), cont_c), rec_c))| {
+                let base = chunk * CHUNK;
+                let len = val_c.len();
+                if fast_path {
+                    #[cfg(target_arch = "x86_64")]
+                    if avx2 {
+                        // SAFETY: guarded by runtime AVX2 + FMA feature detection.
+                        return unsafe {
+                            eval_realisation_chunk_fast_fma(
+                                base, density, &plan, k, volume, val_c, dest_c, ton_c, ore_c,
+                                cont_c, rec_c,
+                            )
+                        };
+                    }
+                    let _ = avx2;
+                    for j in 0..len {
+                        let i = base + j;
+                        let rho =
+                            match check_density(density[scenario_at(plan.rho_stride, i, k)], i) {
+                                Ok(r) => r,
+                                Err(e) => return Some((i, e)),
+                            };
+                        if is_air_density(rho) {
+                            dest_c[j] = -1;
+                            continue;
+                        }
+                        for (slot, &(col, st)) in plan.grade_cols.iter().enumerate() {
+                            if let Err(e) =
+                                plan.attributes[slot].check(col[scenario_at(st, i, k)], i)
+                            {
+                                return Some((i, e));
+                            }
+                        }
+                        let tonnes = rho * volume;
+                        let (v, d_idx, ore, cont, rec) = route_fast_scalar(
+                            tonnes,
+                            |slot| {
+                                let (col, st) = plan.grade_cols[slot];
+                                col[scenario_at(st, i, k)]
+                            },
+                            &plan.eval_dests,
+                        );
+                        val_c[j] = v;
+                        dest_c[j] = d_idx;
+                        ton_c[j] = tonnes;
+                        ore_c[j] = ore;
+                        cont_c[j] = cont;
+                        rec_c[j] = rec;
+                    }
+                    return None;
+                }
+
+                let mut iz = if plan.any_depth_cost && is_regular {
+                    (base / slice_len) as u32
+                } else {
+                    0
+                };
+                let mut rem = if plan.any_depth_cost && is_regular {
+                    slice_len - (base % slice_len)
+                } else {
+                    0
+                };
+                let mut z = if plan.any_depth_cost && is_regular {
+                    grid.centroid_z(iz)
+                } else {
+                    0.0
+                };
+
+                for j in 0..len {
+                    let i = base + j;
+                    let cur_z = if !plan.any_depth_cost {
+                        0.0
+                    } else if is_regular {
+                        let cz = z;
+                        rem -= 1;
+                        if rem == 0 {
+                            iz += 1;
+                            rem = slice_len;
+                            z = grid.centroid_z(iz);
+                        }
+                        cz
+                    } else {
+                        grid.centroid_z(grid.ijk_of_node(i).2)
+                    };
+                    let rho = match check_density(density[scenario_at(plan.rho_stride, i, k)], i) {
+                        Ok(r) => r,
+                        Err(e) => return Some((i, e)),
+                    };
+                    if is_air_density(rho) {
+                        dest_c[j] = -1;
+                        continue;
+                    }
+                    for (slot, &(col, st)) in plan.grade_cols.iter().enumerate() {
+                        if let Err(e) = plan.attributes[slot].check(col[scenario_at(st, i, k)], i) {
+                            return Some((i, e));
+                        }
+                    }
+                    let tonnes = rho * volume;
+                    let (v, d_idx, ore, cont, rec) = route_general(
+                        tonnes,
+                        |slot| {
+                            let (col, st) = plan.grade_cols[slot];
+                            col[scenario_at(st, i, k)]
+                        },
+                        &plan.eval_dests,
+                        plan.lambda,
+                        cur_z,
+                        plan.any_depth_cost,
+                    );
+                    val_c[j] = v;
+                    dest_c[j] = d_idx;
+                    ton_c[j] = tonnes;
+                    ore_c[j] = ore;
+                    cont_c[j] = cont;
+                    rec_c[j] = rec;
+                }
+                None
+            },
+        )
+        .reduce(|| None, min_indexed_err);
+
+    if let Some((_, err)) = first_err {
+        return Err(err);
+    }
+    Ok(out)
 }
 
 /// Expected-value valuation over realisations: `value[i] = sum_s p_s max_d f_d(a_{i,s})`,
@@ -730,55 +1202,293 @@ pub fn evaluate_expected_economics(
     attrs: &ScenarioAttributes<'_>,
     revenue_factor: Option<f64>,
 ) -> Result<BlockValuation, MineplanningError> {
-    let (n, s) = (grid.n_blocks(), attrs.n_scenarios);
-    let probs = attrs.validate_probabilities(n)?;
-    let plan = ScenarioPlan::build(grid, econ, attrs, revenue_factor)?;
-    for i in 0..n {
-        for k in 0..s {
-            plan.check_block_scenario(attrs.density, i, k)?;
-        }
-    }
-    let (volume, default_z, n_dest) = (
-        grid.cell_volume(),
-        grid.top_centroid_z(),
-        econ.destinations.len(),
-    );
-    let mut rows = vec![Row::default(); n];
-    rows.par_chunks_mut(CHUNK)
-        .enumerate()
-        .for_each(|(chunk, part)| {
-            let base = chunk * CHUNK;
-            let mut mass = vec![0.0; n_dest];
-            for (j, out) in part.iter_mut().enumerate() {
-                let i = base + j;
-                let z = grid.centroid_z(grid.ijk_of_node(i).2);
-                mass.fill(0.0);
-                let mut acc = Row::default();
-                for (k, &p) in probs.iter().enumerate() {
-                    let row = plan.route_at(attrs.density, i, k, volume, z, default_z);
-                    acc.value += p * row.value;
-                    acc.tonnes += p * row.tonnes;
-                    acc.ore_tonnes += p * row.ore_tonnes;
-                    acc.contained_metal += p * row.contained_metal;
-                    acc.recovered_metal += p * row.recovered_metal;
-                    if row.destination_idx >= 0 {
-                        mass[row.destination_idx as usize] += p;
-                    }
-                }
-                acc.destination_idx = -1;
-                let mut best = 0.0;
-                for d in &plan.eval_dests {
-                    if mass[d.index] > best {
-                        best = mass[d.index];
-                        acc.destination_idx = d.index as i32;
-                    }
-                }
-                *out = acc;
-            }
-        });
-    Ok(collect_rows(rows))
+    let grade_slices: Vec<(&str, &[f64])> = attrs
+        .grades
+        .iter()
+        .map(|(name, values)| (name.as_str(), values.as_slice()))
+        .collect();
+    evaluate_expected_economics_slices(
+        grid,
+        econ,
+        attrs.density,
+        &grade_slices,
+        attrs.n_scenarios,
+        attrs.probabilities,
+        revenue_factor,
+    )
 }
 
+/// Zero-copy slice version of [`evaluate_expected_economics`].
+pub fn evaluate_expected_economics_slices(
+    grid: &BlockGrid,
+    econ: &EconomicModel,
+    density: &[f64],
+    grades: &[(&str, &[f64])],
+    n_scenarios: usize,
+    probabilities: Option<&[f64]>,
+    revenue_factor: Option<f64>,
+) -> Result<BlockValuation, MineplanningError> {
+    let n = grid.n_blocks();
+    let probs = validate_scenario_probabilities(density, grades, n_scenarios, probabilities, n)?;
+    let plan = ScenarioPlan::build(grid, econ, density, grades, n_scenarios, revenue_factor)?;
+    let volume = grid.cell_volume();
+    let n_dest = econ.destinations.len();
+    let prob_sum: f64 = probs.iter().sum();
+    let is_regular = grid.layout == Layout::Regular;
+    let slice_len = (grid.nx() as usize) * (grid.ny() as usize);
+    let fast_no_depth = !plan.any_depth_cost && !plan.has_value_attrs;
+
+    let mut out = alloc_valuation(n);
+    let first_err = out
+        .value
+        .par_chunks_mut(CHUNK)
+        .zip(out.destination_idx.par_chunks_mut(CHUNK))
+        .zip(out.tonnes.par_chunks_mut(CHUNK))
+        .zip(out.ore_tonnes.par_chunks_mut(CHUNK))
+        .zip(out.contained_metal.par_chunks_mut(CHUNK))
+        .zip(out.recovered_metal.par_chunks_mut(CHUNK))
+        .enumerate()
+        .map(
+            |(chunk, (((((val_c, dest_c), ton_c), ore_c), cont_c), rec_c))| -> Option<((usize, usize), MineplanningError)> {
+                let base = chunk * CHUNK;
+                let len = val_c.len();
+                let mut stack_mass = [0.0_f64; 16];
+                let mut heap_mass = if n_dest > 16 {
+                    vec![0.0_f64; n_dest]
+                } else {
+                    Vec::new()
+                };
+                let mass: &mut [f64] = if n_dest <= 16 {
+                    &mut stack_mass[..n_dest]
+                } else {
+                    &mut heap_mass
+                };
+
+                let mut stack_depth = [0.0_f64; 16];
+                let mut heap_depth = if plan.any_depth_cost && n_dest > 16 {
+                    vec![0.0_f64; n_dest]
+                } else {
+                    Vec::new()
+                };
+                let depth_adj: &mut [f64] = if !plan.any_depth_cost {
+                    &mut []
+                } else if n_dest <= 16 {
+                    &mut stack_depth[..n_dest]
+                } else {
+                    &mut heap_depth
+                };
+
+                let mut iz = if plan.any_depth_cost && is_regular {
+                    (base / slice_len) as u32
+                } else {
+                    0
+                };
+                let mut rem = if plan.any_depth_cost && is_regular {
+                    slice_len - (base % slice_len)
+                } else {
+                    0
+                };
+                let mut z = if plan.any_depth_cost && is_regular {
+                    grid.centroid_z(iz)
+                } else {
+                    0.0
+                };
+
+                if plan.rho_stride == 0 {
+                    for j in 0..len {
+                        let i = base + j;
+                        let cur_z = if !plan.any_depth_cost {
+                            0.0
+                        } else if is_regular {
+                            let cz = z;
+                            rem -= 1;
+                            if rem == 0 {
+                                iz += 1;
+                                rem = slice_len;
+                                z = grid.centroid_z(iz);
+                            }
+                            cz
+                        } else {
+                            grid.centroid_z(grid.ijk_of_node(i).2)
+                        };
+                        let rho = match check_density(density[i], i) {
+                            Ok(r) => r,
+                            Err(e) => return Some(((i, 0), e)),
+                        };
+                        if is_air_density(rho) {
+                            dest_c[j] = -1;
+                            continue;
+                        }
+                        let tonnes = rho * volume;
+                        if plan.any_depth_cost {
+                            for (d_pos, d) in plan.eval_dests.iter().enumerate() {
+                                depth_adj[d_pos] = if d.depth != 0.0 {
+                                    d.depth * (d.z_ref - cur_z).max(0.0)
+                                } else {
+                                    0.0
+                                };
+                            }
+                        }
+                        mass.fill(0.0);
+                        let mut acc_val = 0.0;
+                        let mut acc_ore = 0.0;
+                        let mut acc_cont = 0.0;
+                        let mut acc_rec = 0.0;
+                        for (k, &p) in probs.iter().enumerate() {
+                            for (slot, &(col, st)) in plan.grade_cols.iter().enumerate() {
+                                if let Err(e) =
+                                    plan.attributes[slot].check(col[scenario_at(st, i, k)], i)
+                                {
+                                    return Some(((i, k), e));
+                                }
+                            }
+                            let (v, d_idx, ore, cont, rec) = if fast_no_depth {
+                                route_fast_scalar(
+                                    tonnes,
+                                    |slot| {
+                                        let (col, st) = plan.grade_cols[slot];
+                                        col[scenario_at(st, i, k)]
+                                    },
+                                    &plan.eval_dests,
+                                )
+                            } else {
+                                route_general_precomputed_depth(
+                                    tonnes,
+                                    |slot| {
+                                        let (col, st) = plan.grade_cols[slot];
+                                        col[scenario_at(st, i, k)]
+                                    },
+                                    &plan.eval_dests,
+                                    plan.lambda,
+                                    depth_adj,
+                                )
+                            };
+                            acc_val += p * v;
+                            acc_ore += p * ore;
+                            acc_cont += p * cont;
+                            acc_rec += p * rec;
+                            mass[d_idx as usize] += p;
+                        }
+                        let mut modal = -1i32;
+                        let mut best = 0.0;
+                        for d in &plan.eval_dests {
+                            if mass[d.index] > best {
+                                best = mass[d.index];
+                                modal = d.index as i32;
+                            }
+                        }
+                        val_c[j] = acc_val;
+                        dest_c[j] = modal;
+                        ton_c[j] = prob_sum * tonnes;
+                        ore_c[j] = acc_ore;
+                        cont_c[j] = acc_cont;
+                        rec_c[j] = acc_rec;
+                    }
+                } else {
+                    for j in 0..len {
+                        let i = base + j;
+                        let cur_z = if !plan.any_depth_cost {
+                            0.0
+                        } else if is_regular {
+                            let cz = z;
+                            rem -= 1;
+                            if rem == 0 {
+                                iz += 1;
+                                rem = slice_len;
+                                z = grid.centroid_z(iz);
+                            }
+                            cz
+                        } else {
+                            grid.centroid_z(grid.ijk_of_node(i).2)
+                        };
+                        if plan.any_depth_cost {
+                            for (d_pos, d) in plan.eval_dests.iter().enumerate() {
+                                depth_adj[d_pos] = if d.depth != 0.0 {
+                                    d.depth * (d.z_ref - cur_z).max(0.0)
+                                } else {
+                                    0.0
+                                };
+                            }
+                        }
+                        mass.fill(0.0);
+                        let mut acc_val = 0.0;
+                        let mut acc_ton = 0.0;
+                        let mut acc_ore = 0.0;
+                        let mut acc_cont = 0.0;
+                        let mut acc_rec = 0.0;
+                        let rho_row = i * plan.rho_stride;
+                        for (k, &p) in probs.iter().enumerate() {
+                            let rho = match check_density(density[rho_row + k], i) {
+                                Ok(r) => r,
+                                Err(e) => return Some(((i, k), e)),
+                            };
+                            if is_air_density(rho) {
+                                continue;
+                            }
+                            for (slot, &(col, st)) in plan.grade_cols.iter().enumerate() {
+                                if let Err(e) =
+                                    plan.attributes[slot].check(col[scenario_at(st, i, k)], i)
+                                {
+                                    return Some(((i, k), e));
+                                }
+                            }
+                            let tonnes = rho * volume;
+                            let (v, d_idx, ore, cont, rec) = if fast_no_depth {
+                                route_fast_scalar(
+                                    tonnes,
+                                    |slot| {
+                                        let (col, st) = plan.grade_cols[slot];
+                                        col[scenario_at(st, i, k)]
+                                    },
+                                    &plan.eval_dests,
+                                )
+                            } else {
+                                route_general_precomputed_depth(
+                                    tonnes,
+                                    |slot| {
+                                        let (col, st) = plan.grade_cols[slot];
+                                        col[scenario_at(st, i, k)]
+                                    },
+                                    &plan.eval_dests,
+                                    plan.lambda,
+                                    depth_adj,
+                                )
+                            };
+                            acc_val += p * v;
+                            acc_ton += p * tonnes;
+                            acc_ore += p * ore;
+                            acc_cont += p * cont;
+                            acc_rec += p * rec;
+                            mass[d_idx as usize] += p;
+                        }
+                        let mut modal = -1i32;
+                        let mut best = 0.0;
+                        for d in &plan.eval_dests {
+                            if mass[d.index] > best {
+                                best = mass[d.index];
+                                modal = d.index as i32;
+                            }
+                        }
+                        val_c[j] = acc_val;
+                        dest_c[j] = modal;
+                        ton_c[j] = acc_ton;
+                        ore_c[j] = acc_ore;
+                        cont_c[j] = acc_cont;
+                        rec_c[j] = acc_rec;
+                    }
+                }
+                None
+            },
+        )
+        .reduce(|| None, min_indexed_err);
+
+    if let Some((_, err)) = first_err {
+        return Err(err);
+    }
+    Ok(out)
+}
+
+#[inline]
 pub fn check_density(rho: f64, i: usize) -> Result<f64, MineplanningError> {
     if !rho.is_finite() && !rho.is_nan() {
         return Err(MineplanningError::InvalidInput(format!(
@@ -793,34 +1503,9 @@ pub fn check_density(rho: f64, i: usize) -> Result<f64, MineplanningError> {
     Ok(rho)
 }
 
+#[inline]
 pub fn is_air_density(rho: f64) -> bool {
     rho == 0.0 || rho.is_nan()
-}
-
-fn collect_rows(rows: Vec<Row>) -> BlockValuation {
-    let n = rows.len();
-    let mut value = Vec::with_capacity(n);
-    let mut destination_idx = Vec::with_capacity(n);
-    let mut tonnes = Vec::with_capacity(n);
-    let mut ore_tonnes = Vec::with_capacity(n);
-    let mut contained_metal = Vec::with_capacity(n);
-    let mut recovered_metal = Vec::with_capacity(n);
-    for row in rows {
-        value.push(row.value);
-        destination_idx.push(row.destination_idx);
-        tonnes.push(row.tonnes);
-        ore_tonnes.push(row.ore_tonnes);
-        contained_metal.push(row.contained_metal);
-        recovered_metal.push(row.recovered_metal);
-    }
-    BlockValuation {
-        value,
-        destination_idx,
-        tonnes,
-        ore_tonnes,
-        contained_metal,
-        recovered_metal,
-    }
 }
 
 /// Destinations in routing order (waste first, then ascending constant mining plus processing
@@ -828,6 +1513,8 @@ fn collect_rows(rows: Vec<Row>) -> BlockValuation {
 fn routing(
     grid: &BlockGrid,
     econ: &EconomicModel,
+    lambda: f64,
+    default_z: f64,
     has_grade: impl Fn(&str) -> bool,
 ) -> Result<(Vec<EvalDest>, Vec<Attribute>), MineplanningError> {
     grid.check_level_benches("depth costs")?;
@@ -870,16 +1557,16 @@ fn routing(
             Some(name) => Some(slot_of(name, true)?),
             None => None,
         };
+        let scale_rec_net = dest.grade_scale * dest.recovery * (dest.price - dest.selling_cost);
         eval_dests.push(EvalDest {
             index,
             kind: dest.kind,
             unit_cost: dest.unit_cost(),
             mining: dest.mining_cost_per_t,
-            processing: dest.processing_cost_per_t,
             depth: dest.depth_cost_per_t_m,
-            reference_z: dest.reference_z,
-            price: dest.price,
-            selling: dest.selling_cost,
+            z_ref: dest.reference_z.unwrap_or(default_z),
+            scale_rec_net,
+            rev_coeff: lambda * scale_rec_net,
             recovery: dest.recovery,
             scale: dest.grade_scale,
             grade_slot,
@@ -901,68 +1588,648 @@ fn routing(
     Ok((eval_dests, attributes))
 }
 
-/// Route a block of density `rho` and `volume` at centroid elevation `z` whose attribute in
-/// slot `k` is `attribute(k)`.
-fn route(
-    rho: f64,
+#[inline]
+fn route_fast_scalar(
+    tonnes: f64,
+    attribute: impl Fn(usize) -> f64,
+    dests: &[EvalDest],
+) -> (f64, i32, f64, f64, f64) {
+    let mut best_f = f64::NEG_INFINITY;
+    let mut best_pos = 0usize;
+    let mut best_grade = 0.0;
+    let mut has_best = false;
+    for (pos, dest) in dests.iter().enumerate() {
+        let (f, grade) = match dest.kind {
+            DestinationKind::Waste => (tonnes * (-dest.mining), 0.0),
+            DestinationKind::Process => {
+                let grade = attribute(dest.grade_slot.expect("process dest has a grade"));
+                (tonnes * (grade * dest.rev_coeff - dest.unit_cost), grade)
+            }
+        };
+        let replace = !has_best || f > best_f + TIE_EPS * 1.0_f64.max(best_f.abs());
+        if replace {
+            best_f = f;
+            best_pos = pos;
+            best_grade = grade;
+            has_best = true;
+        }
+    }
+    let dest = &dests[best_pos];
+    if dest.kind == DestinationKind::Process {
+        let contained = (tonnes * best_grade) * dest.scale;
+        (
+            best_f,
+            dest.index as i32,
+            tonnes,
+            contained,
+            dest.recovery * contained,
+        )
+    } else {
+        (best_f, dest.index as i32, 0.0, 0.0, 0.0)
+    }
+}
+
+#[inline]
+fn route_general(
+    tonnes: f64,
     attribute: impl Fn(usize) -> f64,
     dests: &[EvalDest],
     lambda: f64,
-    volume: f64,
     z: f64,
-    default_z: f64,
-) -> Row {
-    if is_air_density(rho) {
-        return Row {
-            destination_idx: -1,
-            ..Row::default()
-        };
-    }
-    let tonnes = rho * volume;
+    any_depth_cost: bool,
+) -> (f64, i32, f64, f64, f64) {
     let mut best_f = f64::NEG_INFINITY;
-    let mut best: Option<&EvalDest> = None;
+    let mut best_pos = 0usize;
     let mut best_grade = 0.0;
-    for dest in dests {
-        let z_ref = dest.reference_z.unwrap_or(default_z);
-        let mining = dest.mining
-            + dest.depth * (z_ref - z).max(0.0)
-            + dest.cost_slot.map_or(0.0, &attribute);
+    let mut has_best = false;
+    for (pos, dest) in dests.iter().enumerate() {
+        let depth_adj = if any_depth_cost && dest.depth != 0.0 {
+            dest.depth * (dest.z_ref - z).max(0.0)
+        } else {
+            0.0
+        };
+        let cost_extra = dest.cost_slot.map_or(0.0, &attribute);
         let (f, grade) = match dest.kind {
-            DestinationKind::Waste => (-tonnes * mining, 0.0),
+            DestinationKind::Waste => {
+                let mining = dest.mining + depth_adj + cost_extra;
+                (-tonnes * mining, 0.0)
+            }
             DestinationKind::Process => {
                 let grade = attribute(dest.grade_slot.expect("process dest has a grade"));
-                let revenue =
-                    tonnes * (grade * dest.scale) * dest.recovery * (dest.price - dest.selling)
-                        + tonnes * dest.revenue_slot.map_or(0.0, &attribute);
-                let cost = tonnes * (mining + dest.processing);
+                let rev_extra = dest.revenue_slot.map_or(0.0, &attribute);
+                let revenue = tonnes * (grade * dest.scale_rec_net) + tonnes * rev_extra;
+                let cost = tonnes * (dest.unit_cost + depth_adj + cost_extra);
                 (lambda * revenue - cost, grade)
             }
         };
-        let replace = match best {
-            None => true,
-            Some(_) => f > best_f + TIE_EPS * 1.0_f64.max(best_f.abs()),
-        };
+        let replace = !has_best || f > best_f + TIE_EPS * 1.0_f64.max(best_f.abs());
         if replace {
             best_f = f;
-            best = Some(dest);
+            best_pos = pos;
             best_grade = grade;
+            has_best = true;
         }
     }
-    let dest = best.expect("the model has a destination");
-    let ore = dest.kind == DestinationKind::Process;
-    let contained = if ore {
-        tonnes * best_grade * dest.scale
+    let dest = &dests[best_pos];
+    if dest.kind == DestinationKind::Process {
+        let contained = (tonnes * best_grade) * dest.scale;
+        (
+            best_f,
+            dest.index as i32,
+            tonnes,
+            contained,
+            dest.recovery * contained,
+        )
     } else {
-        0.0
-    };
-    Row {
-        value: best_f,
-        destination_idx: dest.index as i32,
-        tonnes,
-        ore_tonnes: if ore { tonnes } else { 0.0 },
-        contained_metal: contained,
-        recovered_metal: if ore { dest.recovery * contained } else { 0.0 },
+        (best_f, dest.index as i32, 0.0, 0.0, 0.0)
     }
+}
+
+#[inline]
+fn route_general_precomputed_depth(
+    tonnes: f64,
+    attribute: impl Fn(usize) -> f64,
+    dests: &[EvalDest],
+    lambda: f64,
+    depth_adj: &[f64],
+) -> (f64, i32, f64, f64, f64) {
+    let mut best_f = f64::NEG_INFINITY;
+    let mut best_pos = 0usize;
+    let mut best_grade = 0.0;
+    let mut has_best = false;
+    let use_depth = !depth_adj.is_empty();
+    for (pos, dest) in dests.iter().enumerate() {
+        let d_adj = if use_depth { depth_adj[pos] } else { 0.0 };
+        let cost_extra = dest.cost_slot.map_or(0.0, &attribute);
+        let (f, grade) = match dest.kind {
+            DestinationKind::Waste => {
+                let mining = dest.mining + d_adj + cost_extra;
+                (-tonnes * mining, 0.0)
+            }
+            DestinationKind::Process => {
+                let grade = attribute(dest.grade_slot.expect("process dest has a grade"));
+                let rev_extra = dest.revenue_slot.map_or(0.0, &attribute);
+                let revenue = tonnes * (grade * dest.scale_rec_net) + tonnes * rev_extra;
+                let cost = tonnes * (dest.unit_cost + d_adj + cost_extra);
+                (lambda * revenue - cost, grade)
+            }
+        };
+        let replace = !has_best || f > best_f + TIE_EPS * 1.0_f64.max(best_f.abs());
+        if replace {
+            best_f = f;
+            best_pos = pos;
+            best_grade = grade;
+            has_best = true;
+        }
+    }
+    let dest = &dests[best_pos];
+    if dest.kind == DestinationKind::Process {
+        let contained = (tonnes * best_grade) * dest.scale;
+        (
+            best_f,
+            dest.index as i32,
+            tonnes,
+            contained,
+            dest.recovery * contained,
+        )
+    } else {
+        (best_f, dest.index as i32, 0.0, 0.0, 0.0)
+    }
+}
+
+fn eval_chunk_fast_scalar(
+    base: usize,
+    density: &[f64],
+    grade_cols: &[&[f64]],
+    attributes: &[Attribute],
+    eval_dests: &[EvalDest],
+    volume: f64,
+    val_c: &mut [f64],
+    dest_c: &mut [i32],
+    ton_c: &mut [f64],
+    ore_c: &mut [f64],
+    cont_c: &mut [f64],
+    rec_c: &mut [f64],
+) -> Option<(usize, MineplanningError)> {
+    let len = val_c.len();
+    for k in 0..len {
+        let i = base + k;
+        let rho = match check_density(density[i], i) {
+            Ok(r) => r,
+            Err(e) => return Some((i, e)),
+        };
+        if is_air_density(rho) {
+            dest_c[k] = -1;
+            continue;
+        }
+        for (slot, col) in grade_cols.iter().enumerate() {
+            if let Err(e) = attributes[slot].check(col[i], i) {
+                return Some((i, e));
+            }
+        }
+        let tonnes = rho * volume;
+        let (v, d_idx, ore, cont, rec) =
+            route_fast_scalar(tonnes, |slot| grade_cols[slot][i], eval_dests);
+        val_c[k] = v;
+        dest_c[k] = d_idx;
+        ton_c[k] = tonnes;
+        ore_c[k] = ore;
+        cont_c[k] = cont;
+        rec_c[k] = rec;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn route_fast_fma(
+    tonnes: f64,
+    attribute: impl Fn(usize) -> f64,
+    dests: &[EvalDest],
+) -> (f64, i32, f64, f64, f64) {
+    let mut best_f = f64::NEG_INFINITY;
+    let mut best_pos = 0usize;
+    let mut best_grade = 0.0;
+    let mut has_best = false;
+    for (pos, dest) in dests.iter().enumerate() {
+        let (f, grade) = match dest.kind {
+            DestinationKind::Waste => (tonnes * (-dest.mining), 0.0),
+            DestinationKind::Process => {
+                let grade = attribute(dest.grade_slot.expect("process dest has a grade"));
+                (
+                    tonnes * grade.mul_add(dest.rev_coeff, -dest.unit_cost),
+                    grade,
+                )
+            }
+        };
+        let replace = !has_best || f > TIE_EPS.mul_add(1.0_f64.max(best_f.abs()), best_f);
+        if replace {
+            best_f = f;
+            best_pos = pos;
+            best_grade = grade;
+            has_best = true;
+        }
+    }
+    let dest = &dests[best_pos];
+    if dest.kind == DestinationKind::Process {
+        let contained = (tonnes * best_grade) * dest.scale;
+        (
+            best_f,
+            dest.index as i32,
+            tonnes,
+            contained,
+            dest.recovery * contained,
+        )
+    } else {
+        (best_f, dest.index as i32, 0.0, 0.0, 0.0)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn eval_range_fast_fma(
+    base: usize,
+    start_k: usize,
+    end_k: usize,
+    density: &[f64],
+    grade_cols: &[&[f64]],
+    attributes: &[Attribute],
+    eval_dests: &[EvalDest],
+    volume: f64,
+    val_c: &mut [f64],
+    dest_c: &mut [i32],
+    ton_c: &mut [f64],
+    ore_c: &mut [f64],
+    cont_c: &mut [f64],
+    rec_c: &mut [f64],
+) -> Option<(usize, MineplanningError)> {
+    for k in start_k..end_k {
+        let i = base + k;
+        let rho = match check_density(density[i], i) {
+            Ok(r) => r,
+            Err(e) => return Some((i, e)),
+        };
+        if is_air_density(rho) {
+            val_c[k] = 0.0;
+            dest_c[k] = -1;
+            ton_c[k] = 0.0;
+            ore_c[k] = 0.0;
+            cont_c[k] = 0.0;
+            rec_c[k] = 0.0;
+            continue;
+        }
+        for (slot, col) in grade_cols.iter().enumerate() {
+            if let Err(e) = attributes[slot].check(col[i], i) {
+                return Some((i, e));
+            }
+        }
+        let tonnes = rho * volume;
+        // SAFETY: caller has AVX2 + FMA enabled.
+        let (v, d_idx, ore, cont, rec) =
+            unsafe { route_fast_fma(tonnes, |slot| grade_cols[slot][i], eval_dests) };
+        val_c[k] = v;
+        dest_c[k] = d_idx;
+        ton_c[k] = tonnes;
+        ore_c[k] = ore;
+        cont_c[k] = cont;
+        rec_c[k] = rec;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn eval_subblock_chunk_fast_fma(
+    grid: &BlockGrid,
+    subs: &SubBlocks,
+    base: usize,
+    density: &[f64],
+    grade_cols: &[&[f64]],
+    attributes: &[Attribute],
+    eval_dests: &[EvalDest],
+    val_c: &mut [f64],
+    dest_c: &mut [i32],
+    ton_c: &mut [f64],
+    ore_c: &mut [f64],
+    cont_c: &mut [f64],
+    rec_c: &mut [f64],
+) -> Option<(usize, MineplanningError)> {
+    let len = val_c.len();
+    for k in 0..len {
+        let i = base + k;
+        let rho = match check_density(density[i], i) {
+            Ok(r) => r,
+            Err(e) => return Some((i, e)),
+        };
+        if is_air_density(rho) {
+            dest_c[k] = -1;
+            continue;
+        }
+        for (slot, col) in grade_cols.iter().enumerate() {
+            if let Err(e) = attributes[slot].check(col[i], i) {
+                return Some((i, e));
+            }
+        }
+        let tonnes = rho * subs.volume(grid, i);
+        // SAFETY: caller has AVX2 + FMA enabled.
+        let (v, d_idx, ore, cont, rec) =
+            unsafe { route_fast_fma(tonnes, |slot| grade_cols[slot][i], eval_dests) };
+        val_c[k] = v;
+        dest_c[k] = d_idx;
+        ton_c[k] = tonnes;
+        ore_c[k] = ore;
+        cont_c[k] = cont;
+        rec_c[k] = rec;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn eval_realisation_chunk_fast_fma(
+    base: usize,
+    density: &[f64],
+    plan: &ScenarioPlan<'_>,
+    k: usize,
+    volume: f64,
+    val_c: &mut [f64],
+    dest_c: &mut [i32],
+    ton_c: &mut [f64],
+    ore_c: &mut [f64],
+    cont_c: &mut [f64],
+    rec_c: &mut [f64],
+) -> Option<(usize, MineplanningError)> {
+    let len = val_c.len();
+    for j in 0..len {
+        let i = base + j;
+        let rho = match check_density(density[scenario_at(plan.rho_stride, i, k)], i) {
+            Ok(r) => r,
+            Err(e) => return Some((i, e)),
+        };
+        if is_air_density(rho) {
+            dest_c[j] = -1;
+            continue;
+        }
+        for (slot, &(col, st)) in plan.grade_cols.iter().enumerate() {
+            if let Err(e) = plan.attributes[slot].check(col[scenario_at(st, i, k)], i) {
+                return Some((i, e));
+            }
+        }
+        let tonnes = rho * volume;
+        // SAFETY: caller has AVX2 + FMA enabled.
+        let (v, d_idx, ore, cont, rec) = unsafe {
+            route_fast_fma(
+                tonnes,
+                |slot| {
+                    let (col, st) = plan.grade_cols[slot];
+                    col[scenario_at(st, i, k)]
+                },
+                &plan.eval_dests,
+            )
+        };
+        val_c[j] = v;
+        dest_c[j] = d_idx;
+        ton_c[j] = tonnes;
+        ore_c[j] = ore;
+        cont_c[j] = cont;
+        rec_c[j] = rec;
+    }
+    None
+}
+
+/// 4-wide branchless AVX2+FMA kernel for `!has_value_attrs && !any_depth_cost`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn eval_chunk_avx2_fma(
+    base: usize,
+    density: &[f64],
+    grade_cols: &[&[f64]],
+    attributes: &[Attribute],
+    eval_dests: &[EvalDest],
+    volume: f64,
+    val_c: &mut [f64],
+    dest_c: &mut [i32],
+    ton_c: &mut [f64],
+    ore_c: &mut [f64],
+    cont_c: &mut [f64],
+    rec_c: &mut [f64],
+) -> Option<(usize, MineplanningError)> {
+    use std::arch::x86_64::*;
+
+    let len = val_c.len();
+    debug_assert_eq!(dest_c.len(), len);
+    debug_assert_eq!(ton_c.len(), len);
+    debug_assert_eq!(ore_c.len(), len);
+    debug_assert_eq!(cont_c.len(), len);
+    debug_assert_eq!(rec_c.len(), len);
+    debug_assert!(base + len <= density.len());
+
+    let zero = _mm256_setzero_pd();
+    let one = _mm256_set1_pd(1.0);
+    let inf = _mm256_set1_pd(f64::INFINITY);
+    let vol_v = _mm256_set1_pd(volume);
+    let tie_eps = _mm256_set1_pd(TIE_EPS);
+    let sign_mask = _mm256_set1_pd(-0.0);
+    let neg_one_bits = _mm256_set1_pd(f64::from_bits(u64::MAX));
+    let all_ones = _mm256_castsi256_pd(_mm256_set1_epi64x(-1));
+    let single_grade = grade_cols.len() == 1;
+
+    let mut k = 0usize;
+    while k + 4 <= len {
+        let idx = base + k;
+        // SAFETY: idx + 4 <= base + len <= density.len() and all output chunks have length len.
+        let rho_v = unsafe { _mm256_loadu_pd(density.as_ptr().add(idx)) };
+
+        // Rock: finite and > 0. Air: == 0 or NaN. Anything else (< 0 or +-inf) is invalid.
+        let is_rock = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_GT_OQ>(rho_v, zero),
+            _mm256_cmp_pd::<_CMP_LT_OQ>(rho_v, inf),
+        );
+        let is_air = _mm256_or_pd(
+            _mm256_cmp_pd::<_CMP_EQ_OQ>(rho_v, zero),
+            _mm256_cmp_pd::<_CMP_UNORD_Q>(rho_v, rho_v),
+        );
+        let valid_mask = _mm256_movemask_pd(_mm256_or_pd(is_rock, is_air));
+        if valid_mask != 0b1111 {
+            return unsafe {
+                eval_range_fast_fma(
+                    base,
+                    k,
+                    k + 4,
+                    density,
+                    grade_cols,
+                    attributes,
+                    eval_dests,
+                    volume,
+                    val_c,
+                    dest_c,
+                    ton_c,
+                    ore_c,
+                    cont_c,
+                    rec_c,
+                )
+            };
+        }
+
+        let rock_mask = _mm256_movemask_pd(is_rock);
+        if rock_mask == 0 {
+            dest_c[k] = -1;
+            dest_c[k + 1] = -1;
+            dest_c[k + 2] = -1;
+            dest_c[k + 3] = -1;
+            k += 4;
+            continue;
+        }
+
+        // Validate grades on rock lanes only (all attributes have signed == false when !has_value_attrs).
+        let g0_v = if single_grade {
+            let gv = unsafe { _mm256_loadu_pd(grade_cols[0].as_ptr().add(idx)) };
+            let g_ok = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GE_OQ>(gv, zero),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(gv, inf),
+            );
+            if (rock_mask & !_mm256_movemask_pd(g_ok)) != 0 {
+                return unsafe {
+                    eval_range_fast_fma(
+                        base,
+                        k,
+                        k + 4,
+                        density,
+                        grade_cols,
+                        attributes,
+                        eval_dests,
+                        volume,
+                        val_c,
+                        dest_c,
+                        ton_c,
+                        ore_c,
+                        cont_c,
+                        rec_c,
+                    )
+                };
+            }
+            gv
+        } else {
+            for col in grade_cols {
+                let gv = unsafe { _mm256_loadu_pd(col.as_ptr().add(idx)) };
+                let g_ok = _mm256_and_pd(
+                    _mm256_cmp_pd::<_CMP_GE_OQ>(gv, zero),
+                    _mm256_cmp_pd::<_CMP_LT_OQ>(gv, inf),
+                );
+                if (rock_mask & !_mm256_movemask_pd(g_ok)) != 0 {
+                    return unsafe {
+                        eval_range_fast_fma(
+                            base,
+                            k,
+                            k + 4,
+                            density,
+                            grade_cols,
+                            attributes,
+                            eval_dests,
+                            volume,
+                            val_c,
+                            dest_c,
+                            ton_c,
+                            ore_c,
+                            cont_c,
+                            rec_c,
+                        )
+                    };
+                }
+            }
+            zero
+        };
+
+        let tonnes_v = _mm256_and_pd(is_rock, _mm256_mul_pd(rho_v, vol_v));
+
+        // First destination initializes the best state.
+        let d0 = &eval_dests[0];
+        let mut best_idx_bits = _mm256_set1_pd(f64::from_bits(d0.index as u32 as u64));
+        let (mut best_f, mut best_is_ore, mut best_grade, mut best_scale, mut best_rec) =
+            match d0.kind {
+                DestinationKind::Waste => (
+                    _mm256_mul_pd(tonnes_v, _mm256_set1_pd(-d0.mining)),
+                    zero,
+                    zero,
+                    zero,
+                    zero,
+                ),
+                DestinationKind::Process => {
+                    let gv = if single_grade {
+                        g0_v
+                    } else {
+                        let slot = d0.grade_slot.expect("process dest has a grade");
+                        unsafe { _mm256_loadu_pd(grade_cols[slot].as_ptr().add(idx)) }
+                    };
+                    let unit_v = _mm256_fmsub_pd(
+                        gv,
+                        _mm256_set1_pd(d0.rev_coeff),
+                        _mm256_set1_pd(d0.unit_cost),
+                    );
+                    (
+                        _mm256_mul_pd(tonnes_v, unit_v),
+                        all_ones,
+                        gv,
+                        _mm256_set1_pd(d0.scale),
+                        _mm256_set1_pd(d0.recovery),
+                    )
+                }
+            };
+
+        for d in &eval_dests[1..] {
+            let d_idx_bits = _mm256_set1_pd(f64::from_bits(d.index as u32 as u64));
+            let abs_best = _mm256_andnot_pd(sign_mask, best_f);
+            let scale_tie = _mm256_max_pd(one, abs_best);
+            let thresh = _mm256_fmadd_pd(tie_eps, scale_tie, best_f);
+            match d.kind {
+                DestinationKind::Waste => {
+                    let f = _mm256_mul_pd(tonnes_v, _mm256_set1_pd(-d.mining));
+                    let replace = _mm256_cmp_pd::<_CMP_GT_OQ>(f, thresh);
+                    best_f = _mm256_blendv_pd(best_f, f, replace);
+                    best_idx_bits = _mm256_blendv_pd(best_idx_bits, d_idx_bits, replace);
+                    best_is_ore = _mm256_andnot_pd(replace, best_is_ore);
+                }
+                DestinationKind::Process => {
+                    let gv = if single_grade {
+                        g0_v
+                    } else {
+                        let slot = d.grade_slot.expect("process dest has a grade");
+                        unsafe { _mm256_loadu_pd(grade_cols[slot].as_ptr().add(idx)) }
+                    };
+                    let unit_v = _mm256_fmsub_pd(
+                        gv,
+                        _mm256_set1_pd(d.rev_coeff),
+                        _mm256_set1_pd(d.unit_cost),
+                    );
+                    let f = _mm256_mul_pd(tonnes_v, unit_v);
+                    let replace = _mm256_cmp_pd::<_CMP_GT_OQ>(f, thresh);
+                    best_f = _mm256_blendv_pd(best_f, f, replace);
+                    best_idx_bits = _mm256_blendv_pd(best_idx_bits, d_idx_bits, replace);
+                    best_is_ore = _mm256_or_pd(best_is_ore, replace);
+                    if !single_grade {
+                        best_grade = _mm256_blendv_pd(best_grade, gv, replace);
+                    }
+                    best_scale = _mm256_blendv_pd(best_scale, _mm256_set1_pd(d.scale), replace);
+                    best_rec = _mm256_blendv_pd(best_rec, _mm256_set1_pd(d.recovery), replace);
+                }
+            }
+        }
+
+        let ore_mask = _mm256_and_pd(is_rock, best_is_ore);
+        let out_val = _mm256_and_pd(is_rock, best_f);
+        let out_ore = _mm256_and_pd(ore_mask, tonnes_v);
+        let grade_final = if single_grade { g0_v } else { best_grade };
+        let cont_raw = _mm256_mul_pd(_mm256_mul_pd(tonnes_v, grade_final), best_scale);
+        let out_cont = _mm256_and_pd(ore_mask, cont_raw);
+        let out_rec = _mm256_and_pd(ore_mask, _mm256_mul_pd(best_rec, out_cont));
+        let out_idx_bits = _mm256_blendv_pd(neg_one_bits, best_idx_bits, is_rock);
+
+        unsafe {
+            _mm256_storeu_pd(val_c.as_mut_ptr().add(k), out_val);
+            _mm256_storeu_pd(ton_c.as_mut_ptr().add(k), tonnes_v);
+            _mm256_storeu_pd(ore_c.as_mut_ptr().add(k), out_ore);
+            _mm256_storeu_pd(cont_c.as_mut_ptr().add(k), out_cont);
+            _mm256_storeu_pd(rec_c.as_mut_ptr().add(k), out_rec);
+
+            let ps = _mm256_castpd_ps(out_idx_bits);
+            let lo = _mm256_castps256_ps128(ps);
+            let hi = _mm256_extractf128_ps::<1>(ps);
+            let packed = _mm_shuffle_ps::<0x88>(lo, hi);
+            _mm_storeu_si128(dest_c.as_mut_ptr().add(k).cast(), _mm_castps_si128(packed));
+        }
+
+        k += 4;
+    }
+
+    if k < len {
+        return unsafe {
+            eval_range_fast_fma(
+                base, k, len, density, grade_cols, attributes, eval_dests, volume, val_c, dest_c,
+                ton_c, ore_c, cont_c, rec_c,
+            )
+        };
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1165,5 +2432,262 @@ mod tests {
             ..attrs
         };
         assert!(evaluate_expected_economics(&grid, &econ, &wrong, None).is_err());
+    }
+
+    #[test]
+    fn avx2_fma_matches_scalar_fallback_for_single_and_multi_grade_and_air() {
+        let grid = BlockGrid::regular(
+            [0.0, 0.0, 0.0],
+            [10.0, 10.0, 10.0],
+            [17, 7, 3], // 357 blocks (not a multiple of 4)
+            [0.0, 0.0, 0.0],
+            None,
+            None,
+        )
+        .unwrap();
+        let n = grid.n_blocks();
+
+        let mut state = 0x1234_5678_9ABC_DEF0_u64;
+        let mut unif = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+
+        let mut density = Vec::with_capacity(n);
+        let mut cu = Vec::with_capacity(n);
+        let mut au = Vec::with_capacity(n);
+        for i in 0..n {
+            if i % 13 == 0 {
+                density.push(0.0);
+                // Air blocks must ignore NaN and negative grades.
+                cu.push(f64::NAN);
+                au.push(-5.0);
+            } else if i % 19 == 0 {
+                density.push(f64::NAN);
+                cu.push(f64::INFINITY);
+                au.push(f64::NAN);
+            } else {
+                density.push(1.8 + 1.5 * unif());
+                cu.push(3.5 * unif());
+                au.push(2.0 * unif());
+            }
+        }
+
+        // Single-grade model (Waste + 2 Process destinations sharing "cu").
+        let mut leach = dest(DestinationKind::Process, "leach", Some("cu"), 4.0, 1.0);
+        leach.recovery = 0.3;
+        let single_econ = EconomicModel::new(vec![
+            dest(DestinationKind::Waste, "waste", None, 4.0, 0.0),
+            dest(DestinationKind::Process, "mill", Some("cu"), 4.0, 4.0),
+            leach,
+        ])
+        .unwrap();
+
+        // Multi-grade model ("cu" and "au").
+        let multi_econ = EconomicModel::new(vec![
+            dest(DestinationKind::Waste, "waste", None, 4.0, 0.0),
+            dest(DestinationKind::Process, "cu_mill", Some("cu"), 4.0, 4.0),
+            dest(DestinationKind::Process, "au_mill", Some("au"), 4.0, 5.0),
+        ])
+        .unwrap();
+
+        for (econ, cols) in [
+            (&single_econ, vec![("cu", cu.as_slice())]),
+            (
+                &multi_econ,
+                vec![("cu", cu.as_slice()), ("au", au.as_slice())],
+            ),
+        ] {
+            let lambda = 1.15;
+            let default_z = grid.top_centroid_z();
+            let (eval_dests, attributes) = routing(&grid, econ, lambda, default_z, |name| {
+                find_grade(&cols, name).is_some()
+            })
+            .unwrap();
+            let grade_cols: Vec<&[f64]> = attributes
+                .iter()
+                .map(|a| find_grade(&cols, &a.name).unwrap())
+                .collect();
+
+            let mut scalar = alloc_valuation(n);
+            let scalar_err = eval_chunk_fast_scalar(
+                0,
+                &density,
+                &grade_cols,
+                &attributes,
+                &eval_dests,
+                grid.cell_volume(),
+                &mut scalar.value,
+                &mut scalar.destination_idx,
+                &mut scalar.tonnes,
+                &mut scalar.ore_tonnes,
+                &mut scalar.contained_metal,
+                &mut scalar.recovered_metal,
+            );
+            assert!(scalar_err.is_none());
+
+            let via_slices =
+                evaluate_economics_slices(&grid, econ, &density, &cols, Some(lambda)).unwrap();
+
+            for i in 0..n {
+                assert_eq!(via_slices.destination_idx[i], scalar.destination_idx[i]);
+                let tol = 1e-12 * scalar.value[i].abs().max(1.0);
+                assert!(
+                    (via_slices.value[i] - scalar.value[i]).abs() <= tol,
+                    "block {i}: {} vs {}",
+                    via_slices.value[i],
+                    scalar.value[i]
+                );
+                assert_eq!(via_slices.tonnes[i], scalar.tonnes[i]);
+                assert_eq!(via_slices.ore_tonnes[i], scalar.ore_tonnes[i]);
+                assert_eq!(via_slices.contained_metal[i], scalar.contained_metal[i]);
+                assert_eq!(via_slices.recovered_metal[i], scalar.recovered_metal[i]);
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                let mut avx = alloc_valuation(n);
+                let avx_err = unsafe {
+                    eval_chunk_avx2_fma(
+                        0,
+                        &density,
+                        &grade_cols,
+                        &attributes,
+                        &eval_dests,
+                        grid.cell_volume(),
+                        &mut avx.value,
+                        &mut avx.destination_idx,
+                        &mut avx.tonnes,
+                        &mut avx.ore_tonnes,
+                        &mut avx.contained_metal,
+                        &mut avx.recovered_metal,
+                    )
+                };
+                assert!(avx_err.is_none());
+                assert_eq!(avx, via_slices);
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_validation_returns_deterministic_first_error_across_chunks() {
+        // Span multiple CHUNK=4096 chunks so multiple rayon tasks hit errors simultaneously.
+        let grid = BlockGrid::regular(
+            [0.0, 0.0, 0.0],
+            [10.0, 10.0, 10.0],
+            [32, 32, 10], // 10,240 blocks (> 2 chunks)
+            [0.0, 0.0, 0.0],
+            None,
+            None,
+        )
+        .unwrap();
+        let n = grid.n_blocks();
+        let econ = EconomicModel::new(vec![
+            dest(DestinationKind::Waste, "waste", None, 4.0, 0.0),
+            dest(DestinationKind::Process, "mill", Some("cu"), 4.0, 4.0),
+        ])
+        .unwrap();
+
+        let mut density = vec![2.5; n];
+        let mut cu = vec![1.0; n];
+        // Put errors in chunk 0, chunk 1, and chunk 2; earliest is block 500.
+        density[500] = -1.0;
+        density[4500] = f64::INFINITY;
+        cu[9000] = -0.1;
+        let err = evaluate_economics_slices(&grid, &econ, &density, &[("cu", &cu)], Some(1.0))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "invalid input: density[500] is negative");
+
+        // Fix block 500 -> earliest is now block 4500 (+inf).
+        density[500] = 2.5;
+        let err = evaluate_economics_slices(&grid, &econ, &density, &[("cu", &cu)], Some(1.0))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid input: density[4500] is not finite"
+        );
+
+        // Fix block 4500 -> earliest is now block 9000 (negative grade).
+        density[4500] = 0.0;
+        cu[4500] = f64::NAN; // Air block: must not trigger grade error!
+        let err = evaluate_economics_slices(&grid, &econ, &density, &[("cu", &cu)], Some(1.0))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid input: attribute cu at block 9000 must be finite and >= 0 on a rock block"
+        );
+
+        // Expected economics returns earliest (i, k) across chunks.
+        let s = 3;
+        let density_2d = vec![2.5; n * s];
+        let mut cu_2d = vec![1.0; n * s];
+        cu_2d[8200 * s] = -1.0;
+        cu_2d[1234 * s + 2] = f64::NAN;
+        cu_2d[1234 * s + 1] = -0.5;
+        let err = evaluate_expected_economics_slices(
+            &grid,
+            &econ,
+            &density_2d,
+            &[("cu", &cu_2d)],
+            s,
+            None,
+            Some(1.0),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid input: attribute cu at block 1234 must be finite and >= 0 on a rock block"
+        );
+    }
+
+    #[test]
+    fn expected_economics_handles_more_than_16_destinations() {
+        let grid = BlockGrid::regular(
+            [0.0, 0.0, 0.0],
+            [10.0, 10.0, 10.0],
+            [2, 2, 2],
+            [0.0, 0.0, 0.0],
+            None,
+            None,
+        )
+        .unwrap();
+        let n = grid.n_blocks();
+        let mut dests = vec![dest(DestinationKind::Waste, "waste", None, 4.0, 0.0)];
+        for k in 0..18 {
+            let mut d = dest(
+                DestinationKind::Process,
+                &format!("mill_{k}"),
+                Some("cu"),
+                4.0,
+                1.0 + k as f64 * 0.5,
+            );
+            d.depth_cost_per_t_m = 0.01 * (k as f64);
+            d.recovery = 0.25 + 0.03 * (k as f64);
+            dests.push(d);
+        }
+        let econ = EconomicModel::new(dests).unwrap();
+        let s = 4;
+        let density = vec![2.5; n];
+        let cu: Vec<f64> = (0..n * s).map(|i| (i % 7) as f64 * 0.5).collect();
+        let val = evaluate_expected_economics_slices(
+            &grid,
+            &econ,
+            &density,
+            &[("cu", &cu)],
+            s,
+            None,
+            Some(1.0),
+        )
+        .unwrap();
+        assert_eq!(val.value.len(), n);
+        assert!(
+            val.destination_idx
+                .iter()
+                .all(|&idx| (0..19).contains(&idx))
+        );
     }
 }
