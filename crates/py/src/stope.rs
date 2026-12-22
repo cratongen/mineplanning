@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 
 use mineplanning_stope::{
     GridSpec, ObjectiveMode, StopeCandidate, StopeCandidatePool, StopeFramework, StopeRules,
-    generate_stope_candidates,
+    generate_stope_candidates_slices,
 };
 use numpy::{PyArray2, PyArrayMethods, PyReadonlyArray1};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
-use crate::convert::{frozen_pairs, make_protocol, opt_slice, owned_grades, table_to_py};
+use crate::convert::{borrowed_grades, frozen_pairs, make_protocol, opt_slice, table_to_py};
 use crate::economics::PyEconomicModel;
 use crate::{GridArgs, frozen, grid, invalid, to_py};
 
@@ -489,15 +489,15 @@ fn _generate_stope_candidates(
     domain: Option<PyReadonlyArray1<i32>>,
     exclusion: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<PyStopeCandidatePool> {
-    let fw = framework.inner.clone();
-    let rl = rules.inner.clone();
-    let ec = econ.inner.clone();
+    let (fw, rl, ec) = (&framework.inner, &rules.inner, &econ.inner);
     let rho = density.as_slice()?;
-    let owned = owned_grades(&grades)?;
+    let grade_slices = borrowed_grades(&grades)?;
     let dom_slice = opt_slice(&domain)?;
     let excl = opt_slice(&exclusion)?;
     let inner = py
-        .detach(|| generate_stope_candidates(&fw, &rl, &ec, rho, &owned, dom_slice, excl))
+        .detach(|| {
+            generate_stope_candidates_slices(fw, rl, ec, rho, &grade_slices, dom_slice, excl)
+        })
         .map_err(to_py)?;
     Ok(PyStopeCandidatePool { inner })
 }
@@ -532,14 +532,16 @@ fn _generate_stope_candidates(
 /// --------
 /// >>> pool = mp.union_stope_pools([etype_pool, p10_pool, p90_pool])  # doctest: +SKIP
 #[pyfunction]
-fn union_stope_pools(pools: Vec<PyRef<PyStopeCandidatePool>>) -> PyResult<PyStopeCandidatePool> {
+fn union_stope_pools(
+    py: Python,
+    pools: Vec<PyRef<PyStopeCandidatePool>>,
+) -> PyResult<PyStopeCandidatePool> {
     if pools.is_empty() {
         return Err(invalid("union_stope_pools needs at least one pool"));
     }
     let refs: Vec<&StopeCandidatePool> = pools.iter().map(|p| &p.inner).collect();
-    Ok(PyStopeCandidatePool {
-        inner: mineplanning_stope::union_stope_pools(&refs),
-    })
+    let inner = py.detach(|| mineplanning_stope::union_stope_pools(&refs));
+    Ok(PyStopeCandidatePool { inner })
 }
 
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {

@@ -101,7 +101,7 @@ py_methods! {
         getters {
             interp: &'static str => |s| s.interp().as_str(),
             /// Rows sorted by domain, then azimuth, with the inter-ramp angle filled in.
-            tuple_wrap rows: PySlopeSectorRow => |s| s.rows(),
+            tuple_wrap rows: PySlopeSectorRow => |s| s.rows_slice().iter().cloned(),
         }
         json: core(SlopeSectorTable);
         methods {
@@ -140,7 +140,7 @@ py_methods! {
             fn __repr__(&self) -> String {
                 format!(
                     "SlopeSectorTable({} rows, interp={:?})",
-                    self.inner.rows().len(),
+                    self.inner.rows_slice().len(),
                     self.inner.interp().as_str()
                 )
             }

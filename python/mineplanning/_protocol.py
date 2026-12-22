@@ -39,7 +39,7 @@ def _triple(d: Mapping[str, Any], key: str, default: Any = None) -> np.ndarray:
 
 def _uint_1d(raw: Any, what: str, dtype: Any) -> np.ndarray:
     arr = np.asarray(raw)
-    if arr.ndim != 1 or arr.dtype.kind not in "iu" or (arr.size and arr.min() < 0):
+    if arr.ndim != 1 or arr.dtype.kind not in "iu" or (arr.dtype.kind != "u" and arr.size and arr.min() < 0):
         raise InvalidInput(f"{what} must be a 1D array of non-negative integers")
     return np.ascontiguousarray(arr, dtype=dtype)
 
@@ -169,8 +169,16 @@ def codes(arr: np.ndarray, what: str) -> np.ndarray:
         arr = np.where(missing, -1, arr)
     elif arr.dtype.kind not in "iu":
         raise InvalidInput(f"{what} must hold integer codes; got dtype {arr.dtype}")
-    if arr.size and (arr.min() < -1 or arr.max() > np.iinfo(np.int32).max):
-        raise InvalidInput(f"{what} codes must be in [-1, 2**31)")
+    if arr.size:
+        kind = arr.dtype.kind
+        if kind == "i" and arr.dtype.itemsize <= 4:
+            out_of_range = arr.min() < -1
+        elif kind == "u":
+            out_of_range = arr.dtype.itemsize >= 4 and arr.max() > np.iinfo(np.int32).max
+        else:
+            out_of_range = arr.min() < -1 or arr.max() > np.iinfo(np.int32).max
+        if out_of_range:
+            raise InvalidInput(f"{what} codes must be in [-1, 2**31)")
     return np.ascontiguousarray(arr, dtype=np.int32)
 
 

@@ -23,6 +23,46 @@ macro_rules! py_wrapper {
             }
         }
     };
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $py:ident($inner:ty) as $name:literal {
+            $($cache:ident : $elem:ty),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[pyclass(
+            module = "mineplanning",
+            name = $name,
+            frozen,
+            eq,
+            skip_from_py_object
+        )]
+        $vis struct $py {
+            pub(crate) inner: $inner,
+            $($cache: ::std::sync::OnceLock<::pyo3::Py<::numpy::PyArray1<$elem>>>,)+
+        }
+
+        impl Clone for $py {
+            fn clone(&self) -> Self {
+                Self::from(self.inner.clone())
+            }
+        }
+
+        impl PartialEq for $py {
+            fn eq(&self, other: &Self) -> bool {
+                self.inner == other.inner
+            }
+        }
+
+        impl From<$inner> for $py {
+            fn from(inner: $inner) -> Self {
+                Self {
+                    inner,
+                    $($cache: ::std::sync::OnceLock::new(),)+
+                }
+            }
+        }
+    };
 }
 
 /// Build a Python `dict` mapping column names to frozen 1D numpy arrays extracted from a slice.
@@ -81,7 +121,7 @@ macro_rules! py_methods {
             #[staticmethod]
             fn from_json(json_str: &str) -> ::pyo3::PyResult<Self> {
                 <$inner>::from_json(json_str)
-                    .map(|inner| Self { inner })
+                    .map(Self::from)
                     .map_err($crate::to_py)
             }
         ] $($rest)*);
@@ -97,7 +137,7 @@ macro_rules! py_methods {
             fn from_json(json_str: &str) -> ::pyo3::PyResult<Self> {
                 let inner: $inner = serde_json::from_str(json_str)
                     .map_err(|e| $crate::invalid(format!(concat!("not ", $label, " JSON: {}"), e)))?;
-                Ok(Self { inner })
+                Ok(Self::from(inner))
             }
         ] $($rest)*);
     };
@@ -113,7 +153,7 @@ macro_rules! py_methods {
                 let inner: $inner = serde_json::from_str(json_str)
                     .map_err(|e| $crate::invalid(format!(concat!("not ", $label, " JSON: {}"), e)))?;
                 inner.validate().map_err($crate::to_py)?;
-                Ok(Self { inner })
+                Ok(Self::from(inner))
             }
         ] $($rest)*);
     };
@@ -129,7 +169,7 @@ macro_rules! py_methods {
                 let $v: $inner = serde_json::from_str(json_str)
                     .map_err(|e| $crate::invalid(format!(concat!("not ", $label, " JSON: {}"), e)))?;
                 let inner = ($check).map_err($crate::to_py)?;
-                Ok(Self { inner })
+                Ok(Self::from(inner))
             }
         ] $($rest)*);
     };
@@ -187,6 +227,31 @@ macro_rules! py_methods {
             #[getter]
             fn $name(&self) -> $ret {
                 self.inner.$name.clone()
+            }
+        ] $rest $($tail)*);
+    };
+
+    // Cached frozen 1D array from expression
+    (@getters $meta:tt $ty:ident [$($acc:tt)*] $rest:tt $(#[$m:meta])* cached_frozen $name:ident ($cache:ident): $elem:ty => |$s:ident| $body:expr, $($tail:tt)*) => {
+        py_methods!(@getters $meta $ty [
+            $($acc)*
+            $(#[$m])*
+            #[getter]
+            fn $name(&self, py: ::pyo3::Python) -> ::pyo3::PyResult<::pyo3::Py<::numpy::PyArray1<$elem>>> {
+                let $s = &self.inner;
+                $crate::convert::cached_frozen_with(py, &self.$cache, || $body)
+            }
+        ] $rest $($tail)*);
+    };
+
+    // Cached frozen 1D array from same-name field
+    (@getters $meta:tt $ty:ident [$($acc:tt)*] $rest:tt $(#[$m:meta])* cached_frozen $name:ident ($cache:ident): $elem:ty, $($tail:tt)*) => {
+        py_methods!(@getters $meta $ty [
+            $($acc)*
+            $(#[$m])*
+            #[getter]
+            fn $name(&self, py: ::pyo3::Python) -> ::pyo3::PyResult<::pyo3::Py<::numpy::PyArray1<$elem>>> {
+                $crate::convert::cached_frozen(py, &self.$cache, &self.inner.$name)
             }
         ] $rest $($tail)*);
     };

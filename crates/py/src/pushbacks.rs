@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
 
+use mineplanning_core::evaluate_economics_slices;
 use mineplanning_pit::{
-    PhaseOrdering, PushbackResult, PushbackRules, WidthMethod, evaluate_phase_reserves,
+    PhaseOrdering, PushbackResult, PushbackRules, WidthMethod, evaluate_pit_reserves_slices,
     select_pushbacks,
 };
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::convert::{mip_or_default, opt_slice, owned_grades, table_to_py};
+use crate::convert::{borrowed_grades, mip_or_default, opt_slice, owned_grades, table_to_py};
 use crate::economics::PyEconomicModel;
 use crate::pit::PyNestedShellsResult;
 use crate::precedence::PyPrecedenceGraph;
@@ -111,7 +112,9 @@ py_wrapper! {
     /// `phase_of_block` gives each block its phase, or -1 outside the phases. The result also holds
     /// the raw thresholds, the reserve tables by phase, bench and panel, the width loss, and the
     /// tonnes of each increment component.
-    pub struct PyPushbackResult(PushbackResult) as "PushbackResult";
+    pub struct PyPushbackResult(PushbackResult) as "PushbackResult" {
+        phase_of_block_cache: i32,
+    }
 }
 
 py_methods! {
@@ -119,7 +122,7 @@ py_methods! {
     impl PyPushbackResult {
         getters {
             num_phases: usize,
-            frozen phase_of_block: i32,
+            cached_frozen phase_of_block(phase_of_block_cache): i32,
             frozen thresholds: f64,
             as_str clustering,
             cluster_objective: f64,
@@ -186,7 +189,7 @@ fn _select_pushbacks(
     let inner = py
         .detach(|| select_pushbacks(&grid, g, model, density, &owned, r, source, revenue_factor))
         .map_err(to_py)?;
-    Ok(PyPushbackResult { inner })
+    Ok(PyPushbackResult::from(inner))
 }
 
 #[pyfunction]
@@ -202,11 +205,25 @@ fn _evaluate_pit_reserves<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let grid = grid(grid_args)?;
     let density = density.as_slice()?;
-    let owned = owned_grades(&grades)?;
+    let grade_slices = borrowed_grades(&grades)?;
     let phases = phase_of_block.as_slice()?;
     let model = &econ.inner;
-    let (_, res) = py
-        .detach(|| evaluate_phase_reserves(&grid, model, density, &owned, phases, revenue_factor))
+    let reported: Vec<(&str, &[f64])> = grade_slices
+        .iter()
+        .copied()
+        .filter(|&(name, _)| !model.is_value_attr(name))
+        .collect();
+    let res = py
+        .detach(|| {
+            let val = evaluate_economics_slices(
+                &grid,
+                model,
+                density,
+                &grade_slices,
+                Some(revenue_factor),
+            )?;
+            evaluate_pit_reserves_slices(&grid, &val, &reported, phases)
+        })
         .map_err(to_py)?;
     PyTuple::new(
         py,

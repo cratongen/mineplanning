@@ -62,7 +62,9 @@ fn _locate_shaft_and_orepass<'py>(
         decline_down_cost_per_tkm,
     };
     let line = [standoff_line.0, standoff_line.1];
-    let res = locate_shaft_and_orepass(&access, decline_gradient.as_slice()?, line, &rates)
+    let grad = decline_gradient.as_slice()?;
+    let res = py
+        .detach(|| locate_shaft_and_orepass(&access, grad, line, &rates))
         .map_err(to_py)?;
     let out = frozen_cols!(py, &res.candidates, c => {
         "haul_level_rl" => c.haul_rl,

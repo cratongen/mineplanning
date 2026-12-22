@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use mineplanning_design::dump_design::{DumpDesign, DumpParams, design_dump, dump_surface};
 use mineplanning_design::geom2d::{
     self, BoolOp, FillRule, Join, P2, Region, main_ring, normalize, offset_open, offset_region,
@@ -116,7 +118,9 @@ fn offset_polygon<'py>(
         return Err(invalid("per-segment distances must share one sign"));
     }
     let abs: Vec<f64> = dists.iter().map(|d| d.abs()).collect();
-    let out = offset_region(&[ring], &[abs], outward, join, arc).map_err(solver_err)?;
+    let out = py
+        .detach(|| offset_region(&[ring], &[abs], outward, join, arc))
+        .map_err(solver_err)?;
     region_tuple(py, &out)
 }
 
@@ -207,7 +211,8 @@ fn polygon_boolean<'py>(
     };
     let ra = rings_of(a, "a")?;
     let rb = rings_of(b, "b")?;
-    region_tuple(py, &geom2d::boolean(&ra, &rb, op, fill))
+    let out = py.detach(|| geom2d::boolean(&ra, &rb, op, fill));
+    region_tuple(py, &out)
 }
 
 /// Douglas-Peucker simplification against the finite chord segment.
@@ -238,7 +243,8 @@ fn simplify_polyline<'py>(
         return Err(invalid("tolerance must be >= 0"));
     }
     let pts = read_pts_2d_finite(&coords, "coords")?;
-    frozen_matrix(py, &geom2d::simplify_dp(&pts, tolerance, closed))
+    let out = py.detach(|| geom2d::simplify_dp(&pts, tolerance, closed));
+    frozen_matrix(py, &out)
 }
 
 /// Clip an open polyline against a closed ring.
@@ -277,7 +283,8 @@ fn clip_polyline<'py>(
             "clip_polyline needs a polyline of 2 or more vertices and a ring of 3 or more",
         ));
     }
-    region_tuple(py, &geom2d::clip_open(&pts, &[ring], keep_inside))
+    let out = py.detach(|| geom2d::clip_open(&pts, &[ring], keep_inside));
+    region_tuple(py, &out)
 }
 
 /// String cleanup: merge near-duplicate vertices, resolve self-crossings,
@@ -348,7 +355,7 @@ fn clean_string<'py>(
             "smooth_steps must be >= 1; got {smooth_steps}"
         )));
     };
-    let mut pts = read_pts_2d_finite(&coords, "coords")?;
+    let pts = read_pts_2d_finite(&coords, "coords")?;
     for (v, name) in [
         (min_segment_m, "min_segment_m"),
         (min_angle_deg, "min_angle_deg"),
@@ -358,38 +365,44 @@ fn clean_string<'py>(
             return Err(invalid(format!("{name} must be >= 0")));
         }
     }
-    let extent = geom2d::bbox(&[pts.clone()])
-        .map(|b| (b[2] - b[0]).max(b[3] - b[1]))
-        .unwrap_or(0.0);
-    let eps = merge_m.unwrap_or_else(|| (1e-4f64).max(1e-6 * extent));
-    pts = geom2d::merge_close(&pts, eps, closed);
-    if closed && pts.len() >= 3 {
-        let ring: Vec<P2> = if geom2d::signed_area(&pts) < 0.0 {
-            pts.iter().rev().copied().collect()
-        } else {
-            pts.clone()
-        };
-        pts = main_ring(&normalize(&[ring])).cloned().unwrap_or_default();
-    } else if !closed {
-        pts = geom2d::remove_open_crossings(&pts);
-    }
-    pts = geom2d::merge_short(&pts, min_segment_m, closed);
-    pts = geom2d::remove_spikes(&pts, min_angle_deg.to_radians(), closed);
-    pts = geom2d::simplify_dp(&pts, tolerance_m, closed);
-    if let Some(kind) = smooth {
-        pts = if kind == "bspline" {
-            geom2d::smooth_bspline(&pts, smooth_steps, closed)
-        } else {
-            geom2d::smooth_chaikin(&pts, smooth_steps, closed)
-        };
-        pts = geom2d::merge_close(&pts, eps, closed);
-        if let Some(x) = geom2d::self_crossing(&pts, closed) {
-            return Err(invalid(format!(
-                "the smoothed string crosses itself at ({:.3}, {:.3}); smooth=None keeps the cleaned string",
-                x[0], x[1]
-            )));
-        }
-    }
+    let smooth_is_bspline = smooth.map(|k| k == "bspline");
+    let pts = py
+        .detach(|| -> Result<Vec<P2>, String> {
+            let extent = geom2d::bbox(std::slice::from_ref(&pts))
+                .map(|b| (b[2] - b[0]).max(b[3] - b[1]))
+                .unwrap_or(0.0);
+            let eps = merge_m.unwrap_or_else(|| (1e-4f64).max(1e-6 * extent));
+            let mut pts = geom2d::merge_close(&pts, eps, closed);
+            if closed && pts.len() >= 3 {
+                let ring: Vec<P2> = if geom2d::signed_area(&pts) < 0.0 {
+                    pts.iter().rev().copied().collect()
+                } else {
+                    pts
+                };
+                pts = main_ring(&normalize(&[ring])).cloned().unwrap_or_default();
+            } else if !closed {
+                pts = geom2d::remove_open_crossings(&pts);
+            }
+            pts = geom2d::merge_short(&pts, min_segment_m, closed);
+            pts = geom2d::remove_spikes(&pts, min_angle_deg.to_radians(), closed);
+            pts = geom2d::simplify_dp(&pts, tolerance_m, closed);
+            if let Some(is_bspline) = smooth_is_bspline {
+                pts = if is_bspline {
+                    geom2d::smooth_bspline(&pts, smooth_steps, closed)
+                } else {
+                    geom2d::smooth_chaikin(&pts, smooth_steps, closed)
+                };
+                pts = geom2d::merge_close(&pts, eps, closed);
+                if let Some(x) = geom2d::self_crossing(&pts, closed) {
+                    return Err(format!(
+                        "the smoothed string crosses itself at ({:.3}, {:.3}); smooth=None keeps the cleaned string",
+                        x[0], x[1]
+                    ));
+                }
+            }
+            Ok(pts)
+        })
+        .map_err(invalid)?;
     frozen_matrix(py, &pts)
 }
 
@@ -726,6 +739,20 @@ py_methods! {
 )]
 pub struct PyPitDesignCore {
     inner: PitDesign,
+    fractions_cache: OnceLock<Py<PyArray1<f64>>>,
+    fractions_no_ramp_cache: OnceLock<Py<PyArray1<f64>>>,
+    bench_of_block_cache: OnceLock<Py<PyArray1<i32>>>,
+}
+
+impl From<PitDesign> for PyPitDesignCore {
+    fn from(inner: PitDesign) -> Self {
+        Self {
+            inner,
+            fractions_cache: OnceLock::new(),
+            fractions_no_ramp_cache: OnceLock::new(),
+            bench_of_block_cache: OnceLock::new(),
+        }
+    }
 }
 
 py_methods! {
@@ -739,9 +766,9 @@ py_methods! {
             strings: Vec<PyBenchString> => |s| s.strings.iter().cloned().map(PyBenchString::from).collect(),
             clipped_strings: Vec<PyBenchString> => |s| s.clipped_strings.iter().cloned().map(PyBenchString::from).collect(),
             wrap recipe: PyDesignRecipe,
-            frozen fractions: f64,
-            frozen fractions_no_ramp: f64,
-            frozen bench_of_block: i32,
+            cached_frozen fractions(fractions_cache): f64,
+            cached_frozen fractions_no_ramp(fractions_no_ramp_cache): f64,
+            cached_frozen bench_of_block(bench_of_block_cache): i32,
             findings findings => |s| &s.validation.findings,
         }
         json: serde(PitDesign, "a DesignedPit");
@@ -763,7 +790,9 @@ py_methods! {
             )> {
                 let g = grid(grid_args)?;
                 let subs = sub_args.map(|s| subblocks(&g, s)).transpose()?;
-                let shares = bench_shares(&self.inner, &g, subs.as_ref()).map_err(to_py)?;
+                let shares = py
+                    .detach(|| bench_shares(&self.inner, &g, subs.as_ref()))
+                    .map_err(to_py)?;
                 Ok((
                     frozen(py, shares.iter().map(|s| s.item as i64).collect())?,
                     frozen(py, shares.iter().map(|s| s.bench).collect())?,
@@ -821,7 +850,7 @@ py_methods! {
                 Bound<'py, PyArray2<u32>>,
                 Vec<Bound<'py, PyArray2<f64>>>,
             )> {
-                let v = pit_void(&self.inner).map_err(to_py)?;
+                let v = py.detach(|| pit_void(&self.inner)).map_err(to_py)?;
                 let loops = v
                     .daylight
                     .iter()
@@ -838,7 +867,7 @@ py_methods! {
                 &self,
                 py: Python<'py>,
             ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<u32>>)> {
-                let (coords, tris) = pit_surface(&self.inner).map_err(to_py)?;
+                let (coords, tris) = py.detach(|| pit_surface(&self.inner)).map_err(to_py)?;
                 Ok((frozen_matrix(py, &coords)?, array_2d_u32(py, &tris)?))
             }
         }
@@ -918,16 +947,16 @@ fn _design_pit<'py>(
             },
         )
         .collect();
-    let domain = domain.as_slice()?.to_vec();
-    let shell = shell.as_slice()?.to_vec();
-    let slopes = slopes.inner.clone();
+    let domain = domain.as_slice()?;
+    let shell = shell.as_slice()?;
+    let slopes = &slopes.inner;
     let inner = py
         .detach(|| {
             design_pit(
                 &g,
-                &domain,
-                &shell,
-                &slopes,
+                domain,
+                shell,
+                slopes,
                 &params,
                 &pins,
                 &overrides,
@@ -935,7 +964,7 @@ fn _design_pit<'py>(
             )
         })
         .map_err(to_py)?;
-    Ok(PyPitDesignCore { inner })
+    Ok(PyPitDesignCore::from(inner))
 }
 
 #[pyfunction]
@@ -947,13 +976,13 @@ fn _replay_pit_design<'py>(
     slopes: &PySlopeSectorTable,
 ) -> PyResult<PyPitDesignCore> {
     let g = grid(grid_args)?;
-    let domain = domain.as_slice()?.to_vec();
-    let slopes = slopes.inner.clone();
-    let recipe = recipe.inner.clone();
+    let domain = domain.as_slice()?;
+    let slopes = &slopes.inner;
+    let recipe = &recipe.inner;
     let inner = py
-        .detach(|| replay_pit_design(&recipe, &g, &domain, &slopes))
+        .detach(|| replay_pit_design(recipe, &g, domain, slopes))
         .map_err(to_py)?;
-    Ok(PyPitDesignCore { inner })
+    Ok(PyPitDesignCore::from(inner))
 }
 
 py_wrapper! {
@@ -1035,7 +1064,7 @@ py_methods! {
             /// Mesh
             ///     Outward-facing closed mesh.
             fn to_surface<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-                let (coords, tris) = dump_surface(&self.inner).map_err(to_py)?;
+                let (coords, tris) = py.detach(|| dump_surface(&self.inner)).map_err(to_py)?;
                 make_mesh(py, &coords, &tris, None, Some("m"))
             }
 

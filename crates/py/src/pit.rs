@@ -2,15 +2,18 @@ use std::collections::BTreeMap;
 
 use mineplanning_pit::{
     FrontierOptions, NestedShellsResult, PitResult, PitRiskFrontier, RealisationPits,
-    evaluate_set_risk_with, pit_risk_frontier, solve_nested_shells, solve_nested_shells_expected,
-    solve_realisation_pits, solve_ultimate_pit, solve_ultimate_pit_expected,
+    evaluate_set_risk_with, pit_risk_frontier, solve_nested_shells_expected,
+    solve_nested_shells_slices, solve_realisation_pits, solve_ultimate_pit_expected,
+    solve_ultimate_pit_slices,
 };
 use mineplanning_solver::{SelectionRule, SolveRecord, solve_max_closure};
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::convert::{frozen_2d, opt_slice, owned_grades, scenario_attrs, table_to_py};
+use crate::convert::{
+    borrowed_grades, frozen_2d, opt_slice, owned_grades, scenario_attrs, table_to_py,
+};
 use crate::economics::PyEconomicModel;
 use crate::precedence::PyPrecedenceGraph;
 use crate::{GridArgs, frozen, grid, invalid, to_py};
@@ -51,20 +54,23 @@ py_wrapper! {
     ///
     /// It holds the block `mask`, the total, ore and waste tonnes, the strip ratio, the value, the
     /// destination of each block, and the solver record.
-    pub struct PyPitResult(PitResult) as "PitResult";
+    pub struct PyPitResult(PitResult) as "PitResult" {
+        mask_cache: bool,
+        destination_idx_cache: i32,
+    }
 }
 
 py_methods! {
     impl PyPitResult {
         getters {
             revenue_factor: f64,
-            frozen mask: bool,
+            cached_frozen mask(mask_cache): bool,
             total_tonnes: f64,
             ore_tonnes: f64,
             waste_tonnes: f64,
             strip_ratio: f64,
             total_value: f64,
-            frozen destination_idx: i32,
+            cached_frozen destination_idx(destination_idx_cache): i32,
             wrap record: PySolveRecord,
         }
         to_table;
@@ -86,7 +92,9 @@ py_wrapper! {
     ///
     /// `shells[k]` is the `PitResult` at `revenue_factors[k]`. `shell_of_block` gives each block the
     /// index of the smallest shell that mines it, or -1.
-    pub struct PyNestedShellsResult(NestedShellsResult) as "NestedShellsResult";
+    pub struct PyNestedShellsResult(NestedShellsResult) as "NestedShellsResult" {
+        shell_of_block_cache: i32,
+    }
 }
 
 py_methods! {
@@ -94,7 +102,7 @@ py_methods! {
         getters {
             frozen revenue_factors: f64,
             tuple_wrap shells: PyPitResult => |s| s.shells.iter().cloned(),
-            frozen shell_of_block: i32,
+            cached_frozen shell_of_block(shell_of_block_cache): i32,
         }
         to_table;
         json: core(NestedShellsResult);
@@ -117,7 +125,9 @@ py_wrapper! {
     /// `pits[s]` is the maximum closure on the block values of realisation `s`, and
     /// `mining_probability[i]` is the summed probability of the realisations whose pit mines block
     /// `i`.
-    pub struct PyRealisationPits(RealisationPits) as "RealisationPits";
+    pub struct PyRealisationPits(RealisationPits) as "RealisationPits" {
+        mining_probability_cache: f64,
+    }
 }
 
 py_methods! {
@@ -125,7 +135,7 @@ py_methods! {
         getters {
             frozen probabilities: f64,
             tuple_wrap pits: PyPitResult => |s| s.pits.iter().cloned(),
-            frozen mining_probability: f64,
+            cached_frozen mining_probability(mining_probability_cache): f64,
         }
         to_table;
         json: core(RealisationPits);
@@ -138,8 +148,19 @@ py_methods! {
                 py: Python<'py>,
                 q: Vec<f64>,
             ) -> PyResult<Bound<'py, PyArray2<bool>>> {
-                let shells = self.inner.probability_shells(&q).map_err(to_py)?;
-                frozen_2d(py, shells.concat(), q.len(), self.inner.mining_probability.len())
+                let q_len = q.len();
+                let n_blocks = self.inner.mining_probability.len();
+                let flat = py
+                    .detach(|| {
+                        let shells = self.inner.probability_shells(&q)?;
+                        let mut flat = Vec::with_capacity(q_len * n_blocks);
+                        for s in shells {
+                            flat.extend_from_slice(&s);
+                        }
+                        Ok(flat)
+                    })
+                    .map_err(to_py)?;
+                frozen_2d(py, flat, q_len, n_blocks)
             }
 
             fn __repr__(&self) -> String {
@@ -175,8 +196,11 @@ impl PyPitRiskFrontier {
         row: impl Fn(&mineplanning_pit::FrontierPit) -> &[T],
     ) -> PyResult<Bound<'py, PyArray2<T>>> {
         let points = &self.inner.points;
-        let flat: Vec<T> = points.iter().flat_map(|p| row(p).to_vec()).collect();
-        let width = flat.len() / points.len();
+        let width = points.first().map_or(0, |p| row(p).len());
+        let mut flat = Vec::with_capacity(points.len() * width);
+        for p in points {
+            flat.extend_from_slice(row(p));
+        }
         frozen_2d(py, flat, points.len(), width)
     }
 }
@@ -264,20 +288,31 @@ fn _solve_ultimate_pit(
 ) -> PyResult<PyPitResult> {
     let grid = grid(grid_args)?;
     let sel = SelectionRule::parse(rule).map_err(to_py)?;
-    let owned = owned_grades(&grades)?;
     let (g, model) = (&graph.inner, &econ.inner);
     let inner = match n_scenarios {
         None => {
             let density = density.as_slice()?;
-            py.detach(|| solve_ultimate_pit(&grid, g, model, density, &owned, revenue_factor, sel))
+            let grade_slices = borrowed_grades(&grades)?;
+            py.detach(|| {
+                solve_ultimate_pit_slices(
+                    &grid,
+                    g,
+                    model,
+                    density,
+                    &grade_slices,
+                    revenue_factor,
+                    sel,
+                )
+            })
         }
         Some(n_scenarios) => {
+            let owned = owned_grades(&grades)?;
             let attrs = scenario_attrs(&density, &owned, n_scenarios, &probabilities)?;
             py.detach(|| solve_ultimate_pit_expected(&grid, g, model, &attrs, revenue_factor, sel))
         }
     }
     .map_err(to_py)?;
-    Ok(PyPitResult { inner })
+    Ok(PyPitResult::from(inner))
 }
 
 #[pyfunction]
@@ -297,17 +332,27 @@ fn _solve_nested_shells(
 ) -> PyResult<PyNestedShellsResult> {
     let grid = grid(grid_args)?;
     let sel = SelectionRule::parse(rule).map_err(to_py)?;
-    let owned = owned_grades(&grades)?;
     let rfs_slice = opt_slice(&revenue_factors)?;
     let (g, model) = (&graph.inner, &econ.inner);
     let inner = match n_scenarios {
         None => {
             let density = density.as_slice()?;
+            let grade_slices = borrowed_grades(&grades)?;
             py.detach(|| {
-                solve_nested_shells(&grid, g, model, density, &owned, rfs_slice, warm_start, sel)
+                solve_nested_shells_slices(
+                    &grid,
+                    g,
+                    model,
+                    density,
+                    &grade_slices,
+                    rfs_slice,
+                    warm_start,
+                    sel,
+                )
             })
         }
         Some(n_scenarios) => {
+            let owned = owned_grades(&grades)?;
             let attrs = scenario_attrs(&density, &owned, n_scenarios, &probabilities)?;
             py.detach(|| {
                 solve_nested_shells_expected(&grid, g, model, &attrs, rfs_slice, warm_start, sel)
@@ -315,7 +360,7 @@ fn _solve_nested_shells(
         }
     }
     .map_err(to_py)?;
-    Ok(PyNestedShellsResult { inner })
+    Ok(PyNestedShellsResult::from(inner))
 }
 
 #[pyfunction]
@@ -340,7 +385,7 @@ fn _solve_realisation_pits(
     let inner = py
         .detach(|| solve_realisation_pits(&grid, g, model, &attrs, revenue_factor, sel))
         .map_err(to_py)?;
-    Ok(PyRealisationPits { inner })
+    Ok(PyRealisationPits::from(inner))
 }
 
 #[pyfunction]

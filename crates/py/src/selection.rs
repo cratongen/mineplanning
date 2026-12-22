@@ -376,7 +376,7 @@ py_methods! {
                         )));
                     }
                 };
-                let meshes = self.inner.solids(diluted).map_err(to_py)?;
+                let meshes = py.detach(|| self.inner.solids(diluted)).map_err(to_py)?;
                 let crs = self.inner.framework.grid.crs.as_deref();
                 let unit = self.inner.framework.grid.length_unit.as_deref();
                 let out = meshes
@@ -984,8 +984,10 @@ fn stope_block_fractions<'py>(
     Bound<'py, PyArray1<f64>>,
     Bound<'py, PyArray1<f64>>,
 )> {
-    let f =
-        exact_block_fractions(&framework.inner, &rules.inner, &candidate.inner).map_err(to_py)?;
+    let (fw, rl, cand) = (&framework.inner, &rules.inner, &candidate.inner);
+    let f = py
+        .detach(|| exact_block_fractions(fw, rl, cand))
+        .map_err(to_py)?;
     Ok((
         frozen(py, f.nodes.iter().map(|&n| n as u64).collect())?,
         frozen(py, f.core)?,

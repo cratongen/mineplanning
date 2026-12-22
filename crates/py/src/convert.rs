@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use mineplanning_core::{ColumnValues, ScenarioAttributes, Table, ValidationFinding};
 use mineplanning_solver::MipSettings;
@@ -41,6 +42,46 @@ pub(crate) fn owned_grades(
         .collect()
 }
 
+/// Borrow contiguous 1D float64 grade arrays as `(&str, &[f64])` slices without copying.
+/// Preserves the sorted `BTreeMap` key order and remains valid across `py.detach`.
+pub(crate) fn borrowed_grades<'a>(
+    grades: &'a BTreeMap<String, PyReadonlyArray1<'_, f64>>,
+) -> PyResult<Vec<(&'a str, &'a [f64])>> {
+    let mut out = Vec::with_capacity(grades.len());
+    for (name, values) in grades {
+        out.push((name.as_str(), values.as_slice()?));
+    }
+    Ok(out)
+}
+
+/// Return a cached read-only 1D array, allocating and storing it in `slot` on first access.
+pub(crate) fn cached_frozen<T: numpy::Element + Clone>(
+    py: Python,
+    slot: &OnceLock<Py<PyArray1<T>>>,
+    data: &[T],
+) -> PyResult<Py<PyArray1<T>>> {
+    if let Some(arr) = slot.get() {
+        return Ok(arr.clone_ref(py));
+    }
+    let arr = frozen(py, data.to_vec())?.unbind();
+    let _ = slot.set(arr.clone_ref(py));
+    Ok(slot.get().map_or(arr, |a| a.clone_ref(py)))
+}
+
+/// Return a cached read-only 1D array built lazily on first access.
+pub(crate) fn cached_frozen_with<T: numpy::Element>(
+    py: Python,
+    slot: &OnceLock<Py<PyArray1<T>>>,
+    build: impl FnOnce() -> Vec<T>,
+) -> PyResult<Py<PyArray1<T>>> {
+    if let Some(arr) = slot.get() {
+        return Ok(arr.clone_ref(py));
+    }
+    let arr = frozen(py, build())?.unbind();
+    let _ = slot.set(arr.clone_ref(py));
+    Ok(slot.get().map_or(arr, |a| a.clone_ref(py)))
+}
+
 /// A new read-only 2D array reshaped from `flat` into `[rows, cols]`.
 pub(crate) fn frozen_2d<'py, T: numpy::Element>(
     py: Python<'py>,
@@ -58,7 +99,7 @@ pub(crate) fn frozen_matrix<'py, T: numpy::Element + Copy, const K: usize>(
     py: Python<'py>,
     rows: &[[T; K]],
 ) -> PyResult<Bound<'py, PyArray2<T>>> {
-    let flat = rows.iter().flatten().copied().collect();
+    let flat = rows.as_flattened().to_vec();
     frozen_2d(py, flat, rows.len(), K)
 }
 
@@ -67,7 +108,11 @@ pub(crate) fn frozen_pairs<'py, T: numpy::Element + Copy>(
     py: Python<'py>,
     pairs: &[(T, T)],
 ) -> PyResult<Bound<'py, PyArray2<T>>> {
-    let flat = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let mut flat = Vec::with_capacity(pairs.len() * 2);
+    for &(a, b) in pairs {
+        flat.push(a);
+        flat.push(b);
+    }
     frozen_2d(py, flat, pairs.len(), 2)
 }
 
@@ -76,7 +121,7 @@ pub(crate) fn array_2d_u32<'py, const K: usize>(
     py: Python<'py>,
     rows: &[[u32; K]],
 ) -> PyResult<Bound<'py, PyArray2<u32>>> {
-    let flat = rows.iter().flatten().copied().collect();
+    let flat = rows.as_flattened().to_vec();
     PyArray1::from_vec(py, flat).reshape([rows.len(), K])
 }
 

@@ -866,6 +866,7 @@ fn solve_gle_surface(
 #[pyfunction]
 #[pyo3(name = "_cut_slope_sections", signature = (strings, slopes, *, section_spacing_m = 100.0, recipe = None))]
 fn cut_sections_py(
+    py: Python<'_>,
     strings: Vec<PyRef<PyBenchString>>,
     slopes: PyRef<PySlopeSectorTable>,
     section_spacing_m: f64,
@@ -875,15 +876,13 @@ fn cut_sections_py(
         return Err(invalid("section_spacing_m must be positive"));
     }
     let s: Vec<_> = strings.iter().map(|b| b.inner.clone()).collect();
-    let (cuts, warnings) = cut_slope_sections(
-        &s,
-        &slopes.inner,
-        section_spacing_m,
-        recipe
-            .as_ref()
-            .and_then(|r| r.inner.params.topography.as_ref()),
-    )
-    .map_err(to_py)?;
+    let table = &slopes.inner;
+    let topo = recipe
+        .as_ref()
+        .and_then(|r| r.inner.params.topography.as_ref());
+    let (cuts, warnings) = py
+        .detach(|| cut_slope_sections(&s, table, section_spacing_m, topo))
+        .map_err(to_py)?;
     Ok((
         cuts.into_iter().map(PySlopeSection::from).collect(),
         warnings,
@@ -912,14 +911,14 @@ fn check_pit_py<'py>(
     let mats: Vec<DomainStrength> = strengths.iter().map(|m| m.inner.clone()).collect();
     let unc: Vec<StrengthUncertainty> = uncertainty.iter().map(|u| u.inner.clone()).collect();
     let acc: Vec<SlopeAcceptance> = acceptance.iter().map(|a| a.inner.clone()).collect();
-    let table = slopes.inner.clone();
+    let table = &slopes.inner;
     let g = crate::grid(grid_args)?;
-    let dom = domain.as_slice()?.to_vec();
+    let dom = domain.as_slice()?;
     py.detach(|| {
         check_pit_slopes(
             &s,
-            Some((&g, &dom)),
-            &table,
+            Some((&g, dom)),
+            table,
             &mats,
             &p,
             &unc,
@@ -1160,7 +1159,7 @@ fn validate_slope_inputs_py(
         &mut errors,
     );
     let domains: Vec<i32> = slopes
-        .map(|t| t.inner.rows().iter().map(|r| r.domain).collect())
+        .map(|t| t.inner.rows_slice().iter().map(|r| r.domain).collect())
         .unwrap_or_default();
     let report = validate_slope_inputs(&domains, &s, &u, &a);
     errors

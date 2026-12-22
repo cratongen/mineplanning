@@ -474,13 +474,18 @@ py_methods! {
             /// every `sample_step_m` plan metres or closer, with feature columns `segment_id`,
             /// `kind`, `level`, and `length_m`.
             fn to_polylines<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-                let parts = self.inner.centreline_points();
-                let mut offsets = vec![0u32];
-                let mut coords = Vec::new();
-                for p in parts {
-                    coords.extend(p);
-                    offsets.push(coords.len() as u32);
-                }
+                let (coords, offsets) = py.detach(|| {
+                    let parts = self.inner.centreline_points();
+                    let total_pts: usize = parts.iter().map(Vec::len).sum();
+                    let mut offsets = Vec::with_capacity(parts.len() + 1);
+                    offsets.push(0u32);
+                    let mut coords = Vec::with_capacity(total_pts);
+                    for p in parts {
+                        coords.extend(p);
+                        offsets.push(coords.len() as u32);
+                    }
+                    (coords, offsets)
+                });
                 let cols = frozen_cols!(py, &self.inner.segments, s => {
                     "kind" => s.heading.code(),
                     "level" => s.level,
@@ -506,7 +511,7 @@ py_methods! {
             /// closed outward shell per segment. Shells overlap where headings meet, so the
             /// enclosed volume is the sum of the segment volumes, not their union.
             fn to_tunnel_mesh<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-                let m = self.inner.tunnel_mesh();
+                let m = py.detach(|| self.inner.tunnel_mesh());
                 make_mesh(py, &m.coords, &m.triangles, None, Some("m"))
             }
 
@@ -524,6 +529,7 @@ py_methods! {
 
 #[pyfunction]
 fn _design_underground_development(
+    py: Python,
     framework: &PyStopeFramework,
     selection: &PyStopeSelectionResult,
     rules: &PyDevelopmentRules,
@@ -533,7 +539,9 @@ fn _design_underground_development(
             "the selection was made on another framework".to_string(),
         ));
     }
-    design_underground_development(&selection.inner, &rules.inner)
+    let sel = &selection.inner;
+    let r = &rules.inner;
+    py.detach(|| design_underground_development(sel, r))
         .map(PyDevelopmentLayout::from)
         .map_err(to_py)
 }

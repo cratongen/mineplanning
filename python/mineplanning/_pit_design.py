@@ -449,18 +449,23 @@ class DesignedPit:
         }
         per = _valuation_quantities(bv)
         held = (weights["shell"] > 0) | (weights["design"] > 0) | (weights["no_ramp"] > 0)
-        benches = np.unique(bench[held])
-        pos = np.searchsorted(benches, bench[held])
+        bench_held = bench[held]
+        item_held = item[held]
+        weights_held = {w: wv[held] for w, wv in weights.items()}
+        benches = np.unique(bench_held)
+        pos = np.searchsorted(benches, bench_held)
+        n_benches = len(benches)
         cols: dict[str, np.ndarray] = {
             "bench": benches.astype(np.int32),
             "elevation": self.floor_elevation_m + benches * self.bench_height_m,
         }
         summary: dict[str, list[float]] = {k: [] for k in ("shell", "no_ramp", "design")}
         for q in _QUANTITIES:
-            pq = per[q][item]
-            for w, wv in weights.items():
-                cols[f"{q}_{w}"] = np.bincount(pos, weights=(pq * wv)[held], minlength=len(benches))
-                summary[w].append(float(np.sum(pq * wv)))
+            pq = per[q][item_held]
+            for w, wv in weights_held.items():
+                col = np.bincount(pos, weights=pq * wv, minlength=n_benches)
+                cols[f"{q}_{w}"] = col
+                summary[w].append(float(col.sum()))
             cols[f"{q}_delta_discretization"] = cols[f"{q}_no_ramp"] - cols[f"{q}_shell"]
             cols[f"{q}_delta_ramp"] = cols[f"{q}_design"] - cols[f"{q}_no_ramp"]
         s = {k: np.asarray(v) for k, v in summary.items()}
@@ -920,27 +925,33 @@ def pit_panels(
     if not designs:
         raise InvalidInput("pit_panels needs at least one design")
     m = read_model(model)
+    fractions: list[np.ndarray] = []
     for i, d in enumerate(designs):
         if not isinstance(d, DesignedPit):
             raise InvalidInput(f"designs[{i}] is not a DesignedPit")
-        if len(d.block_fractions) != m.n:
-            raise InvalidInput(f"designs[{i}] covers {len(d.block_fractions)} blocks; the model has {m.n}")
+        frac = np.asarray(d.block_fractions, dtype=np.float64)
+        if len(frac) != m.n:
+            raise InvalidInput(f"designs[{i}] covers {len(frac)} blocks; the model has {m.n}")
+        fractions.append(frac)
     bv = evaluate_economics(model, econ, density, grades, revenue_factor=revenue_factor)
     per = _valuation_quantities(bv)
     layer = _layer_of_block(m.grid, m.n)
     z0, dz = float(m.grid[0][2]), float(m.grid[1][2])
     done = np.zeros(m.n)
     cols: dict[str, list[Any]] = {k: [] for k in ("phase", "layer", "elevation", *_QUANTITIES)}
-    for p, d in enumerate(designs):
-        cum = np.maximum(done, np.asarray(d.block_fractions, dtype=np.float64))
+    for p, frac in enumerate(fractions):
+        cum = np.maximum(done, frac)
         w = cum - done
         done = cum
         held = w > 0
         if not held.any():
             continue
-        layers = np.unique(layer[held])
-        pos = np.searchsorted(layers, layer[held])
-        sums = {q: np.bincount(pos, weights=(per[q] * w)[held], minlength=len(layers)) for q in _QUANTITIES}
+        layer_held = layer[held]
+        w_held = w[held]
+        layers = np.unique(layer_held)
+        pos = np.searchsorted(layers, layer_held)
+        n_layers = len(layers)
+        sums = {q: np.bincount(pos, weights=per[q][held] * w_held, minlength=n_layers) for q in _QUANTITIES}
         for j, iz in enumerate(layers):
             cols["phase"].append(p)
             cols["layer"].append(int(iz))

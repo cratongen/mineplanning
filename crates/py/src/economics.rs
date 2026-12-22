@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 
 use mineplanning_core::{
-    BlockValuation, Destination, DestinationKind, EconomicModel, evaluate_economics,
-    evaluate_expected_economics, evaluate_subblock_economics,
+    BlockValuation, Destination, DestinationKind, EconomicModel, evaluate_economics_slices,
+    evaluate_expected_economics_slices, evaluate_subblock_economics_slices,
 };
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
-use crate::convert::{make_protocol, owned_grades, scenario_attrs};
+use crate::convert::{borrowed_grades, make_protocol, opt_slice};
 use crate::{GridArgs, SubArgs, frozen, grid, invalid, subblocks, to_py};
 
 py_wrapper! {
@@ -332,17 +332,25 @@ fn _evaluate_economics(
     probabilities: Option<PyReadonlyArray1<f64>>,
 ) -> PyResult<PyBlockValuation> {
     let grid = grid(grid_args)?;
-    let owned = owned_grades(&grades)?;
-    let model = econ.inner.clone();
+    let density = density.as_slice()?;
+    let grade_slices = borrowed_grades(&grades)?;
+    let probs = opt_slice(&probabilities)?;
+    let model = &econ.inner;
     let val = match n_scenarios {
-        None => {
-            let density = density.as_slice()?;
-            py.detach(|| evaluate_economics(&grid, &model, density, &owned, revenue_factor))
-        }
-        Some(n_scenarios) => {
-            let attrs = scenario_attrs(&density, &owned, n_scenarios, &probabilities)?;
-            py.detach(|| evaluate_expected_economics(&grid, &model, &attrs, revenue_factor))
-        }
+        None => py.detach(|| {
+            evaluate_economics_slices(&grid, model, density, &grade_slices, revenue_factor)
+        }),
+        Some(n_scenarios) => py.detach(|| {
+            evaluate_expected_economics_slices(
+                &grid,
+                model,
+                density,
+                &grade_slices,
+                n_scenarios,
+                probs,
+                revenue_factor,
+            )
+        }),
     }
     .map_err(to_py)?;
     let names = model
@@ -367,11 +375,18 @@ fn _evaluate_subblock_economics(
     let grid = grid(grid_args)?;
     let subs = subblocks(&grid, sub_args)?;
     let density = density.as_slice()?;
-    let owned = owned_grades(&grades)?;
-    let model = econ.inner.clone();
+    let grade_slices = borrowed_grades(&grades)?;
+    let model = &econ.inner;
     let val = py
         .detach(|| {
-            evaluate_subblock_economics(&grid, &subs, &model, density, &owned, revenue_factor)
+            evaluate_subblock_economics_slices(
+                &grid,
+                &subs,
+                model,
+                density,
+                &grade_slices,
+                revenue_factor,
+            )
         })
         .map_err(to_py)?;
     let names = model
