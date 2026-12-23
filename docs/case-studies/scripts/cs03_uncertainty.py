@@ -98,13 +98,16 @@ def main():
     )
     ftbl = pfront.to_table()
     psumm, _ = mp.shell_risk_profile(
-        model, econ, np.vstack([p_shells, etype_pit.mask, ev_pit.mask]), grades={"cu": sims_cu}
+        model, econ, np.vstack([p_shells, etype_pit.mask, ev_pit.mask]), grades={"cu": sims_cu}, alpha=0.15
     )
+    shell_cvars = np.asarray(psumm["value_cvar"], dtype=float)
+
     print("PART A: Open-pit stochastic shells (20 realisations):")
     for k, name in enumerate(["P20", "P50", "P80", "E-type", "EV pit"]):
         print(
             f"  {name:6s}: {int(psumm['blocks'][k]):4d} blocks, "
-            f"mean=${psumm['value_mean'][k] / 1e6:.2f}M, P10=${psumm['value_p10'][k] / 1e6:.2f}M, P90=${psumm['value_p90'][k] / 1e6:.2f}M"
+            f"mean=${psumm['value_mean'][k] / 1e6:.2f}M, CVaR15=${shell_cvars[k] / 1e6:.2f}M, "
+            f"P10=${psumm['value_p10'][k] / 1e6:.2f}M, P90=${psumm['value_p90'][k] / 1e6:.2f}M"
         )
     print(
         f"  pit_risk_frontier points={len(ftbl)}, EV range=${ftbl['expected_value'].min() / 1e6:.2f}M..${ftbl['expected_value'].max() / 1e6:.2f}M, CVaR range=${ftbl['cvar'].min() / 1e6:.2f}M..${ftbl['cvar'].max() / 1e6:.2f}M"
@@ -243,14 +246,44 @@ def main():
             mip=exact,
         )
 
-    # Per-realisation inventory and cross-evaluation
+    # Per-realisation inventory and cross-evaluation on equal level-cost footing
     costs = {0: 2.0e4, 1: 2.0e4, 2: 2.0e4, 3: 2.0e4}
     rstopes = mp.solve_realisation_stopes(
         fw, rules, pillars, uecon, umodel, {"au": sims_au}, level_opening_costs=costs, mip=exact
     )
     cross = mp.stope_risk_profile(rstopes, uecon, umodel, {"au": sims_au})
-    ev_sel = front_e[0]
-    ev_mean = mp.stope_risk_profile(ev_sel, uecon, umodel, {"au": sims_au}).summary["value_mean"][0]
+    ev_sel_costed = mp.select_stopes_cvar(
+        fw,
+        rules,
+        pool_e,
+        g_e,
+        uecon,
+        umodel,
+        {"au": sims_au},
+        level_opening_costs=costs,
+        lambda_ev=1.0,
+        alpha=0.10,
+        mip=exact,
+    )
+    max_cvar_costed = mp.select_stopes_cvar(
+        fw,
+        rules,
+        pool_e,
+        g_e,
+        uecon,
+        umodel,
+        {"au": sims_au},
+        level_opening_costs=costs,
+        lambda_ev=0.0,
+        alpha=0.10,
+        mip=exact,
+    )
+    ev_mean = float(
+        mp.stope_risk_profile(ev_sel_costed, uecon, umodel, {"au": sims_au}).summary["value_mean"][0]
+    )
+    max_cvar_mean = float(
+        mp.stope_risk_profile(max_cvar_costed, uecon, umodel, {"au": sims_au}).summary["value_mean"][0]
+    )
 
     print("PART B: Underground CVaR, recourse, and inventory:")
     print(
@@ -264,7 +297,7 @@ def main():
             f"  recourse {mode:16s}: E=${r.expected_value:,.0f}, CVaR=${r.cvar:,.0f}, mean waste={r.scenario_waste_tonnes.mean():.1f} t"
         )
     print(
-        f"  Single-realisation layouts ensemble mean: ${cross.summary['value_mean'].min():,.0f} to ${cross.summary['value_mean'].max():,.0f} (EV layout ${ev_mean:,.0f})"
+        f"  Single-realisation layouts ensemble mean (with $20k/level): ${cross.summary['value_mean'].min():,.0f} to ${cross.summary['value_mean'].max():,.0f} (EV layout ${ev_mean:,.0f}, Max-CVaR layout ${max_cvar_mean:,.0f})"
     )
 
     # --- Figure 1: Open-pit probability section + risk frontier ---
@@ -311,33 +344,33 @@ def main():
         label="pit_risk_frontier (non-empty)",
     )
     ax2.scatter(
-        [psumm["value_p10"][4] / 1e6],
+        [shell_cvars[4] / 1e6],
         [psumm["value_mean"][4] / 1e6],
         color=HIGHLIGHT,
         s=75,
         zorder=5,
-        label="EV pit (P10, Mean)",
+        label="EV pit",
     )
     ax2.scatter(
-        [psumm["value_p10"][3] / 1e6],
+        [shell_cvars[3] / 1e6],
         [psumm["value_mean"][3] / 1e6],
         color=GRAY,
         marker="s",
         s=65,
         zorder=5,
-        label="E-type pit (P10, Mean)",
+        label="E-type pit",
     )
     ax2.scatter(
-        [psumm["value_p10"][2] / 1e6],
+        [shell_cvars[2] / 1e6],
         [psumm["value_mean"][2] / 1e6],
         color=TEAL,
         marker="D",
         s=60,
         zorder=5,
-        label="P80 shell (P10, Mean)",
+        label="P80 shell",
     )
-    ax2.set_title("Open-pit expected value vs downside tail (alpha = 15%)")
-    ax2.set_xlabel("Downside value: CVaR / P10 (M$)")
+    ax2.set_title("Open-pit expected value vs CVaR (alpha = 15%)")
+    ax2.set_xlabel("CVaR at alpha = 15% (M$)")
     ax2.set_ylabel("Expected value (M$)")
     ax2.legend(loc="lower left", fontsize=7.8)
     fig.tight_layout()
@@ -415,11 +448,11 @@ def main():
     )
     ax2.axvline(ev_mean / 1e6, color=HIGHLIGHT, lw=2.2, ls="--", label=f"EV layout (${ev_mean / 1e6:.2f}M)")
     ax2.axvline(
-        front_e[-1].expected_value / 1e6,
+        max_cvar_mean / 1e6,
         color=TEAL,
         lw=2.0,
         ls=":",
-        label=f"Max-CVaR layout (${front_e[-1].expected_value / 1e6:.2f}M)",
+        label=f"Max-CVaR layout (${max_cvar_mean / 1e6:.2f}M)",
     )
     ax2.set_title("Ensemble mean value of single-realisation layouts")
     ax2.set_xlabel("Mean value across 20 realisations (M$)")

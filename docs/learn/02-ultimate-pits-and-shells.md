@@ -25,7 +25,7 @@ Every block $b$ has a scalar weight $v_b$ (positive for high-margin ore, negativ
     Minimizing cut capacity therefore maximizes pit value globally. Scaling metal prices by a revenue factor $\lambda > 0$ raises capacities out of $s$ and lowers capacities into $t$ monotonically, guaranteeing **nesting**: $S^*(\lambda_1) \subseteq S^*(\lambda_2)$ whenever $\lambda_1 < \lambda_2$.
 
 !!! key "Key idea"
-    `solve_nested_shells(..., warm_start=True)` reuses the residual pseudoflow tree from revenue factor $\lambda_k$ to solve $\lambda_{k+1}$. Instead of solving 13 pits from scratch, each larger shell only pushes incremental flow.
+    For monotonic economic models, `solve_nested_shells(..., warm_start=True)` solves the largest revenue factor first and then runs parallel divide-and-conquer subgraph contraction: each recursive subproblem only solves the contracted band of blocks between neighbouring shells, falling back to sequential residual-tree warm-starting on small leaves (4 or fewer shells) or non-monotonic models.
 
 ## Reading nested shells and pit-by-pit curves
 
@@ -45,9 +45,9 @@ print(f"RF=1.25 blocks={int(shells.shells[-1].mask.sum())}, val@RF1=${val_rf1.va
 ```
 
 ```text
-upit blocks=2742, ore=6,237,000 t, waste=1,166,400 t, SR=0.19, val=$41,221,535
-RF=0.50 blocks=778, val@RF1=$27.42M
-RF=1.25 blocks=3455, val@RF1=$40.53M
+upit blocks=2880, ore=6,469,200 t, waste=1,306,800 t, SR=0.20, val=$41,223,103
+RF=0.50 blocks=810, val@RF1=$27.93M
+RF=1.25 blocks=3492, val@RF1=$40.44M
 ```
 
 ![Nested shells section and pit-by-pit curve](images/l02_shells_and_pit_by_pit.png)
@@ -55,7 +55,7 @@ RF=1.25 blocks=3455, val@RF1=$40.53M
 Look closely at the two panels:
 
 1. On the left, the west wall (`x < 120 m`, Domain 1) stands noticeably steeper than the east wall (`x >= 120 m`, Domain 2), directly reflecting the two geotechnical domains in `SlopeSectorTable`.
-2. On the right, evaluating every shell at **base prices (`RF = 1.0`)** reveals the classic pit-by-pit plateau: the small `RF = 0.50` core already captures `$27.42M` (67% of ultimate value) with minimal stripping, value peaks at `RF = 1.00` (`$41.22M`), and pushing out to `RF = 1.25` adds lower-grade rock that reduces base-case value to `$40.53M`.
+2. On the right, evaluating every shell at **base prices (`RF = 1.0`)** reveals the classic pit-by-pit plateau: the small `RF = 0.50` core already captures `$27.93M` (68% of ultimate value) with minimal stripping, value peaks at `RF = 1.00` (`$41.22M`), and pushing out to `RF = 1.25` adds lower-grade rock that reduces base-case value to `$40.44M`.
 
 !!! pitfall "Pitfall"
     Do not confuse a shell's value at its own scaled revenue factor `s.total_value` with its value at base-case prices `val_rf1.value[s.mask].sum()`. Only the base-case value peaks at `RF = 1.00`; scaled value rises forever as price increases.

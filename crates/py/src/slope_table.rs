@@ -7,8 +7,14 @@ py_wrapper! {
     /// One knot of a slope-sector table: a geotechnical domain and a wall azimuth with their bench
     /// geometry.
     ///
+    /// `azimuth_deg` is the **outward wall normal** (compass position of the pit wall: north wall
+    /// `0`, east wall `90`, south wall `180`, west wall `270`), which is 180 degrees opposite to
+    /// the geotechnical wall dip direction used by `DomainStrength.bedding_anisotropic`.
+    ///
     /// The inter-ramp angle follows from the face angle, bench height and berm width. A given
     /// `inter_ramp_deg` that differs from it by more than 0.05 degrees raises `InvalidInput`.
+    /// When provided, `ramp_allowance_deg` is the **resulting overall slope angle** (flatter than
+    /// `inter_ramp_deg`), not an angular deduction subtracted from `inter_ramp_deg`.
     pub struct PySlopeSectorRow(SlopeSectorRow) as "SlopeSectorRow";
 }
 
@@ -90,9 +96,11 @@ py_methods! {
 py_wrapper! {
     /// Slope-sector knots by domain and wall azimuth, interpolated between knots.
     ///
-    /// `interp` is `"cosine"`, `"linear"` or `"stepped"`. The cosine curve has zero slope at every
-    /// knot, so the angle has no kink at a sector boundary or across north. `inter_ramp_angle` and
-    /// `face_parameters` read the table at any azimuth.
+    /// `wall_azimuth_deg` uses the **outward wall normal** (compass side of the pit: north wall
+    /// `0`, east wall `90`, south wall `180`, west wall `270`), 180 degrees opposite to the wall
+    /// dip direction (into the pit). `interp` is `"cosine"`, `"linear"` or `"stepped"`. The
+    /// cosine curve has zero slope at every knot, so the angle has no kink at a sector boundary
+    /// or across north. `inter_ramp_angle` and `face_parameters` read the table at any azimuth.
     pub struct PySlopeSectorTable(SlopeSectorTable) as "SlopeSectorTable";
 }
 

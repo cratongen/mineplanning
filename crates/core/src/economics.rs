@@ -278,9 +278,10 @@ impl EconomicModel {
             && !self.destinations.iter().any(|d| reads(&d.grade_attr))
     }
 
-    /// Marginal cut-off of a process destination against this model's first
+    /// Marginal cut-off of a process destination against this model's cheapest
     /// waste destination. `revenue_factor` `None` uses the factor stored on the model.
-    /// `None` when either of the two reads revenue or cost from block attributes.
+    /// `None` when the destination or any waste destination reads revenue or cost
+    /// from block attributes.
     pub fn marginal_cutoff(
         &self,
         name: &str,
@@ -289,13 +290,14 @@ impl EconomicModel {
         let waste = self.waste()?;
         let dest = self.destination(name)?;
         let lambda = self.lambda(revenue_factor)?;
-        if waste.has_value_attrs() {
+        if self
+            .destinations
+            .iter()
+            .any(|d| d.kind == DestinationKind::Waste && d.has_value_attrs())
+        {
             return Ok(None);
         }
-        Ok(dest.cutoff(
-            lambda,
-            (dest.mining_cost_per_t - waste.mining_cost_per_t) + dest.processing_cost_per_t,
-        ))
+        Ok(dest.cutoff(lambda, dest.unit_cost() - waste.unit_cost()))
     }
 
     pub fn breakeven_cutoff(
@@ -318,7 +320,8 @@ impl EconomicModel {
     fn waste(&self) -> Result<&Destination, MineplanningError> {
         self.destinations
             .iter()
-            .find(|d| d.kind == DestinationKind::Waste)
+            .filter(|d| d.kind == DestinationKind::Waste)
+            .min_by(|a, b| a.unit_cost().total_cmp(&b.unit_cost()))
             .ok_or_else(|| {
                 MineplanningError::InvalidInput(
                     "marginal cut-off needs a waste destination on the economic model".into(),
@@ -356,8 +359,8 @@ impl BlockValuation {
             Column::i32("destination_idx", self.destination_idx.clone()),
             Column::f64("tonnes", Some("t"), self.tonnes.clone()),
             Column::f64("ore_tonnes", Some("t"), self.ore_tonnes.clone()),
-            Column::f64("contained_metal", Some("t"), self.contained_metal.clone()),
-            Column::f64("recovered_metal", Some("t"), self.recovered_metal.clone()),
+            Column::f64("contained_metal", None, self.contained_metal.clone()),
+            Column::f64("recovered_metal", None, self.recovered_metal.clone()),
         ])
         .with_row_check(n)
     }
@@ -376,7 +379,6 @@ struct EvalDest {
     kind: DestinationKind,
     /// Constant mining + processing cost per tonne.
     unit_cost: f64,
-    mining: f64,
     depth: f64,
     /// Resolved reference elevation (`dest.reference_z.unwrap_or(default_z)`).
     z_ref: f64,
@@ -1562,7 +1564,6 @@ fn routing(
             index,
             kind: dest.kind,
             unit_cost: dest.unit_cost(),
-            mining: dest.mining_cost_per_t,
             depth: dest.depth_cost_per_t_m,
             z_ref: dest.reference_z.unwrap_or(default_z),
             scale_rec_net,
@@ -1600,7 +1601,7 @@ fn route_fast_scalar(
     let mut has_best = false;
     for (pos, dest) in dests.iter().enumerate() {
         let (f, grade) = match dest.kind {
-            DestinationKind::Waste => (tonnes * (-dest.mining), 0.0),
+            DestinationKind::Waste => (tonnes * (-dest.unit_cost), 0.0),
             DestinationKind::Process => {
                 let grade = attribute(dest.grade_slot.expect("process dest has a grade"));
                 (tonnes * (grade * dest.rev_coeff - dest.unit_cost), grade)
@@ -1651,8 +1652,8 @@ fn route_general(
         let cost_extra = dest.cost_slot.map_or(0.0, &attribute);
         let (f, grade) = match dest.kind {
             DestinationKind::Waste => {
-                let mining = dest.mining + depth_adj + cost_extra;
-                (-tonnes * mining, 0.0)
+                let cost = dest.unit_cost + depth_adj + cost_extra;
+                (-tonnes * cost, 0.0)
             }
             DestinationKind::Process => {
                 let grade = attribute(dest.grade_slot.expect("process dest has a grade"));
@@ -1703,8 +1704,8 @@ fn route_general_precomputed_depth(
         let cost_extra = dest.cost_slot.map_or(0.0, &attribute);
         let (f, grade) = match dest.kind {
             DestinationKind::Waste => {
-                let mining = dest.mining + d_adj + cost_extra;
-                (-tonnes * mining, 0.0)
+                let cost = dest.unit_cost + d_adj + cost_extra;
+                (-tonnes * cost, 0.0)
             }
             DestinationKind::Process => {
                 let grade = attribute(dest.grade_slot.expect("process dest has a grade"));
@@ -1793,7 +1794,7 @@ unsafe fn route_fast_fma(
     let mut has_best = false;
     for (pos, dest) in dests.iter().enumerate() {
         let (f, grade) = match dest.kind {
-            DestinationKind::Waste => (tonnes * (-dest.mining), 0.0),
+            DestinationKind::Waste => (tonnes * (-dest.unit_cost), 0.0),
             DestinationKind::Process => {
                 let grade = attribute(dest.grade_slot.expect("process dest has a grade"));
                 (
@@ -2128,7 +2129,7 @@ unsafe fn eval_chunk_avx2_fma(
         let (mut best_f, mut best_is_ore, mut best_grade, mut best_scale, mut best_rec) =
             match d0.kind {
                 DestinationKind::Waste => (
-                    _mm256_mul_pd(tonnes_v, _mm256_set1_pd(-d0.mining)),
+                    _mm256_mul_pd(tonnes_v, _mm256_set1_pd(-d0.unit_cost)),
                     zero,
                     zero,
                     zero,
@@ -2163,7 +2164,7 @@ unsafe fn eval_chunk_avx2_fma(
             let thresh = _mm256_fmadd_pd(tie_eps, scale_tie, best_f);
             match d.kind {
                 DestinationKind::Waste => {
-                    let f = _mm256_mul_pd(tonnes_v, _mm256_set1_pd(-d.mining));
+                    let f = _mm256_mul_pd(tonnes_v, _mm256_set1_pd(-d.unit_cost));
                     let replace = _mm256_cmp_pd::<_CMP_GT_OQ>(f, thresh);
                     best_f = _mm256_blendv_pd(best_f, f, replace);
                     best_idx_bits = _mm256_blendv_pd(best_idx_bits, d_idx_bits, replace);
@@ -2689,5 +2690,84 @@ mod tests {
                 .iter()
                 .all(|&idx| (0..19).contains(&idx))
         );
+    }
+
+    #[test]
+    fn waste_processing_cost_is_charged_and_marginal_cutoff_uses_cheapest_waste() {
+        let grid = BlockGrid::regular(
+            [0.0, 0.0, 0.0],
+            [10.0, 10.0, 10.0],
+            [4, 1, 1],
+            [0.0, 0.0, 0.0],
+            None,
+            None,
+        )
+        .unwrap();
+        // Waste with ARD processing cost ($2.5 mining + $3.0 treatment = $5.5/t).
+        let waste_ard = Destination::new(
+            "waste_ard".into(),
+            DestinationKind::Waste,
+            None,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            2.5,
+            3.0,
+            0.0,
+            None,
+        )
+        .unwrap();
+        let econ_ard = EconomicModel::new(vec![waste_ard]).unwrap();
+        let val_ard =
+            evaluate_economics_slices(&grid, &econ_ard, &[1.0, 1.0, 1.0, 1.0], &[], Some(1.0))
+                .unwrap();
+        for &v in &val_ard.value {
+            assert!((v - (-5500.0)).abs() < 1e-9, "got {v}");
+        }
+
+        // Expensive waste listed before cheaper waste: marginal_cutoff must reference waste_near.
+        let waste_far = dest(DestinationKind::Waste, "waste_far", None, 6.0, 0.0);
+        let waste_near = dest(DestinationKind::Waste, "waste_near", None, 2.0, 0.0);
+        let mill = Destination::new(
+            "mill".into(),
+            DestinationKind::Process,
+            Some("cu".into()),
+            8000.0,
+            0.0,
+            1.0,
+            0.01,
+            3.0,
+            10.0,
+            0.0,
+            None,
+        )
+        .unwrap();
+        let econ = EconomicModel::new(vec![waste_far, waste_near, mill]).unwrap();
+        let gc = econ.marginal_cutoff("mill", Some(1.0)).unwrap().unwrap();
+        let expected_gc = ((3.0 + 10.0) - 2.0) / (0.01 * 1.0 * 8000.0);
+        assert!(
+            (gc - expected_gc).abs() < 1e-12,
+            "got {gc} vs {expected_gc}"
+        );
+
+        let val = evaluate_economics_slices(
+            &grid,
+            &econ,
+            &[1.0, 1.0, 1.0, 1.0],
+            &[("cu", &[0.10, gc, gc + 1e-4, 0.50])],
+            Some(1.0),
+        )
+        .unwrap();
+        // Below and at marginal cut-off -> waste_near (index 1); above -> mill (index 2).
+        assert_eq!(val.destination_idx, vec![1, 1, 2, 2]);
+        assert!((val.value[0] - (-2000.0)).abs() < 1e-9);
+        // Metal table columns omit hardcoded "t" unit because grade_scale sets price units.
+        let tbl = val.to_table();
+        for col in &tbl.columns {
+            if col.name == "contained_metal" || col.name == "recovered_metal" {
+                assert_eq!(col.unit, None);
+            }
+        }
     }
 }

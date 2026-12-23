@@ -23,8 +23,26 @@ struct List {
 }
 
 /// Earcut's orientation measure: negative for a counter-clockwise (convex) turn.
+/// Computed as `-cross(q - p, r - p)` so its sign matches `folded([p, q, r])` bit for bit.
 fn area(p: &Node, q: &Node, r: &Node) -> f64 {
-    cross(sub(r.p, q.p), sub(q.p, p.p))
+    -cross(sub(q.p, p.p), sub(r.p, p.p))
+}
+
+/// Rounding-noise floor for a triangle `(a, b, c)`: ears whose positive cross product
+/// sits below this bound are nearly collinear (e.g. a vertex snapped onto a straight
+/// road edge with 1-ULP drift) and are deferred so well-shaped ears clip first.
+fn sliver_tol(a: P2, b: P2, c: P2) -> f64 {
+    let ac = sub(c, a);
+    let ac_len = ac[0].hypot(ac[1]);
+    let scale = a[0]
+        .abs()
+        .max(a[1].abs())
+        .max(b[0].abs())
+        .max(b[1].abs())
+        .max(c[0].abs())
+        .max(c[1].abs())
+        .max(1.0);
+    256.0 * f64::EPSILON * ac_len * scale.max(ac_len)
 }
 
 fn equals(p: &Node, q: &Node) -> bool {
@@ -148,12 +166,16 @@ impl List {
         }
     }
 
-    fn is_ear(&self, ear: usize) -> bool {
+    fn is_ear(&self, ear: usize, skip_slivers: bool) -> bool {
         let (a, b, c) = (self.n[ear].prev, ear, self.n[ear].next);
-        if self.a(a, b, c) >= 0.0 {
+        let ar = self.a(a, b, c);
+        if ar >= 0.0 {
             return false;
         }
         let (na, nb, nc) = (self.n[a], self.n[b], self.n[c]);
+        if skip_slivers && -ar <= sliver_tol(na.p, nb.p, nc.p) {
+            return false;
+        }
         let min_x = na.p[0].min(nb.p[0]).min(nc.p[0]);
         let min_y = na.p[1].min(nb.p[1]).min(nc.p[1]);
         let max_x = na.p[0].max(nb.p[0]).max(nc.p[0]);
@@ -287,6 +309,7 @@ impl List {
             let pn = self.n[p].next;
             let b = self.n[pn].next;
             if !equals(&self.n[a], &self.n[b])
+                && self.a(a, p, b) < 0.0
                 && intersects(&self.n[a], &self.n[p], &self.n[pn], &self.n[b])
                 && self.locally_inside(a, b)
                 && self.locally_inside(b, a)
@@ -309,7 +332,7 @@ impl List {
         let mut stop = ear;
         while self.n[ear].prev != self.n[ear].next {
             let (prev, next) = (self.n[ear].prev, self.n[ear].next);
-            if self.is_ear(ear) {
+            if self.is_ear(ear, pass == 0) {
                 out.push([self.n[prev].i, self.n[ear].i, self.n[next].i]);
                 self.remove(ear);
                 ear = self.n[next].next;
@@ -817,5 +840,29 @@ mod tests {
         let t = triangulate(&[(vec![0, 1, 2, 3, 4], ring.clone())]).unwrap();
         assert_eq!(t.len(), 3);
         assert!(t.iter().any(|x| x.contains(&1)));
+    }
+
+    #[test]
+    fn snapped_nearly_collinear_road_rung_vertex_does_not_fold() {
+        // Coordinates from trial_seed=0x70cf70198d2c95f2 stations 224-225, where vertex 1
+        // is snapped onto segment 0..2 with ~1e-14 rounding drift.
+        let p0 = [135.9218031737458, 139.6279316436935];
+        let p1_base = [136.6410269320722, 138.67566740526735];
+        let p2 = [136.9567028895334, 138.2577071783684];
+        let p3 = [152.087311, 150.512158];
+        let p4 = [151.789276, 150.911999];
+        for eps in [-1e-13, -1e-14, 0.0, 1e-14, 1e-13] {
+            let p1 = [p1_base[0] + eps, p1_base[1] - eps];
+            let ring = vec![p0, p1, p2, p3, p4];
+            let tris = triangulate(&[(vec![0, 1, 2, 3, 4], ring.clone())]).unwrap();
+            assert_eq!(tris.len(), 3);
+            for tri in &tris {
+                let a = tri_area(&ring, tri);
+                assert!(
+                    a > 1.0,
+                    "sliver or folded triangle {tri:?} with area {a} at eps={eps}"
+                );
+            }
+        }
     }
 }

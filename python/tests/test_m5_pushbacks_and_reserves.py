@@ -22,9 +22,20 @@ def econ_model() -> mp.EconomicModel:
 
 
 def disc_offsets(width: float, dx: float, dy: float) -> list[tuple[int, int]]:
+    nx_cells = max(1, round(width / dx))
+    ny_cells = max(1, round(width / dy))
+    cx = 0.5 if nx_cells % 2 == 0 else 0.0
+    cy = 0.5 if ny_cells % 2 == 0 else 0.0
     r = width / 2.0 + 1e-9
-    mx, my = int(r // dx), int(r // dy)
-    return [(a, b) for b in range(-my, my + 1) for a in range(-mx, mx + 1) if math.hypot(a * dx, b * dy) <= r]
+    lo_x, hi_x = math.ceil(cx - r / dx), math.floor(cx + r / dx)
+    lo_y, hi_y = math.ceil(cy - r / dy), math.floor(cy + r / dy)
+    out = [
+        (a, b)
+        for b in range(lo_y, hi_y + 1)
+        for a in range(lo_x, hi_x + 1)
+        if math.hypot((a - cx) * dx, (b - cy) * dy) <= r
+    ]
+    return out or [(0, 0)]
 
 
 def shifted(mask: np.ndarray, a: int, b: int) -> np.ndarray:
@@ -192,10 +203,13 @@ def test_shrinking_deferral_preserves_closure_nesting_and_min_width(pit_3d):
         for z in range(inc.shape[0]):
             assert np.array_equal(opening(inc[z], offsets), inc[z])
         prev = cum
-    with pytest.raises(mp.InvalidInput, match="min_pushback_width_m"):
-        mp.PushbackRules(num_phases=4, min_mining_width_m=40.0, min_pushback_width_m=30.0)
+    # Independent widths (W_m > W_pb) are allowed; non-positive widths are rejected.
+    indep = mp.PushbackRules(num_phases=4, min_mining_width_m=40.0, min_pushback_width_m=30.0)
+    assert indep.min_mining_width_m == 40.0 and indep.min_pushback_width_m == 30.0
     with pytest.raises(mp.InvalidInput, match="min_mining_width_m"):
         mp.PushbackRules(num_phases=4, min_mining_width_m=0.0, min_pushback_width_m=30.0)
+    with pytest.raises(mp.InvalidInput, match="min_pushback_width_m"):
+        mp.PushbackRules(num_phases=4, min_mining_width_m=20.0, min_pushback_width_m=0.0)
 
     again = pickle.loads(pickle.dumps(res))
     assert again == res and mp.PushbackResult.from_json(res.to_json()) == res

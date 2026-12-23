@@ -96,10 +96,11 @@ fn spread(x: &[f64], quantiles: &[f64]) -> Vec<f64> {
     out
 }
 
-/// Tonnes, metal and value of one table row in each realisation.
+/// Tonnes, metal, raw grade-tonnes, and value of one table row in each realisation.
 struct Totals {
     tonnes: Vec<f64>,
     metal: Vec<f64>,
+    grade_tonnes: Vec<f64>,
     milled_tonnes: Vec<f64>,
     milled_metal: Vec<f64>,
     value: Vec<f64>,
@@ -110,6 +111,7 @@ impl Totals {
         Self {
             tonnes: vec![0.0; s],
             metal: vec![0.0; s],
+            grade_tonnes: vec![0.0; s],
             milled_tonnes: vec![0.0; s],
             milled_metal: vec![0.0; s],
             value: vec![0.0; s],
@@ -120,6 +122,7 @@ impl Totals {
         for (mine, theirs) in [
             (&mut self.tonnes, &other.tonnes),
             (&mut self.metal, &other.metal),
+            (&mut self.grade_tonnes, &other.grade_tonnes),
             (&mut self.milled_tonnes, &other.milled_tonnes),
             (&mut self.milled_metal, &other.milled_metal),
             (&mut self.value, &other.value),
@@ -136,8 +139,8 @@ impl Totals {
         let grade = self
             .tonnes
             .iter()
-            .zip(&self.metal)
-            .map(|(&t, &m)| if t > 0.0 { m / t } else { 0.0 })
+            .zip(&self.grade_tonnes)
+            .map(|(&t, &gt)| if t > 0.0 { gt / t } else { 0.0 })
             .collect();
         if milled {
             vec![
@@ -279,6 +282,7 @@ impl RealisationStopes {
                 let t = &mut totals[row];
                 t.tonnes[k] += level.diluted_tonnes;
                 t.metal[k] += level.diluted_metal;
+                t.grade_tonnes[k] += level.diluted_tonnes * level.diluted_grade;
                 t.value[k] += level.value - level.opening_cost;
                 counts[row * s + k] += level.n_stopes as i32;
             }
@@ -556,6 +560,7 @@ pub fn stope_risk_profile(
         // recomputing block fractions or block sums.
         let cutoff = layout.rules.cutoff_grade;
         let econ_params = &inputs.econ_params;
+        let gs = econ_params.grade_scale;
         let stope_totals: Vec<Totals> = (0..inputs.ids.len())
             .into_par_iter()
             .map(|i| {
@@ -568,12 +573,13 @@ pub fn stope_risk_profile(
                     let (milled, _) = recourse.route(t_slice[j], m_slice[j], cutoff, econ_params);
                     if milled {
                         milled_tonnes[j] = t_slice[j];
-                        milled_metal[j] = m_slice[j];
+                        milled_metal[j] = m_slice[j] * gs;
                     }
                 }
                 Totals {
                     tonnes: t_slice.to_vec(),
-                    metal: m_slice.to_vec(),
+                    metal: m_slice.iter().map(|&m| m * gs).collect(),
+                    grade_tonnes: m_slice.to_vec(),
                     milled_tonnes,
                     milled_metal,
                     value: inputs.values[base..base + s].to_vec(),

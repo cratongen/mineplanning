@@ -44,26 +44,27 @@ py_methods! {
             /// num_phases
             ///     Number of raw phases `K` cut from the ordering field.
             /// min_mining_width_m
-            ///     Minimum mining width `W_m` in metres, required and > 0.
+            ///     Minimum starter-pit / pit-bottom mining width `W_m` in metres, required
+            ///     and > 0. Enforced on the first non-empty phase (phase 0).
             /// min_pushback_width_m
-            ///     Minimum pushback width `W_pb >= W_m` in metres. Every bench increment of
-            ///     every phase is a union of discs of this diameter.
+            ///     Minimum pushback cutback width `W_pb` in metres, required and > 0.
+            ///     Enforced on every subsequent pushback increment (phases 1..K-1).
             /// tonnage_bounds_ratio
             ///     `(r_L, r_U)` with `0 <= r_L <= 1 <= r_U`: each raw phase holds between
             ///     `r_L * M / K` and `r_U * M / K` tonnes of the envelope mass `M`.
             /// split_components
             ///     Promote each connected component of a phase increment to its own phase.
             /// width_method
-            ///     `"morphology"` (opening by the disc) or `"mip"` (per-bench disc-cover
-            ///     MIP solved by branch and bound).
+            ///     `"morphology"` (opening by the width disc) or `"mip"` (exact positive-weight
+            ///     per-bench disc-cover formulation, whose analytical optimum equals opening).
             /// mip
-            ///     Branch-and-bound settings for `width_method="mip"`; None uses defaults.
+            ///     MIP settings validated for `width_method="mip"`; None uses defaults.
             ///
             /// Raises
             /// ------
             /// InvalidInput
-            ///     On a non-positive width, `W_pb < W_m`, `K = 0`, or a tonnage window
-            ///     outside `0 <= r_L <= 1 <= r_U`.
+            ///     On a non-positive width, `K = 0`, or a tonnage window outside
+            ///     `0 <= r_L <= 1 <= r_U`.
             #[new]
             #[pyo3(signature = (*, num_phases, min_mining_width_m, min_pushback_width_m, tonnage_bounds_ratio = (0.5, 2.0), split_components = false, width_method = "morphology", mip = None))]
             fn new(

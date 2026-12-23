@@ -465,8 +465,8 @@ fn validate(rows: &[SlopeSectorRow], _interp: AzimuthInterp) -> ValidationReport
                 report.push_error(format!(
                     "{tag} inter-ramp angle {beta} differs from the bench angle {beta_bench} by more than 0.05 degrees"
                 ));
-            } else if !(beta > 0.0 && beta < row.face_angle_deg) {
-                report.push_error(format!("{tag} inter-ramp angle must be in (0, face angle)"));
+            } else if !(beta > 0.0 && beta <= row.face_angle_deg + 1e-9) {
+                report.push_error(format!("{tag} inter-ramp angle must be in (0, face angle]"));
             }
             if let Some(allow) = row.ramp_allowance_deg
                 && (!allow.is_finite() || !(allow > 0.0 && allow < beta))
@@ -677,5 +677,22 @@ mod tests {
         let report = SlopeSectorTable::validate(&rows, AzimuthInterp::Cosine);
         assert!(report.error_count() >= 5, "{}", report.error_count());
         assert!(SlopeSectorTable::new(rows, AzimuthInterp::Cosine).is_err());
+    }
+
+    #[test]
+    fn zero_berm_width_is_accepted_with_ira_equal_to_face_angle() {
+        let row = SlopeSectorRow {
+            domain: 1,
+            azimuth_deg: 0.0,
+            face_angle_deg: 65.0,
+            bench_height_m: 10.0,
+            berm_width_m: 0.0,
+            min_berm_width_m: 0.0,
+            inter_ramp_deg: None,
+            ramp_allowance_deg: None,
+        };
+        let table = SlopeSectorTable::new(vec![row], AzimuthInterp::Cosine).unwrap();
+        let ira = table.inter_ramp_angle(1, 0.0, false).unwrap();
+        assert!((ira - 65.0).abs() < 1e-12);
     }
 }

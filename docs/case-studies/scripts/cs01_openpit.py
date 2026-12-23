@@ -88,7 +88,7 @@ def main():
     )
 
     # 2. Precedence graph and nested shells
-    graph = mp.build_slope_precedence(model, slopes, max_bench_span=4)
+    graph = mp.build_slope_precedence(model, slopes, max_bench_span=8)
     rfs = np.linspace(0.35, 1.20, 14)
     shells = mp.solve_nested_shells(model, graph, econ, revenue_factors=rfs, warm_start=True)
     upit = mp.solve_ultimate_pit(model, graph, econ, revenue_factor=1.0)
@@ -207,7 +207,7 @@ def main():
     )
 
     def water_z(x, y):
-        return 30.0 + 0.03 * (x - 180.0)
+        return 60.0 + 0.03 * (x - 180.0)
 
     w_corners = np.array([[x, y, water_z(x, y)] for y in (-400.0, 800.0) for x in (-400.0, 800.0)])
     water = {"kind": "mesh", "coords": w_corners, "triangles": np.array([[0, 1, 3], [0, 3, 2]])}

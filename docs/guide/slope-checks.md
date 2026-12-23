@@ -266,10 +266,10 @@ for k in range(len(t["sector"])):
 ```
 
 ```text
-sector 0: FoS Morgenstern-Price 1.41, passes True
-sector 1: FoS Morgenstern-Price 1.41, passes True
-sector 2: FoS Morgenstern-Price 1.41, passes True
-sector 3: FoS Morgenstern-Price 1.41, passes True
+sector 0: FoS Morgenstern-Price 1.40, passes True
+sector 1: FoS Morgenstern-Price 1.40, passes True
+sector 2: FoS Morgenstern-Price 1.40, passes True
+sector 3: FoS Morgenstern-Price 1.40, passes True
 ```
 
 The full script, with its checks and printed output, is on the [Slope checks](../examples/08-slope-checks.md) example page.

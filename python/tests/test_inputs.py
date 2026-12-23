@@ -96,11 +96,12 @@ def test_contact_takes_the_flatter_domain():
     graph = mp.build_slope_precedence(
         Blocks((nx, ny, nz), columns={"domain": domain}), slopes, density=None, reduce=False
     )
-    # Block (5, 0, 0) sits at the contact. East of it the 30 degree domain sets the run
-    # (17.3 m one bench up, 34.6 m two benches up); west of it the 70 degree domain
-    # does, which moves one block sideways only after three benches.
+    # Block (5, 0, 0) sits in the 70 deg domain right beside the 30 deg domain (ix >= 6).
+    # Ray-tracing east accumulates 0.5*cot(70) + 0.5*cot(30) = 10.5 m one bench up (dx = 1)
+    # and 0.5*cot(70) + 1.5*cot(30) = 27.8 m two benches up (dx = 2, not 3); west of it
+    # the 70 degree domain moves one block sideways only after three benches.
     above = set(graph.predecessors_of(5).tolist())
-    assert above == {nx + 5, nx + 6, 2 * nx + 6, 2 * nx + 7, 2 * nx + 8}
+    assert above == {nx + 5, nx + 6, 2 * nx + 6, 2 * nx + 7}
 
 
 def test_depth_cost_below_reference():

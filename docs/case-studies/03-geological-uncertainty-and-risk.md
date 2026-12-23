@@ -12,23 +12,23 @@ Deterministic mine plans built on a single kriged E-type block model hide two co
 
 <div class="bt-compare" markdown>
 
-| Candidate shell | Blocks | Mean value (M$) | P10 value (M$) | P90 value (M$) |
-| --- | --- | --- | --- | --- |
-| P20 shell | 5,083 | 93.16 | 41.40 | 114.90 |
-| P50 shell | 4,615 | 93.34 | 43.25 | 114.41 |
-| P80 shell | 3,930 | 90.24 | 44.31 | 110.05 |
-| E-type pit | 4,676 | 93.56 | 43.16 | 115.28 |
-| EV pit | 4,758 | 93.59 | 42.88 | 115.38 |
+| Candidate shell | Blocks | Mean value (M$) | CVaR 15% (M$) | P10 value (M$) | P90 value (M$) |
+| --- | --- | --- | --- | --- | --- |
+| P20 shell | 5,083 | 93.16 | 43.88 | 41.40 | 114.90 |
+| P50 shell | 4,615 | 93.34 | 45.64 | 43.25 | 114.41 |
+| P80 shell | 3,930 | 90.24 | 46.40 | 44.31 | 110.05 |
+| E-type pit | 4,676 | 93.56 | 45.52 | 43.16 | 115.28 |
+| EV pit | 4,758 | 93.59 | 45.24 | 42.88 | 115.38 |
 
 </div>
 
 ![Open-pit mining probability section and risk frontier](images/cs03_openpit_risk_frontier.png)
 
-Look at the trade-off revealed by `pit_risk_frontier` and the probability shells:
+Look at the trade-off revealed by `pit_risk_frontier` and the probability shells on the same `CVaR 15%` downside metric:
 
-- The **EV pit** achieves the highest expected value (`$93.59M`), slightly above the E-type pit (`$93.56M`), because it accounts for positive destination optionality across realisations.
-- The **P80 shell** shrinks the pit by 828 blocks (`17.4%` smaller) to stay inside high-confidence ore, lifting P10 downside value from `$42.88M` to `$44.31M` (`+$1.43M`).
-- Directly optimizing the Lagrangian risk frontier (`pit_risk_frontier`) dominates heuristic probability shells, pushing CVaR up to `$46.68M` with minimal loss in expected value.
+- The **EV pit** achieves the highest expected value (`$93.59M`, `CVaR 15% = $45.24M`), slightly above the E-type pit (`$93.56M`), because it accounts for positive destination optionality across realisations.
+- The **P80 shell** shrinks the pit by 828 blocks (`17.4%` smaller) to stay inside high-confidence ore, lifting `CVaR 15%` from `$45.24M` to `$46.40M` (`+$1.16M`) at a cost of `$3.35M` in expected value.
+- Directly optimizing the Lagrangian semi-deviation frontier (`pit_risk_frontier`) dominates the heuristic `P80` shell on both axes, reaching `CVaR 15% = $46.68M` (`+$0.28M` above `P80` and `+$1.44M` above the EV pit) with substantially smaller expected-value loss than shrinking to `P80`.
 
 !!! step "Step 2: Underground CVaR frontier, union pools, and destination recourse"
     On the dipping gold vein across 20 section-correlated realisations, compare stope selection on the standard E-type candidate pool (`264` shapes) against a union pool combining shapes generated on E-type, P10, and P90 grade fields (`534` shapes), then test grade-control recourse on a lean price scenario (`RF = 0.30`):
@@ -56,11 +56,11 @@ Two engineering insights stand out:
 2. Under lean prices, routing below-cut-off stopes to waste (`cutoff_waste` at `4.2 g/t`) actually **reduces** both E and CVaR relative to `always_mill`, because the `4.2 g/t` break-even cut-off sits above the `3.02 g/t` marginal cut-off and discards blasted rock that would have covered its processing cost. Only `best_destination` (wasting strictly below marginal cut-off) improves CVaR.
 
 !!! step "Step 3: Per-level inventory risk and cross-evaluation"
-    Run `solve_realisation_stopes` to optimize one layout per realisation and cross-evaluate all 20 single-realisation layouts across the ensemble using `stope_risk_profile`:
+    Run `solve_realisation_stopes` with `$20k/level` opening costs to optimize one layout per realisation, and cross-evaluate all 20 single-realisation layouts alongside the EV and Max-CVaR layouts solved with the same `$20k/level` opening costs using `stope_risk_profile`:
 
 ![Per-level diluted tonnage quantiles and cross-evaluation histogram](images/cs03_level_inventory_and_cross_eval.png)
 
-Every single-realisation layout underperforms the ensemble-optimized EV layout when tested across all 20 realisations (`$2.78M` to `$3.06M` vs `$3.10M`), confirming why a mine plan must be optimized over the full geological ensemble rather than cherry-picked from one "representative" simulation.
+On equal `$20k/level` opening costs, every single-realisation layout underperforms the ensemble-optimized EV layout when tested across all 20 realisations (`$2.78M` to `$3.059M` vs `$3.060M`, with pessimistic realisations losing up to `$281k` in expected value), confirming why a mine plan must be optimized over the full geological ensemble rather than cherry-picked from one "representative" simulation.
 
 !!! pitfall "Pitfall"
     Reporting only the mean tonnage per level hides bimodal level-opening decisions: under pillar constraints where adjacent levels exclude each other, `solve_realisation_stopes` shows `P10 = 0 t` on every level because some realisations open levels `[0, 2]` while others open `[1, 3]`. Always inspect P10, P50, and P90 alongside the mean.

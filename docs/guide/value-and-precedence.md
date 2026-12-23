@@ -5,19 +5,26 @@ Every open-pit step starts from two inputs: the value of each block and the orde
 ## Value
 
 An `EconomicModel` lists the destinations a block can go to. A waste
-destination charges its mining cost per tonne. A process destination earns
-`tonnes * grade * grade_scale * recovery * (price - selling_cost)` times the
-revenue factor, and charges mining plus processing cost per tonne. Each block
-takes the destination with the highest value. On a tie the cheaper destination
-keeps the block, so a block at the marginal cut-off stays waste.
+destination charges its mining plus processing cost per tonne (so acid rock
+drainage or rehandling treatment can be priced on waste). A process destination
+earns `tonnes * grade * grade_scale * recovery * (price - selling_cost)` times
+the revenue factor, and charges mining plus processing cost per tonne. Each
+block takes the destination with the highest value. On a tie the cheaper
+destination keeps the block, so a block at the marginal cut-off stays waste.
+
+`evaluate_economics` models metallurgical `recovery` only and assumes
+pre-diluted SMU block grades. If your open-pit workflow separates mining
+dilution and mining recovery (ore loss) from metallurgical recovery, apply them
+when preparing block grades or `revenue_per_t_attr`.
 
 `depth_cost_per_t_m` adds a mining cost for each metre a block's centroid sits
 below `reference_z`, which defaults to the centroid of the top bench.
 
 `econ.marginal_cutoff("mill")` is the grade at which milling a block pays the
-same as sending it to waste. `econ.breakeven_cutoff("mill")` is the grade at
-which milling pays for mining and processing. Both follow Lane (1988), and both
-scale as one over the revenue factor.
+same as sending it to the cheapest active waste destination.
+`econ.breakeven_cutoff("mill")` is the grade at which milling pays for mining
+and processing. Both follow Lane (1988) and Rendu (2014), and both scale as one
+over the revenue factor.
 
 ## Revenue and cost per block
 
@@ -46,9 +53,23 @@ the angle has no kink at a sector boundary or across north.
 
 `build_slope_precedence` puts every block above another inside that block's
 cone when its horizontal distance is within `bench rise / tan(angle)` at the
-azimuth between them. Where a cone crosses into another domain, each arc takes
-the flatter of the two angles. It then drops each arc that other arcs already
-imply. The closure of any set of blocks stays the same.
+azimuth between them. Where a cone ray crosses a domain contact, each traversed
+bench contributes its own domain's horizontal run (`0.5 * run(A) + sum run(mid)
++ 0.5 * run(B)`) so wall angles bend at contacts rather than projecting an
+upper domain's flat angle retroactively to the base. It then drops each arc
+that other arcs already imply. The closure of any set of blocks stays the same.
+
+!!! warning "Wall azimuth and ramp-allowance conventions"
+    - **`wall_azimuth_deg` is the outward wall normal** (the compass side of the
+      pit: north wall `0`, east wall `90`, south wall `180`, west wall `270`).
+      This is 180 degrees opposite to the geotechnical wall dip direction (into
+      the pit) used by `DomainStrength.bedding_anisotropic(..., dip_dir_deg=...)`.
+      Convert dip directions by adding 180 degrees modulo 360 before entering
+      them into `SlopeSectorTable`.
+    - **`ramp_allowance_deg` is the resulting overall slope angle (OSA)**,
+      flatter than `inter_ramp_deg` (for example `40.0` deg on a `45.0` deg
+      inter-ramp wall), **not** an angular deduction (`5.0` deg) subtracted
+      from `inter_ramp_deg`.
 
 Keep `max_bench_span` at 8 unless you need a smaller graph. A block joins the
 cone only when its centre is inside it, so the walls are never flatter than the

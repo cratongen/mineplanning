@@ -159,7 +159,8 @@ py_methods! {
             ///     True dip and dip direction of the bedding.
             /// knots_delta_c_phi : sequence of (float, float, float)
             ///     `(delta_deg, cohesion_kpa, friction_deg)` knots, `delta` strictly increasing
-            ///     from 0 to 90.
+            ///     from 0 to 90. Note: `dip_dir_deg` is the geotechnical dip direction (down-dip
+            ///     azimuth, 180 degrees opposite to `SlopeSectorTable.wall_azimuth_deg`).
             /// ru : float, default 0.0
             ///     Pore-pressure ratio in [0, 1).
             /// piezometric_xy : numpy.ndarray, optional

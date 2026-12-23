@@ -214,8 +214,8 @@ fn totals(accs: &[&Acc], grade_names: &[String]) -> Vec<Column> {
     for (name, g) in grade_names.iter().zip(grade) {
         cols.push(Column::f64(format!("grade_{name}"), None, g));
     }
-    cols.push(Column::f64("contained_metal", Some("t"), metal));
-    cols.push(Column::f64("recovered_metal", Some("t"), recovered));
+    cols.push(Column::f64("contained_metal", None, metal));
+    cols.push(Column::f64("recovered_metal", None, recovered));
     cols.push(Column::f64("value", Some("currency"), value));
     cols
 }

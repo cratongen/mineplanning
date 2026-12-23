@@ -7,20 +7,33 @@ use mineplanning_core::MineplanningError;
 use mineplanning_solver::MipSettings;
 
 /// Cell offsets `(dx, dy)` of the discrete disc of diameter `width_m` on a bench
-/// with cell spacing `(size_x, size_y)`: every offset whose centre distance is at
-/// most `width_m / 2 + 1e-9` metres.
+/// with cell spacing `(size_x, size_y)`.
+///
+/// Odd cell spans centre the disc on a cell centre `(0, 0)`; even cell spans
+/// (such as a `20 m` width on `10 m` blocks) centre the disc on a cell corner
+/// `(0.5, 0.5)` so an even multiple of the block size keeps its true width
+/// without jumping to the next odd span.
 pub fn disc_offsets(width_m: f64, size_x: f64, size_y: f64) -> Vec<(i32, i32)> {
+    let nx_cells = (width_m / size_x).round().max(1.0) as i32;
+    let ny_cells = (width_m / size_y).round().max(1.0) as i32;
+    let cx = if nx_cells % 2 == 0 { 0.5 } else { 0.0 };
+    let cy = if ny_cells % 2 == 0 { 0.5 } else { 0.0 };
     let r = width_m / 2.0 + 1e-9;
-    let mx = (r / size_x).floor() as i32;
-    let my = (r / size_y).floor() as i32;
+    let lo_x = (cx - r / size_x).ceil() as i32;
+    let hi_x = (cx + r / size_x).floor() as i32;
+    let lo_y = (cy - r / size_y).ceil() as i32;
+    let hi_y = (cy + r / size_y).floor() as i32;
     let mut out = Vec::new();
-    for dy in -my..=my {
-        for dx in -mx..=mx {
-            let d = (f64::from(dx) * size_x).hypot(f64::from(dy) * size_y);
+    for dy in lo_y..=hi_y {
+        for dx in lo_x..=hi_x {
+            let d = ((f64::from(dx) - cx) * size_x).hypot((f64::from(dy) - cy) * size_y);
             if d <= r {
                 out.push((dx, dy));
             }
         }
+    }
+    if out.is_empty() {
+        out.push((0, 0));
     }
     out
 }
@@ -796,7 +809,12 @@ mod tests {
     fn disc_of_three_cells_is_a_3x3_square_at_10_m() {
         assert_eq!(disc_offsets(30.0, 10.0, 10.0).len(), 9);
         assert_eq!(disc_offsets(10.0, 10.0, 10.0), vec![(0, 0)]);
-        assert_eq!(disc_offsets(20.0, 10.0, 10.0).len(), 5);
+        // 20 m on 10 m blocks is a 2x2 square (4 cells) rather than a 3-cell-wide plus.
+        assert_eq!(disc_offsets(20.0, 10.0, 10.0).len(), 4);
+        assert_eq!(disc_offsets(19.9, 10.0, 10.0).len(), 4);
+        // A 20 m x 20 m (2x2) ore square survives opening at 20 m width.
+        let (sq, nx, ny) = grid(&["....", ".##.", ".##.", "...."]);
+        assert_eq!(open(&sq, nx, ny, &disc_offsets(20.0, 10.0, 10.0)), sq);
     }
 
     #[test]
@@ -809,7 +827,7 @@ mod tests {
         assert!(o.iter().zip(&m).all(|(a, b)| !a || *b));
         assert!(!o[6 + nx * 5]);
         assert!(!o[6 + nx * 3]);
-        assert!(!o[1 + nx]);
+        assert!(o[1 + nx]);
         assert!(o[2 + nx]);
         assert_eq!(open(&o, nx, ny, &disc), o);
     }

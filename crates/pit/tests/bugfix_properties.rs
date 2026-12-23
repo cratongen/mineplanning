@@ -434,6 +434,7 @@ fn commit_48bab6e_two_domain_contact_obeys_flatter_angle_without_spurious_neighb
             .expect("reduced two-domain precedence should build");
 
             let beta_of = |code: i32| if code == 1 { beta_steep } else { beta_other };
+            let run_of = |code: i32| dz / beta_of(code).to_radians().tan();
             let eps = 1e-8;
             for (label, graph) in [("dense", &dense), ("reduced", &reduced)] {
                 for [u, v] in graph.arcs() {
@@ -447,12 +448,26 @@ fn commit_48bab6e_two_domain_contact_obeys_flatter_angle_without_spurious_neighb
                         assert_eq!(diz, 1);
                         continue;
                     }
-                    let beta_eff = beta_of(domain[u as usize]).min(beta_of(domain[v as usize]));
+                    let c_a = run_of(domain[u as usize]);
+                    let c_b = run_of(domain[v as usize]);
+                    let mut run = 0.5 * (c_a + c_b);
+                    for m in 1..diz {
+                        let t = f64::from(m) / f64::from(diz);
+                        let mx = ux as i32 + (f64::from(dix) * t).round() as i32;
+                        let my = uy as i32 + (f64::from(diy) * t).round() as i32;
+                        let mz = uz as i32 + m;
+                        let c_m = match grid.node_at(mx, my, mz) {
+                            Some(mid) if density[mid as usize] > 0.0 => {
+                                run_of(domain[mid as usize])
+                            }
+                            _ => c_a.max(c_b),
+                        };
+                        run += c_m;
+                    }
                     let r = (f64::from(dix) * dx).hypot(f64::from(diy) * dy);
-                    let run = f64::from(diz) * dz / beta_eff.to_radians().tan();
                     assert!(
                         r <= run + eps,
-                        "{label} arc ({u}[d={}] -> {v}[d={}]) offset=({dix},{diy},{diz}) violates min-angle cone beta_eff={beta_eff:.2}: r={r:.6} > run={run:.6}",
+                        "{label} arc ({u}[d={}] -> {v}[d={}]) offset=({dix},{diy},{diz}) violates ray-traced cone: r={r:.6} > run={run:.6}",
                         domain[u as usize],
                         domain[v as usize]
                     );

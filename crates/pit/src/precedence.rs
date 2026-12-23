@@ -49,6 +49,8 @@ struct DomainCone {
     reduced_linear_strides: Vec<isize>,
     /// Whether the cone holds each offset of the pool.
     member: Vec<bool>,
+    /// Horizontal run per bench `dz / tan(beta(domain, theta))` for each offset in `pool`.
+    run_per_bench: Vec<f64>,
 }
 
 struct Reach {
@@ -504,9 +506,11 @@ pub fn build_slope_precedence(
     for code in used {
         check_span(grid, slopes, code, build, azimuth0)?;
         let mut member = Vec::with_capacity(pool.len());
+        let mut run_per_bench = Vec::with_capacity(pool.len());
         for o in &pool {
             let beta = slopes.inter_ramp_angle(code, o.theta, build.use_ramp_allowance)?;
             member.push(in_cone(o, beta, grid.size[2]));
+            run_per_bench.push(grid.size[2] / beta.to_radians().tan());
         }
         let full: Vec<Offset> = pool
             .iter()
@@ -543,6 +547,7 @@ pub fn build_slope_precedence(
             full_linear_strides,
             reduced_linear_strides,
             member,
+            run_per_bench,
         });
     }
     let per_block = cones
@@ -592,21 +597,24 @@ pub fn build_slope_precedence(
             .collect()
     };
 
-    let pool_domain_mask: Vec<u64> = if cones.len() <= 64 {
-        (0..pool.len())
-            .map(|p| {
-                let mut m = 0u64;
-                for (s, c) in cones.iter().enumerate() {
-                    if c.member[p] {
-                        m |= 1u64 << s;
-                    }
-                }
-                m
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let union_indices: Vec<usize> = (0..pool.len())
+        .filter(|&p| cones.iter().any(|c| c.member[p]))
+        .collect();
+
+    let box_rx = cones
+        .iter()
+        .flat_map(|c| c.full.iter())
+        .map(|o| o.dix.abs())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let box_ry = cones
+        .iter()
+        .flat_map(|c| c.full.iter())
+        .map(|o| o.diy.abs())
+        .max()
+        .unwrap_or(0)
+        .max(1);
 
     let definitely_clear = compute_definitely_clear(grid, &slot, &cones, k);
 
@@ -614,12 +622,14 @@ pub fn build_slope_precedence(
         grid,
         slot,
         pool,
-        pool_domain_mask,
+        union_indices,
         cones,
         definitely_clear,
         is_regular,
         reduce: build.reduce,
         k,
+        box_rx,
+        box_ry,
     };
 
     let covered = seeds.map(|seeds| sweep.coverage(seeds));
@@ -724,14 +734,16 @@ struct Sweep<'a> {
     slot: Vec<u32>,
     /// Offsets of the flattest cone, in `offset_ord` order.
     pool: Vec<Offset>,
-    /// Bitmask of cone slots that contain `pool[p]` (when `cones.len() <= 64`).
-    pool_domain_mask: Vec<u64>,
+    /// Indices into `pool` that belong to at least one domain cone, in `offset_ord` order.
+    union_indices: Vec<usize>,
     cones: Vec<DomainCone>,
     /// Conservative O(1) clear-cone flag per node (no false positives).
     definitely_clear: Option<Vec<bool>>,
     is_regular: bool,
     reduce: bool,
     k: i32,
+    box_rx: i32,
+    box_ry: i32,
 }
 
 impl Sweep<'_> {
@@ -752,12 +764,27 @@ impl Sweep<'_> {
     }
 
     /// Whether the cone of a block sits on rock of its own domain with no contact beside it.
+    ///
+    /// For single-domain models this checks `cone.full`. For multi-domain models it checks the
+    /// full bounding box `[-rx..=rx] x [-ry..=ry] x [0..=k]` so no intermediate ray cell can
+    /// touch another domain or air.
     fn cone_is_clear(&self, at: [i32; 3], slot: u32) -> bool {
-        // The far end of the cone is the likeliest to leave the domain or the grid.
-        self.cones[slot as usize].full.iter().rev().all(|o| {
-            self.rock(at, [o.dix, o.diy, o.diz])
-                .is_some_and(|(_, s)| s == slot)
-        }) && ring().all(|d| self.rock(at, d).is_none_or(|(_, s)| s == slot))
+        if self.cones.len() == 1 {
+            return self.cones[slot as usize].full.iter().rev().all(|o| {
+                self.rock(at, [o.dix, o.diy, o.diz])
+                    .is_some_and(|(_, s)| s == slot)
+            });
+        }
+        for dz in 0..=self.k {
+            for dy in -self.box_ry..=self.box_ry {
+                for dx in -self.box_rx..=self.box_rx {
+                    if !self.rock(at, [dx, dy, dz]).is_some_and(|(_, s)| s == slot) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Emit targets of a clear block directly in strictly ascending node order into `out`.
@@ -795,13 +822,11 @@ impl Sweep<'_> {
     }
 
     /// Put the non-clear candidates above `node` into `out`, nearest bench first (`offset_ord`).
-    fn non_clear_candidates(
-        &self,
-        at: [i32; 3],
-        slot: u32,
-        out: &mut Vec<u32>,
-        touching_scratch: &mut Vec<u32>,
-    ) {
+    ///
+    /// Across domain contacts, each candidate ray accumulates horizontal run per traversed bench
+    /// (`0.5 * run(A) + sum_{m=1..diz-1} run(mid_m) + 0.5 * run(B)`) so slope angles bend at
+    /// contacts rather than projecting an upper domain's flat angle retroactively to the base.
+    fn non_clear_candidates(&self, at: [i32; 3], slot: u32, out: &mut Vec<u32>) {
         out.clear();
         let cone = &self.cones[slot as usize];
         if self.cones.len() == 1 {
@@ -812,77 +837,38 @@ impl Sweep<'_> {
             }
             return;
         }
-        if !self.pool_domain_mask.is_empty() {
-            // Single-pass stack `u64` touching bitmask: if no foreign domain is hit, `out` is
-            // already complete in `offset_ord` without scanning `self.pool`.
-            let mut touching_mask = 0u64;
-            for o in &cone.full {
-                if let Some((to, s)) = self.rock(at, [o.dix, o.diy, o.diz]) {
-                    out.push(to);
-                    if s != slot {
-                        touching_mask |= 1u64 << s;
-                    }
-                }
-            }
-            for d in ring() {
-                if let Some((_, s)) = self.rock(at, d)
-                    && s != slot
-                {
-                    touching_mask |= 1u64 << s;
-                }
-            }
-            if touching_mask == 0 {
-                return;
-            }
-            out.clear();
-            for (p, o) in self.pool.iter().enumerate() {
-                let own = cone.member[p];
-                if !own && (self.pool_domain_mask[p] & touching_mask) == 0 {
-                    continue;
-                }
-                if let Some((to, s)) = self.rock(at, [o.dix, o.diy, o.diz])
-                    && (own || self.cones[s as usize].member[p])
-                {
-                    out.push(to);
-                }
-            }
-            return;
-        }
-
-        // Fallback for > 64 domains using a reusable chunk scratch buffer (zero per-block alloc).
-        touching_scratch.clear();
-        for o in &cone.full {
-            if let Some((to, s)) = self.rock(at, [o.dix, o.diy, o.diz]) {
+        for &p in &self.union_indices {
+            let o = self.pool[p];
+            let Some((to, s_to)) = self.rock(at, [o.dix, o.diy, o.diz]) else {
+                continue;
+            };
+            if o.dix == 0 && o.diy == 0 && o.diz == 1 {
                 out.push(to);
-                if s != slot && !touching_scratch.contains(&s) {
-                    touching_scratch.push(s);
-                }
-            }
-        }
-        for d in ring() {
-            if let Some((_, s)) = self.rock(at, d)
-                && s != slot
-                && !touching_scratch.contains(&s)
-            {
-                touching_scratch.push(s);
-            }
-        }
-        if touching_scratch.is_empty() {
-            return;
-        }
-        out.clear();
-        for (p, o) in self.pool.iter().enumerate() {
-            let own = cone.member[p];
-            if !own
-                && !touching_scratch
-                    .iter()
-                    .any(|&s| self.cones[s as usize].member[p])
-            {
                 continue;
             }
-            if let Some((to, s)) = self.rock(at, [o.dix, o.diy, o.diz])
-                && (own || self.cones[s as usize].member[p])
-            {
+            if s_to == slot && o.diz == 1 {
+                if cone.member[p] {
+                    out.push(to);
+                }
+                continue;
+            }
+            let c_a = cone.run_per_bench[p];
+            let c_b = self.cones[s_to as usize].run_per_bench[p];
+            let mut allow = 0.5 * (c_a + c_b);
+            if o.diz > 1 {
+                let inv_diz = 1.0 / f64::from(o.diz);
+                for m in 1..o.diz {
+                    let t = f64::from(m) * inv_diz;
+                    let mx = (f64::from(o.dix) * t).round() as i32;
+                    let my = (f64::from(o.diy) * t).round() as i32;
+                    let c_m = match self.rock(at, [mx, my, m]) {
+                        Some((_, sm)) => self.cones[sm as usize].run_per_bench[p],
+                        None => c_a.max(c_b),
+                    };
+                    allow += c_m;
+                }
+            }
+            if o.r <= allow + 1e-9 {
                 out.push(to);
             }
         }
@@ -901,34 +887,30 @@ impl Sweep<'_> {
                 .bench_node_range(iz)
                 .into_par_iter()
                 .with_min_len(CHUNK)
-                .for_each_init(
-                    || (Vec::new(), Vec::new()),
-                    |(out, touching_scratch), node| {
-                        if covered[node].load(Ordering::Relaxed) {
-                            let slot = self.slot[node];
-                            out.clear();
-                            let fast_clear =
-                                self.definitely_clear.as_ref().is_some_and(|c| c[node]);
-                            if fast_clear {
-                                debug_assert!(self.cone_is_clear(self.ijk(node), slot));
+                .for_each_init(Vec::new, |out, node| {
+                    if covered[node].load(Ordering::Relaxed) {
+                        let slot = self.slot[node];
+                        out.clear();
+                        let fast_clear = self.definitely_clear.as_ref().is_some_and(|c| c[node]);
+                        if fast_clear {
+                            debug_assert!(self.cone_is_clear(self.ijk(node), slot));
+                            self.emit_clear_sorted(node, slot, true, out);
+                        } else {
+                            let at = self.ijk(node);
+                            if self.cones.len() == 1 && self.cone_is_clear(at, slot) {
                                 self.emit_clear_sorted(node, slot, true, out);
                             } else {
-                                let at = self.ijk(node);
-                                if self.cone_is_clear(at, slot) {
-                                    self.emit_clear_sorted(node, slot, true, out);
-                                } else {
-                                    self.non_clear_candidates(at, slot, out, touching_scratch);
-                                }
-                            }
-                            for &to in out.iter() {
-                                let t = to as usize;
-                                if !covered[t].load(Ordering::Relaxed) {
-                                    covered[t].store(true, Ordering::Relaxed);
-                                }
+                                self.non_clear_candidates(at, slot, out);
                             }
                         }
-                    },
-                );
+                        for &to in out.iter() {
+                            let t = to as usize;
+                            if !covered[t].load(Ordering::Relaxed) {
+                                covered[t].store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
         }
         covered.into_iter().map(AtomicBool::into_inner).collect()
     }
@@ -942,8 +924,8 @@ impl Sweep<'_> {
             .into_par_iter()
             .step_by(CHUNK)
             .map_init(
-                || (Window::new(&self.pool, self.k), Vec::new(), Vec::new()),
-                |(window, cands, touching_scratch), start| {
+                || (Window::new(&self.pool, self.k), Vec::new()),
+                |(window, cands), start| {
                     let (mut lengths, mut targets) = (Vec::with_capacity(CHUNK), Vec::new());
                     for node in start..(start + CHUNK).min(nodes.end) {
                         let from = targets.len();
@@ -956,10 +938,10 @@ impl Sweep<'_> {
                                 self.emit_clear_sorted(node, slot, self.reduce, &mut targets);
                             } else {
                                 let at = self.ijk(node);
-                                if self.cone_is_clear(at, slot) {
+                                if self.cones.len() == 1 && self.cone_is_clear(at, slot) {
                                     self.emit_clear_sorted(node, slot, self.reduce, &mut targets);
                                 } else {
-                                    self.non_clear_candidates(at, slot, cands, touching_scratch);
+                                    self.non_clear_candidates(at, slot, cands);
                                     if self.reduce {
                                         self.drop_implied(node, cands, above, window);
                                     }
@@ -1036,14 +1018,6 @@ impl Sweep<'_> {
 #[inline]
 fn is_air(density: Option<&[f64]>, node: usize) -> bool {
     density.is_some_and(|rho| is_air_density(rho[node]))
-}
-
-/// The 8 neighbours one bench up. They only detect a nearby domain contact, which a steep cone
-/// can miss; whether an arc exists is decided by [`in_cone`] alone.
-fn ring() -> impl Iterator<Item = [i32; 3]> {
-    (-1..=1)
-        .flat_map(|dx| (-1..=1).map(move |dy| [dx, dy, 1]))
-        .filter(|&d| d != [0, 0, 1])
 }
 
 fn enumerate_offsets(
@@ -1405,5 +1379,61 @@ mod tests {
             build_slope_precedence(&masked, &m_dom, Some(&m_den), &slopes, Some(&seeds), &build)
                 .unwrap();
         assert_eq!(m_red.closure_of(&seeds), m_dense.closure_of(&seeds));
+    }
+
+    #[test]
+    fn horizontal_domain_contact_bends_at_contact_without_retroactive_shelf() {
+        // 60 deg fresh rock on z=0..=2 beneath 30 deg weathered overburden on z=3..=5.
+        let g = grid(21, 11, 6);
+        let n = g.n_blocks();
+        let slopes = SlopeSectorTable::new(
+            vec![row(1, 0.0, 75.0, 60.0), row(2, 0.0, 50.0, 30.0)],
+            AzimuthInterp::Cosine,
+        )
+        .unwrap();
+        let mut domain = vec![1; n];
+        for i in 0..n {
+            let (_, _, iz) = g.ijk_of_node(i);
+            if iz >= 3 {
+                domain[i] = 2;
+            }
+        }
+        let build_red = PrecedenceBuild {
+            max_bench_span: 4,
+            use_ramp_allowance: false,
+            reduce: true,
+            memory_budget_bytes: None,
+        };
+        let build_dense = PrecedenceBuild {
+            reduce: false,
+            ..build_red.clone()
+        };
+        let red = build_slope_precedence(&g, &domain, None, &slopes, None, &build_red).unwrap();
+        let dense = build_slope_precedence(&g, &domain, None, &slopes, None, &build_dense).unwrap();
+
+        let seed_node = g.node_at(10, 5, 0).unwrap() as usize;
+        let mut seed = vec![false; n];
+        seed[seed_node] = true;
+        let closed = red.closure_of(&seed);
+        assert_eq!(closed, dense.closure_of(&seed));
+
+        let max_dx = |iz: u32| -> i32 {
+            (0..n)
+                .filter(|&i| closed[i] && g.ijk_of_node(i).2 == iz)
+                .map(|i| (g.ijk_of_node(i).0 as i32 - 10).abs())
+                .max()
+                .unwrap_or(0)
+        };
+        // Analytical cumulative run from z=0 centre (5 m) to bench z centre:
+        // z=2 (25 m): 20*cot(60) = 11.55 m -> max_dx = 1 (10 m)
+        // z=3 (35 m): 25*cot(60) + 5*cot(30) = 23.09 m -> max_dx = 2 (20 m, NOT 50 m shelf!)
+        // z=5 (55 m): 25*cot(60) + 25*cot(30) = 57.74 m -> max_dx = 5 (50 m, NOT 80 m!)
+        assert_eq!(max_dx(2), 1);
+        assert_eq!(max_dx(3), 2);
+        assert!(
+            max_dx(5) <= 6,
+            "top bench over-flattened: max_dx={}",
+            max_dx(5)
+        );
     }
 }

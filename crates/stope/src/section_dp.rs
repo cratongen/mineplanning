@@ -65,9 +65,9 @@ impl StopeCandidatePool {
             Column::f64("designed_tonnes", Some("t"), f(|c| c.designed_tonnes)),
             Column::f64("skin_tonnes", Some("t"), f(|c| c.skin_tonnes)),
             Column::f64("diluted_tonnes", Some("t"), f(|c| c.diluted_tonnes)),
-            Column::f64("designed_metal", Some("t"), f(|c| c.designed_metal)),
-            Column::f64("skin_metal", Some("t"), f(|c| c.skin_metal)),
-            Column::f64("diluted_metal", Some("t"), f(|c| c.diluted_metal)),
+            Column::f64("designed_metal", None, f(|c| c.designed_metal)),
+            Column::f64("skin_metal", None, f(|c| c.skin_metal)),
+            Column::f64("diluted_metal", None, f(|c| c.diluted_metal)),
             Column::f64("diluted_grade", None, f(|c| c.diluted_grade)),
             Column::f64("value", Some("currency"), f(|c| c.value)),
             Column::f64(
@@ -186,10 +186,13 @@ pub fn union_stope_pools(pools: &[&StopeCandidatePool]) -> StopeCandidatePool {
 #[derive(Clone, Copy)]
 pub(crate) struct EconParams {
     pub(crate) p_net: f64,
+    /// Grade unit conversion factor from the process destination (so reported metal
+    /// matches economic valuation metal units: `tonnes * grade * grade_scale`).
+    pub(crate) grade_scale: f64,
     /// Mining plus processing cost per tonne of a milled stope.
     pub(crate) c_stope: f64,
-    /// Mining cost per tonne of a blasted stope sent to waste: that of the waste destination,
-    /// or of the mill when the model has no waste destination.
+    /// Mining plus processing cost per tonne of a blasted stope sent to waste: that of
+    /// the cheapest waste destination, or the mill's mining cost when the model has no waste.
     pub(crate) c_waste: f64,
 }
 
@@ -263,10 +266,13 @@ pub(crate) fn extract_econ_params(
     let c_waste = econ
         .destinations()
         .iter()
-        .find(|d| d.kind == DestinationKind::Waste)
-        .map_or(dest.mining_cost_per_t, |w| w.mining_cost_per_t);
+        .filter(|d| d.kind == DestinationKind::Waste)
+        .map(|w| w.mining_cost_per_t + w.processing_cost_per_t)
+        .min_by(f64::total_cmp)
+        .unwrap_or(dest.mining_cost_per_t);
     Ok(EconParams {
         p_net,
+        grade_scale: dest.grade_scale,
         c_stope,
         c_waste,
     })
@@ -1032,6 +1038,7 @@ fn finalize_window(
         }
     }
 
+    let gs = econ.grade_scale;
     StopeCandidate {
         id,
         level: i_v as i32,
@@ -1042,9 +1049,9 @@ fn finalize_window(
         designed_tonnes,
         skin_tonnes,
         diluted_tonnes,
-        designed_metal,
-        skin_metal,
-        diluted_metal,
+        designed_metal: designed_metal * gs,
+        skin_metal: skin_metal * gs,
+        diluted_metal: diluted_metal * gs,
         diluted_grade,
         value,
         lattice_bound_loss,

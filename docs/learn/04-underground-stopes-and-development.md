@@ -34,11 +34,11 @@ Reaching opened levels requires a spiral decline that obeys a minimum turn radiu
 
     subject to $x_i + x_j \le 1$ for every pillar conflict edge $(i, j) \in E$, and $x_i \le y_{\ell(i)}$ for every stope $i$ on level $\ell(i)$.
 
-    For a decline leg joining two 3D poses with elevation drop $|\Delta z|$, minimum radius $R_{\min}$, and maximum gradient $g_{\max}$, the minimum achievable planar length is:
+    For a decline leg joining two 3D poses with elevation drop $|\Delta z|$, minimum centreline radius $R_{\min}$, tunnel width $W$, and maximum inside-wall gradient $g_{\max}$, keeping the inside wall within $g_{\max}$ limits the elevation change along turns of total angle $\theta_{\text{turn}}$ (radians) to $g_{\max}\!\left(L_{\text{plan}} - \frac{W}{2}\theta_{\text{turn}}\right)$. The required planar length therefore satisfies:
 
-    $$L_{\text{plan}} = \max\!\left(L_{\text{Dubins, 2D}}(R_{\min}),\; \frac{|\Delta z|}{g_{\max}}\right)$$
+    $$L_{\text{plan}} \ge \max\!\left(L_{\text{Dubins, 2D}}(R_{\min}),\; \frac{|\Delta z|}{g_{\max}} + \frac{W}{2}\theta_{\text{turn}}\right)$$
 
-    When $|\Delta z| / g_{\max}$ exceeds the shortest flat Dubins path, `dubins_path_3d` inserts smooth helical loops of radius $R \ge R_{\min}$ so the decline reaches the target pose at exact grade.
+    which reduces to $\max(L_{\text{Dubins, 2D}}(R_{\min}), |\Delta z|/g_{\max})$ when $W = 0$. When elevation controls length, `dubins_path_3d` inserts smooth helical loops of radius $R \ge R_{\min}$ so the decline reaches the target pose at exact inside-wall grade.
 
 ## Worked example: coupled stopes and decline
 

@@ -782,14 +782,19 @@ pub(crate) fn scenario_inputs(
         if let Some(w) = econ
             .destinations()
             .iter()
-            .find(|d| d.kind == DestinationKind::Waste && !(d.mining_cost_per_t > 0.0))
+            .filter(|d| d.kind == DestinationKind::Waste)
+            .min_by(|a, b| {
+                (a.mining_cost_per_t + a.processing_cost_per_t)
+                    .total_cmp(&(b.mining_cost_per_t + b.processing_cost_per_t))
+            })
+            && !(w.mining_cost_per_t + w.processing_cost_per_t > 0.0)
         {
             return Err(MineplanningError::InvalidInput(format!(
                 "recourse {:?} charges a wasted stope the mining_cost_per_t of destination {}, \
                  which is {}; declare the cost of mining a stope sent to waste",
                 recourse.as_str(),
                 w.name,
-                w.mining_cost_per_t
+                w.mining_cost_per_t + w.processing_cost_per_t
             )));
         }
     }
@@ -1724,7 +1729,8 @@ fn evaluate(
         None
     };
     let du = framework.section_spacing_m;
-    let per_stope: Vec<(StopeReserve, BTreeMap<i32, [f64; 4]>)> = selected
+    let gs = econ_params.grade_scale;
+    let per_stope: Vec<(StopeReserve, BTreeMap<i32, [f64; 4]>, f64)> = selected
         .par_iter()
         .zip(fracs.par_iter())
         .map(|(c, &f)| {
@@ -1786,9 +1792,9 @@ fn evaluate(
                 designed_tonnes: tc,
                 skin_tonnes: td - tc,
                 diluted_tonnes: td,
-                designed_metal: mc,
-                skin_metal: md - mc,
-                diluted_metal: md,
+                designed_metal: mc * gs,
+                skin_metal: (md - mc) * gs,
+                diluted_metal: md * gs,
                 designed_grade: if tc > 0.0 { mc / tc } else { 0.0 },
                 diluted_grade: if td > 0.0 { md / td } else { 0.0 },
                 value,
@@ -1796,13 +1802,16 @@ fn evaluate(
                 cure_lag_days,
                 is_primary: primary.contains(&c.id),
             };
-            Ok((sr, local_domains))
+            Ok((sr, local_domains, md))
         })
         .collect::<Result<_, MineplanningError>>()?;
 
     let mut by_stope = Vec::with_capacity(selected.len());
     let mut domains: BTreeMap<i32, DomainReserve> = BTreeMap::new();
-    for (sr, local_domains) in per_stope {
+    let mut domain_raw_md: BTreeMap<i32, f64> = BTreeMap::new();
+    let mut level_raw_md: BTreeMap<i32, f64> = BTreeMap::new();
+    for (sr, local_domains, md_raw) in per_stope {
+        *level_raw_md.entry(sr.level).or_insert(0.0) += md_raw;
         by_stope.push(sr);
         for (dom, vals) in local_domains {
             let e = domains.entry(dom).or_insert_with(|| DomainReserve {
@@ -1811,8 +1820,9 @@ fn evaluate(
             });
             e.designed_tonnes += vals[0];
             e.diluted_tonnes += vals[1];
-            e.designed_metal += vals[2];
-            e.diluted_metal += vals[3];
+            e.designed_metal += vals[2] * gs;
+            e.diluted_metal += vals[3] * gs;
+            *domain_raw_md.entry(dom).or_insert(0.0) += vals[3];
         }
     }
     let mut levels: BTreeMap<i32, LevelReserve> = BTreeMap::new();
@@ -1840,8 +1850,9 @@ fn evaluate(
         e.value += s.value;
     }
     for e in levels.values_mut() {
+        let raw_md = level_raw_md.get(&e.level).copied().unwrap_or(0.0);
         e.diluted_grade = if e.diluted_tonnes > 0.0 {
-            e.diluted_metal / e.diluted_tonnes
+            raw_md / e.diluted_tonnes
         } else {
             0.0
         };
@@ -1850,8 +1861,9 @@ fn evaluate(
         }
     }
     for e in domains.values_mut() {
+        let raw_md = domain_raw_md.get(&e.domain).copied().unwrap_or(0.0);
         e.diluted_grade = if e.diluted_tonnes > 0.0 {
-            e.diluted_metal / e.diluted_tonnes
+            raw_md / e.diluted_tonnes
         } else {
             0.0
         };

@@ -118,12 +118,6 @@ impl PushbackRules {
                 )));
             }
         }
-        if self.min_pushback_width_m < self.min_mining_width_m {
-            return Err(MineplanningError::InvalidInput(format!(
-                "min_pushback_width_m ({}) must be >= min_mining_width_m ({})",
-                self.min_pushback_width_m, self.min_mining_width_m
-            )));
-        }
         let (lo, hi) = self.tonnage_bounds_ratio;
         if !(lo.is_finite() && hi.is_finite() && (0.0..=1.0).contains(&lo) && hi >= 1.0) {
             return Err(MineplanningError::InvalidInput(format!(
@@ -921,8 +915,10 @@ pub fn select_pushbacks(
     let dropped_raw = k - raw_k;
 
     let benches = Benches::new(grid);
-    let disc = disc_offsets(rules.min_pushback_width_m, grid.size[0], grid.size[1]);
-    let disc_runs = DiscRuns::new(&disc);
+    let mining_disc = disc_offsets(rules.min_mining_width_m, grid.size[0], grid.size[1]);
+    let mining_runs = DiscRuns::new(&mining_disc);
+    let pushback_disc = disc_offsets(rules.min_pushback_width_m, grid.size[0], grid.size[1]);
+    let pushback_runs = DiscRuns::new(&pushback_disc);
     let mut prev = vec![false; n];
     let mut phases: Vec<Vec<usize>> = Vec::new();
     let mut dropped = dropped_raw;
@@ -939,8 +935,19 @@ pub fn select_pushbacks(
             .map(|b| prev[b] || (ord.rank[b] != OUTSIDE && (ord.rank[b] as usize) < e))
             .collect();
         let weight = |b: usize| val.tonnes[b].max(1e-6) * (tau - v_of(b) + span).max(1e-6);
+        let active_runs = if phases.is_empty() {
+            &mining_runs
+        } else {
+            &pushback_runs
+        };
         shrinking_deferral(
-            graph, &benches, &disc_runs, &prev, &mut cand, &weight, rules,
+            graph,
+            &benches,
+            active_runs,
+            &prev,
+            &mut cand,
+            &weight,
+            rules,
         )?;
         let inc: Vec<usize> = (0..n).filter(|&b| cand[b] && !prev[b]).collect();
         if inc.is_empty() {
@@ -1130,8 +1137,8 @@ mod tests {
     }
 
     #[test]
-    fn rules_reject_a_pushback_width_below_the_mining_width() {
-        let err = PushbackRules::new(
+    fn rules_allow_independent_mining_and_pushback_widths() {
+        let rules = PushbackRules::new(
             3,
             40.0,
             30.0,
@@ -1140,7 +1147,8 @@ mod tests {
             WidthMethod::Morphology,
             MipSettings::default(),
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("min_pushback_width_m"));
+        .unwrap();
+        assert_eq!(rules.min_mining_width_m, 40.0);
+        assert_eq!(rules.min_pushback_width_m, 30.0);
     }
 }

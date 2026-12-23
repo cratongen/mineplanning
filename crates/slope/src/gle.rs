@@ -1200,12 +1200,18 @@ pub(crate) fn interslice_into(sl: &Slices, method: Method, out: &mut Vec<f64>) {
     match method {
         Method::MorgensternPrice => {
             let k = std::f64::consts::PI * inv_span;
-            for i in 1..=n {
+            for i in 1..n {
                 out.push((k * (sl.x[i] - x0)).sin());
+            }
+            if n > 0 {
+                out.push(0.0);
             }
         }
         Method::Spencer => {
             out.resize(n + 1, 1.0);
+            if n > 0 {
+                out[n] = 0.0;
+            }
         }
         Method::Bishop | Method::Janbu => {
             out.resize(n + 1, 0.0);
@@ -1261,8 +1267,20 @@ fn march_with_ctphi(
         let lam_fr = lam * fr;
         let den = c + m * s - lam_fr * (s - m * c);
         let nn = (sl.w[i] - a * s - lam * fl * e + lam_fr * (e - a * c)) / den;
-        let ss = m * nn + a;
-        e += nn * (s - m * c) - a * c;
+        let ul = sl.u[i] * sl.len[i];
+        let (nn, ss, used_den) = if nn < ul {
+            let a0 = c_arr[i] * sl.len[i] * inv_f;
+            let den0 = c - lam_fr * s;
+            if den0 > 1e-12 {
+                let nn0 = (sl.w[i] - a0 * s - lam * fl * e + lam_fr * (e - a0 * c)) / den0;
+                (nn0, a0, den0)
+            } else {
+                (nn, (m * nn + a).max(0.0), den)
+            }
+        } else {
+            (nn, m * nn + a, den)
+        };
+        e += nn * s - ss * c;
         let fx = nn * s - ss * c;
         let fy = nn * c + ss * s;
         rm += -sl.w[i] * (sl.xbar[i] - o[0]) + (sl.xm[i] - o[0]) * fy - (sl.ym[i] - o[1]) * fx;
@@ -1271,7 +1289,7 @@ fn march_with_ctphi(
             d.shear.push(ss);
             d.e.push(e);
             d.xs.push(lam_fr * e);
-            d.d.push(den);
+            d.d.push(used_den);
         }
     }
     (e, rm)
@@ -1302,13 +1320,19 @@ fn has_avx2_fma() -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn bishop_rm_scalar(
     w: &[f64],
-    p_as: &[f64],
+    sin: &[f64],
     cos: &[f64],
+    ul: &[f64],
+    c_len: &[f64],
+    cl_utl: &[f64],
+    p_as: &[f64],
     p_ts: &[f64],
     p_arm_n: &[f64],
+    arm_s: &[f64],
     p_t_arm_s: &[f64],
     rm0: f64,
     rm_a_const: f64,
@@ -1320,19 +1344,31 @@ fn bishop_rm_scalar(
         let num = w[i] - inv_f * p_as[i];
         let den = cos[i] + inv_f * p_ts[i];
         let nn = num / den;
-        sum += nn * (p_arm_n[i] + inv_f * p_t_arm_s[i]);
+        if nn < ul[i] {
+            let a0 = inv_f * c_len[i];
+            let nn0 = (w[i] - a0 * sin[i]) / cos[i];
+            sum += nn0 * p_arm_n[i] + (a0 - inv_f * cl_utl[i]) * arm_s[i];
+        } else {
+            sum += nn * (p_arm_n[i] + inv_f * p_t_arm_s[i]);
+        }
     }
     rm0 + inv_f * rm_a_const + sum
 }
 
+#[allow(clippy::too_many_arguments)]
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn bishop_rm_avx2(
     w: &[f64],
-    p_as: &[f64],
+    sin: &[f64],
     cos: &[f64],
+    ul: &[f64],
+    c_len: &[f64],
+    cl_utl: &[f64],
+    p_as: &[f64],
     p_ts: &[f64],
     p_arm_n: &[f64],
+    arm_s: &[f64],
     p_t_arm_s: &[f64],
     rm0: f64,
     rm_a_const: f64,
@@ -1343,6 +1379,7 @@ unsafe fn bishop_rm_avx2(
     debug_assert!(
         p_as.len() >= n
             && cos.len() >= n
+            && ul.len() >= n
             && p_ts.len() >= n
             && p_arm_n.len() >= n
             && p_t_arm_s.len() >= n
@@ -1352,11 +1389,12 @@ unsafe fn bishop_rm_avx2(
     let mut i = 0usize;
     while i + 4 <= n {
         // SAFETY: `i + 4 <= n` and every slice has length >= `n`.
-        let (vw, vas, vcos, vts, varm_n, vt_arm_s) = unsafe {
+        let (vw, vas, vcos, vul, vts, varm_n, vt_arm_s) = unsafe {
             (
                 _mm256_loadu_pd(w.as_ptr().add(i)),
                 _mm256_loadu_pd(p_as.as_ptr().add(i)),
                 _mm256_loadu_pd(cos.as_ptr().add(i)),
+                _mm256_loadu_pd(ul.as_ptr().add(i)),
                 _mm256_loadu_pd(p_ts.as_ptr().add(i)),
                 _mm256_loadu_pd(p_arm_n.as_ptr().add(i)),
                 _mm256_loadu_pd(p_t_arm_s.as_ptr().add(i)),
@@ -1365,6 +1403,12 @@ unsafe fn bishop_rm_avx2(
         let num = _mm256_fnmadd_pd(v_inv, vas, vw);
         let den = _mm256_fmadd_pd(v_inv, vts, vcos);
         let nn = _mm256_div_pd(num, den);
+        if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(nn, vul)) != 0 {
+            return bishop_rm_scalar(
+                w, sin, cos, ul, c_len, cl_utl, p_as, p_ts, p_arm_n, arm_s, p_t_arm_s, rm0,
+                rm_a_const, inv_f,
+            );
+        }
         let arm = _mm256_fmadd_pd(v_inv, vt_arm_s, varm_n);
         acc = _mm256_fmadd_pd(nn, arm, acc);
         i += 4;
@@ -1379,15 +1423,25 @@ unsafe fn bishop_rm_avx2(
         let num = w[i] - inv_f * p_as[i];
         let den = cos[i] + inv_f * p_ts[i];
         let nn = num / den;
-        sum += nn * (p_arm_n[i] + inv_f * p_t_arm_s[i]);
+        if nn < ul[i] {
+            let a0 = inv_f * c_len[i];
+            let nn0 = (w[i] - a0 * sin[i]) / cos[i];
+            sum += nn0 * p_arm_n[i] + (a0 - inv_f * cl_utl[i]) * arm_s[i];
+        } else {
+            sum += nn * (p_arm_n[i] + inv_f * p_t_arm_s[i]);
+        }
         i += 1;
     }
     rm0 + inv_f * rm_a_const + sum
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn janbu_e_scalar(
     w: &[f64],
+    ul: &[f64],
+    c_len: &[f64],
+    p_ac: &[f64],
     p_as: &[f64],
     cos: &[f64],
     p_ts: &[f64],
@@ -1403,15 +1457,25 @@ fn janbu_e_scalar(
         let num = w[i] - inv_f * p_as[i];
         let den = cos[i] + inv_f * p_ts[i];
         let nn = num / den;
-        sum += nn * (sin[i] - inv_f * p_tc[i]);
+        if nn < ul[i] {
+            let a0 = inv_f * c_len[i];
+            let nn0 = (w[i] - a0 * sin[i]) / cos[i];
+            sum += nn0 * sin[i] - (a0 * cos[i] - inv_f * p_ac[i]);
+        } else {
+            sum += nn * (sin[i] - inv_f * p_tc[i]);
+        }
     }
     pw - inv_f * e_a_const + sum
 }
 
+#[allow(clippy::too_many_arguments)]
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn janbu_e_avx2(
     w: &[f64],
+    ul: &[f64],
+    c_len: &[f64],
+    p_ac: &[f64],
     p_as: &[f64],
     cos: &[f64],
     p_ts: &[f64],
@@ -1424,18 +1488,24 @@ unsafe fn janbu_e_avx2(
     use std::arch::x86_64::*;
     let n = w.len();
     debug_assert!(
-        p_as.len() >= n && cos.len() >= n && p_ts.len() >= n && sin.len() >= n && p_tc.len() >= n
+        p_as.len() >= n
+            && cos.len() >= n
+            && ul.len() >= n
+            && p_ts.len() >= n
+            && sin.len() >= n
+            && p_tc.len() >= n
     );
     let v_inv = _mm256_set1_pd(inv_f);
     let mut acc = _mm256_setzero_pd();
     let mut i = 0usize;
     while i + 4 <= n {
         // SAFETY: `i + 4 <= n` and every slice has length >= `n`.
-        let (vw, vas, vcos, vts, vsin, vtc) = unsafe {
+        let (vw, vas, vcos, vul, vts, vsin, vtc) = unsafe {
             (
                 _mm256_loadu_pd(w.as_ptr().add(i)),
                 _mm256_loadu_pd(p_as.as_ptr().add(i)),
                 _mm256_loadu_pd(cos.as_ptr().add(i)),
+                _mm256_loadu_pd(ul.as_ptr().add(i)),
                 _mm256_loadu_pd(p_ts.as_ptr().add(i)),
                 _mm256_loadu_pd(sin.as_ptr().add(i)),
                 _mm256_loadu_pd(p_tc.as_ptr().add(i)),
@@ -1444,6 +1514,11 @@ unsafe fn janbu_e_avx2(
         let num = _mm256_fnmadd_pd(v_inv, vas, vw);
         let den = _mm256_fmadd_pd(v_inv, vts, vcos);
         let nn = _mm256_div_pd(num, den);
+        if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(nn, vul)) != 0 {
+            return janbu_e_scalar(
+                w, ul, c_len, p_ac, p_as, cos, p_ts, sin, p_tc, pw, e_a_const, inv_f,
+            );
+        }
         let fac = _mm256_fnmadd_pd(v_inv, vtc, vsin);
         acc = _mm256_fmadd_pd(nn, fac, acc);
         i += 4;
@@ -1458,7 +1533,13 @@ unsafe fn janbu_e_avx2(
         let num = w[i] - inv_f * p_as[i];
         let den = cos[i] + inv_f * p_ts[i];
         let nn = num / den;
-        sum += nn * (sin[i] - inv_f * p_tc[i]);
+        if nn < ul[i] {
+            let a0 = inv_f * c_len[i];
+            let nn0 = (w[i] - a0 * sin[i]) / cos[i];
+            sum += nn0 * sin[i] - (a0 * cos[i] - inv_f * p_ac[i]);
+        } else {
+            sum += nn * (sin[i] - inv_f * p_tc[i]);
+        }
         i += 1;
     }
     pw - inv_f * e_a_const + sum
@@ -1471,6 +1552,8 @@ pub(crate) struct SolveScratch {
     pub(crate) f: Vec<f64>,
     c: Vec<f64>,
     tphi: Vec<f64>,
+    ul: Vec<f64>,
+    c_len: Vec<f64>,
     cl_utl: Vec<f64>,
     p_as: Vec<f64>,
     p_ac: Vec<f64>,
@@ -1482,6 +1565,7 @@ pub(crate) struct SolveScratch {
     k_a: Vec<f64>,
     k_b: Vec<f64>,
     d_lam_f: Vec<f64>,
+    s_plus_lfc: Vec<f64>,
     a_num: Vec<f64>,
     sn: Vec<f64>,
     prep: Vec<PreparedModel>,
@@ -1496,8 +1580,10 @@ impl SolveScratch {
     /// (invariant across all `big_f`, `lam`, and Monte Carlo strength draws).
     pub(crate) fn prepare_geom(&mut self, sl: &Slices, o: [f64; 2]) {
         let n = sl.n();
+        self.ul.clear();
         self.p_arm_n.clear();
         self.arm_s.clear();
+        self.ul.reserve(n);
         self.p_arm_n.reserve(n);
         self.arm_s.reserve(n);
         let mut rm0 = -sl.pw * (sl.yw - o[1]);
@@ -1507,6 +1593,7 @@ impl SolveScratch {
             let s = sl.sin[i];
             let c = sl.cos[i];
             rm0 -= sl.w[i] * (sl.xbar[i] - o[0]);
+            self.ul.push(sl.u[i] * sl.len[i]);
             self.p_arm_n.push(rx * c - ry * s);
             self.arm_s.push(rx * s + ry * c);
         }
@@ -1517,11 +1604,17 @@ impl SolveScratch {
     /// Precomputes strength-dependent arrays for Bishop (`lam == 0`, moment only).
     fn prepare_bishop(&mut self, sl: &Slices, c_arr: &[f64], tphi_arr: &[f64], o: [f64; 2]) {
         let n = sl.n();
+        self.ul.clear();
+        self.c_len.clear();
+        self.cl_utl.clear();
         self.p_as.clear();
         self.p_ts.clear();
         self.p_arm_n.clear();
         self.arm_s.clear();
         self.p_t_arm_s.clear();
+        self.ul.reserve(n);
+        self.c_len.reserve(n);
+        self.cl_utl.reserve(n);
         self.p_as.reserve(n);
         self.p_ts.reserve(n);
         self.p_arm_n.reserve(n);
@@ -1540,6 +1633,9 @@ impl SolveScratch {
             let arm_s = rx * s + ry * c;
             rm0 -= sl.w[i] * (sl.xbar[i] - o[0]);
             rm_a_const += cl_utl * arm_s;
+            self.ul.push(sl.u[i] * sl.len[i]);
+            self.c_len.push(c_arr[i] * sl.len[i]);
+            self.cl_utl.push(cl_utl);
             self.p_as.push(cl_utl * s);
             self.p_ts.push(tp * s);
             self.p_arm_n.push(arm_n);
@@ -1554,9 +1650,13 @@ impl SolveScratch {
     /// Updates only strength-dependent arrays for Bishop when geometry is unchanged.
     fn update_bishop_strengths(&mut self, sl: &Slices, c_arr: &[f64], tphi_arr: &[f64]) {
         let n = sl.n();
+        self.c_len.clear();
+        self.cl_utl.clear();
         self.p_as.clear();
         self.p_ts.clear();
         self.p_t_arm_s.clear();
+        self.c_len.reserve(n);
+        self.cl_utl.reserve(n);
         self.p_as.reserve(n);
         self.p_ts.reserve(n);
         self.p_t_arm_s.reserve(n);
@@ -1567,6 +1667,8 @@ impl SolveScratch {
             let cl_utl = (c_arr[i] - sl.u[i] * tp) * sl.len[i];
             let arm_s = self.arm_s[i];
             rm_a_const += cl_utl * arm_s;
+            self.c_len.push(c_arr[i] * sl.len[i]);
+            self.cl_utl.push(cl_utl);
             self.p_as.push(cl_utl * s);
             self.p_ts.push(tp * s);
             self.p_t_arm_s.push(tp * arm_s);
@@ -1577,9 +1679,15 @@ impl SolveScratch {
     /// Precomputes strength-dependent arrays for Janbu (`lam == 0`, force only).
     fn prepare_janbu(&mut self, sl: &Slices, c_arr: &[f64], tphi_arr: &[f64]) {
         let n = sl.n();
+        self.ul.clear();
+        self.c_len.clear();
+        self.p_ac.clear();
         self.p_as.clear();
         self.p_ts.clear();
         self.p_tc.clear();
+        self.ul.reserve(n);
+        self.c_len.reserve(n);
+        self.p_ac.reserve(n);
         self.p_as.reserve(n);
         self.p_ts.reserve(n);
         self.p_tc.reserve(n);
@@ -1589,7 +1697,11 @@ impl SolveScratch {
             let c = sl.cos[i];
             let tp = tphi_arr[i];
             let cl_utl = (c_arr[i] - sl.u[i] * tp) * sl.len[i];
-            e_a_const += cl_utl * c;
+            let ac = cl_utl * c;
+            e_a_const += ac;
+            self.ul.push(sl.u[i] * sl.len[i]);
+            self.c_len.push(c_arr[i] * sl.len[i]);
+            self.p_ac.push(ac);
             self.p_as.push(cl_utl * s);
             self.p_ts.push(tp * s);
             self.p_tc.push(tp * c);
@@ -1602,10 +1714,12 @@ impl SolveScratch {
     /// assuming `prepare_geom` has already been called for `(sl, o)`.
     pub(crate) fn prepare_strengths_full(&mut self, sl: &Slices, c_arr: &[f64], tphi_arr: &[f64]) {
         let n = sl.n();
+        self.c_len.clear();
         self.cl_utl.clear();
         self.p_ac.clear();
         self.p_tc.clear();
         self.p_t_arm_s.clear();
+        self.c_len.reserve(n);
         self.cl_utl.reserve(n);
         self.p_ac.reserve(n);
         self.p_tc.reserve(n);
@@ -1620,6 +1734,7 @@ impl SolveScratch {
             let arm_s = self.arm_s[i];
             rm_a_const += cl_utl * arm_s;
             e_a_const += ac;
+            self.c_len.push(c_arr[i] * sl.len[i]);
             self.cl_utl.push(cl_utl);
             self.p_ac.push(ac);
             self.p_tc.push(tp * c);
@@ -1629,7 +1744,7 @@ impl SolveScratch {
         self.e_a_const = e_a_const;
     }
 
-    /// Precomputes `lam`-invariant arrays (`k_a`, `k_b`, `d_lam_f`, `a_num`)
+    /// Precomputes `lam`-invariant arrays (`k_a`, `k_b`, `d_lam_f`, `s_plus_lfc`, `a_num`)
     /// and returns the exact admissible `F` interval `(lo, hi)` in one pass.
     fn prepare_lam(
         &mut self,
@@ -1642,10 +1757,12 @@ impl SolveScratch {
         self.k_a.clear();
         self.k_b.clear();
         self.d_lam_f.clear();
+        self.s_plus_lfc.clear();
         self.a_num.clear();
         self.k_a.reserve(n);
         self.k_b.reserve(n);
         self.d_lam_f.reserve(n);
+        self.s_plus_lfc.reserve(n);
         self.a_num.reserve(n);
         let mut lo = 0.0f64;
         let mut hi = f64::INFINITY;
@@ -1673,6 +1790,7 @@ impl SolveScratch {
             self.k_a.push(ka);
             self.k_b.push(kb);
             self.d_lam_f.push(lam_fr - lam_fl);
+            self.s_plus_lfc.push(s_plus_lfc);
             self.a_num.push(self.cl_utl[i] * s_plus_lfc);
         }
         (hi > lo).then_some((lo, hi))
@@ -1686,10 +1804,15 @@ impl SolveScratch {
             return unsafe {
                 bishop_rm_avx2(
                     &sl.w,
-                    &self.p_as,
+                    &sl.sin,
                     &sl.cos,
+                    &self.ul,
+                    &self.c_len,
+                    &self.cl_utl,
+                    &self.p_as,
                     &self.p_ts,
                     &self.p_arm_n,
+                    &self.arm_s,
                     &self.p_t_arm_s,
                     self.rm0,
                     self.rm_a_const,
@@ -1700,10 +1823,15 @@ impl SolveScratch {
         let _ = use_avx2;
         bishop_rm_scalar(
             &sl.w,
-            &self.p_as,
+            &sl.sin,
             &sl.cos,
+            &self.ul,
+            &self.c_len,
+            &self.cl_utl,
+            &self.p_as,
             &self.p_ts,
             &self.p_arm_n,
+            &self.arm_s,
             &self.p_t_arm_s,
             self.rm0,
             self.rm_a_const,
@@ -1719,6 +1847,9 @@ impl SolveScratch {
             return unsafe {
                 janbu_e_avx2(
                     &sl.w,
+                    &self.ul,
+                    &self.c_len,
+                    &self.p_ac,
                     &self.p_as,
                     &sl.cos,
                     &self.p_ts,
@@ -1733,6 +1864,9 @@ impl SolveScratch {
         let _ = use_avx2;
         janbu_e_scalar(
             &sl.w,
+            &self.ul,
+            &self.c_len,
+            &self.p_ac,
             &self.p_as,
             &sl.cos,
             &self.p_ts,
@@ -1754,8 +1888,15 @@ impl SolveScratch {
             let num = sl.w[i] + self.d_lam_f[i] * e - inv_f * self.a_num[i];
             let den = self.k_a[i] + inv_f * self.k_b[i];
             let nn = num / den;
-            e += nn * (sl.sin[i] - inv_f * self.p_tc[i]) - inv_f * self.p_ac[i];
-            rm_sum += nn * (self.p_arm_n[i] + inv_f * self.p_t_arm_s[i]);
+            if nn < self.ul[i] && self.k_a[i] > 1e-12 {
+                let a0 = inv_f * self.c_len[i];
+                let nn0 = (sl.w[i] + self.d_lam_f[i] * e - a0 * self.s_plus_lfc[i]) / self.k_a[i];
+                e += nn0 * sl.sin[i] - a0 * sl.cos[i];
+                rm_sum += nn0 * self.p_arm_n[i] + (a0 - inv_f * self.cl_utl[i]) * self.arm_s[i];
+            } else {
+                e += nn * (sl.sin[i] - inv_f * self.p_tc[i]) - inv_f * self.p_ac[i];
+                rm_sum += nn * (self.p_arm_n[i] + inv_f * self.p_t_arm_s[i]);
+            }
         }
         (e, self.rm0 + inv_f * self.rm_a_const + rm_sum)
     }
@@ -1769,7 +1910,13 @@ impl SolveScratch {
             let num = sl.w[i] + self.d_lam_f[i] * e - inv_f * self.a_num[i];
             let den = self.k_a[i] + inv_f * self.k_b[i];
             let nn = num / den;
-            e += nn * (sl.sin[i] - inv_f * self.p_tc[i]) - inv_f * self.p_ac[i];
+            if nn < self.ul[i] && self.k_a[i] > 1e-12 {
+                let a0 = inv_f * self.c_len[i];
+                let nn0 = (sl.w[i] + self.d_lam_f[i] * e - a0 * self.s_plus_lfc[i]) / self.k_a[i];
+                e += nn0 * sl.sin[i] - a0 * sl.cos[i];
+            } else {
+                e += nn * (sl.sin[i] - inv_f * self.p_tc[i]) - inv_f * self.p_ac[i];
+            }
         }
         e
     }
@@ -1810,8 +1957,15 @@ impl SolveScratch {
             let kb = tphi_arr[i] * s_plus_lfc;
             let num = sl.w[i] + (lam_fr - lam_fl) * e - inv_f * self.cl_utl[i] * s_plus_lfc;
             let nn = num / (ka + inv_f * kb);
-            e += nn * (s - inv_f * self.p_tc[i]) - inv_f * self.p_ac[i];
-            self.sn.push((nn / sl.len[i] - sl.u[i]).max(0.0));
+            if nn < self.ul[i] && ka > 1e-12 {
+                let a0 = inv_f * self.c_len[i];
+                let nn0 = (sl.w[i] + (lam_fr - lam_fl) * e - a0 * s_plus_lfc) / ka;
+                e += nn0 * s - a0 * c;
+                self.sn.push(0.0);
+            } else {
+                e += nn * (s - inv_f * self.p_tc[i]) - inv_f * self.p_ac[i];
+                self.sn.push((nn / sl.len[i] - sl.u[i]).max(0.0));
+            }
         }
     }
 
@@ -3005,6 +3159,61 @@ mod tests {
                 .unwrap();
             assert!((fast_fos - full.fos).abs() <= 1e-12);
             assert!((fast_lam - full.lambda).abs() <= 1e-12);
+        }
+    }
+
+    #[test]
+    fn spencer_free_toe_boundary_is_zero_and_artesian_pore_pressure_keeps_shear_non_negative() {
+        // Phreatic line sits below the crest (y = 16 vs ground 20) and rises slightly above the
+        // toe (y = 12 vs ground 10), creating artesian pore pressure on the shallow toe slices.
+        let mat = DomainStrength::new(
+            1,
+            20.0,
+            StrengthModel::MohrCoulomb {
+                cohesion_kpa: 5.0,
+                friction_deg: 30.0,
+            },
+            0.0,
+            Some(vec![[0.0, 16.0], [20.0, 16.0], [40.0, 12.0], [60.0, 12.0]]),
+        )
+        .unwrap();
+        let sec = Section::new(
+            vec![[0.0, 20.0], [20.0, 20.0], [40.0, 10.0], [60.0, 10.0]],
+            vec![],
+            vec![mat],
+            None,
+            90.0,
+        )
+        .unwrap();
+        let slip = Slip::Circle {
+            xc: 36.0,
+            yc: 34.0,
+            r: 25.0,
+        };
+        let ep = params();
+        let sl = Slices::build(&sec, &slip, ep.n_slices, None).unwrap();
+        let f_sp = interslice(&sl, Method::Spencer);
+        assert_eq!(f_sp[0], 0.0);
+        assert_eq!(*f_sp.last().unwrap(), 0.0);
+        assert!(f_sp[1..f_sp.len() - 1].iter().all(|&v| v == 1.0));
+
+        let eval = evaluate_surface(&sec, &slip, &ep, None).unwrap();
+        // Verify at least one toe slice actually experienced artesian pore pressure (N < u * l).
+        assert!(
+            (0..sl.n()).any(|i| eval.mp.detail.normal[i] < sl.u[i] * sl.len[i]),
+            "test slip should have an artesian toe slice"
+        );
+        // Mobilized shear must stay non-negative on every slice and vertical balance must close.
+        assert!(eval.mp.detail.shear.iter().all(|&s| s >= -1e-12));
+        for i in 0..sl.n() {
+            let fy = eval.mp.detail.normal[i] * sl.cos[i] + eval.mp.detail.shear[i] * sl.sin[i];
+            let dx = eval.mp.detail.xs[i] - eval.mp.detail.xs[i + 1];
+            assert!(
+                (dx + fy - sl.w[i]).abs() <= 1e-8 * sl.w[i].abs().max(1.0),
+                "slice {i} vertical balance: {} vs {}",
+                dx + fy,
+                sl.w[i]
+            );
         }
     }
 }

@@ -28,7 +28,7 @@ Given $S$ equiprobable geological realisations (for example from Sequential Gaus
 
     $$\operatorname{CVaR}_\alpha(V) = \max_{\eta} \left(\eta - \frac{1}{\alpha S} \sum_{s=1}^S \max(0, \eta - V_s)\right)$$
 
-    In `select_stopes_cvar`, maximizing $\lambda \mathbb{E}[V] + (1 - \lambda)\operatorname{CVaR}_\alpha(V)$ sweeps smoothly from risk-neutral ($\lambda = 1$) to worst-tail protection ($\lambda = 0$), and `pit_risk_frontier` traces the analogous frontier for open pits.
+    In `select_stopes_cvar`, maximizing $\lambda \mathbb{E}[V] + (1 - \lambda)\operatorname{CVaR}_\alpha(V)$ sweeps smoothly from risk-neutral ($\lambda = 1$) to worst-tail protection ($\lambda = 0$). For open pits, `pit_risk_frontier` traces the analogous risk-return frontier by maximizing the Lagrangian downside semi-deviation objective $\mathbb{E}[V] - \kappa \cdot \operatorname{SD}(V)$ (Deutsch, Deutsch and Deutsch, 2026) and reports $\operatorname{CVaR}_\alpha(V)$ diagnostically for each shell along the frontier.
 
 ## Open-pit probability shells vs EV pit
 
@@ -48,9 +48,9 @@ print(f"P80 shell  blocks={int(p_shells[2].sum())}, mean val=${summary['value_me
 ```
 
 ```text
-E-type pit blocks=2857, mean val=$46,805,531, P10=$44,721,800
-EV pit     blocks=3098, mean val=$46,965,700, P10=$44,951,402
-P80 shell  blocks=2852, mean val=$46,277,341, P10=$44,181,722
+E-type pit blocks=2819, mean val=$46,901,010, P10=$44,792,991
+EV pit     blocks=3057, mean val=$47,067,519, P10=$44,965,399
+P80 shell  blocks=2832, mean val=$46,396,076, P10=$44,298,031
 ```
 
 ![Block mining probability and realised value spread](images/l05_probability_shells_and_spread.png)
@@ -58,7 +58,7 @@ P80 shell  blocks=2852, mean val=$46,277,341, P10=$44,181,722
 Notice three mathematical facts guaranteed by `mineplanning`:
 
 1. Every probability shell $P_q$ is **automatically closed** under slope precedence without any repair heuristic, because if block $b$ appears in at least $q$ of the closed realisation pits, every predecessor of $b$ must also appear in at least those same pits.
-2. The EV pit achieves the highest expected value across all closed pits (`$46.97M`), beating the E-type pit (`$46.81M`) on both mean and P10 here.
+2. The EV pit achieves the highest expected value across all closed pits (`$47.07M`), beating the E-type pit (`$46.90M`) on both mean and P10 here.
 3. For underground stopes, `select_stopes_cvar`, `stope_cvar_frontier`, `solve_realisation_stopes`, and `stope_risk_profile` deliver the same stochastic discipline: exact per-realisation mass/metal/value balance, optional destination recourse (`cutoff_waste` or `best_destination`), and Benders scenario cuts for large ensembles.
 
 !!! key "Key idea"

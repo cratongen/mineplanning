@@ -76,7 +76,7 @@ def build_copper_model(seed: int = 101):
 
 def render_ch1():
     model, slopes, econ, (nx, ny, nz) = build_copper_model()
-    graph = mp.build_slope_precedence(model, slopes, max_bench_span=4)
+    graph = mp.build_slope_precedence(model, slopes, max_bench_span=8)
     val = mp.evaluate_economics(model, econ)
     ore = val.ore_tonnes > 0
     closure = graph.closure_of(ore)
@@ -131,7 +131,7 @@ def render_ch1():
 
 def render_ch2():
     model, slopes, econ, (nx, ny, nz) = build_copper_model()
-    graph = mp.build_slope_precedence(model, slopes, max_bench_span=4)
+    graph = mp.build_slope_precedence(model, slopes, max_bench_span=8)
     rfs = np.linspace(0.35, 1.25, 13)
     shells = mp.solve_nested_shells(model, graph, econ, revenue_factors=rfs, warm_start=True)
     upit = mp.solve_ultimate_pit(model, graph, econ, revenue_factor=1.0)

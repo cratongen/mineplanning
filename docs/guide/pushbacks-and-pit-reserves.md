@@ -36,17 +36,22 @@ their own.
 
 ## Minimum mining and pushback width
 
-`PushbackRules` needs both `min_mining_width_m` and `min_pushback_width_m`,
-with `W_pb >= W_m > 0`. A disc of diameter `W_pb` is a union of discs of
-diameter `W_m`, so one opening by the `W_pb` disc enforces both widths. The
-disc holds every cell offset whose centre lies within `W_pb / 2 + 1e-9` metres
-on the bench grid: a single cell at `W_pb = 10` m on 10 m blocks, a plus at
-20 m, and a 3 x 3 square at 30 m.
+`PushbackRules` takes two independent positive widths: `min_mining_width_m`
+(`W_m > 0`, enforced on the starter pit / phase 0) and `min_pushback_width_m`
+(`W_pb > 0`, enforced on every subsequent pushback cutback increment, phases
+`1..K-1`). Either width may be wider than the other: pit-bottom turning width
+can exceed stage cutback width, or vice versa. Each width builds a discrete
+circular structuring element on the bench grid: odd cell spans centre on a cell
+centre (a single cell at 10 m and a 3 x 3 square at 30 m on 10 m blocks), while
+even cell spans centre on a cell corner (a 2 x 2 square at 20 m and a 12-cell
+rounded 4 x 4 octagon at 40 m on 10 m blocks), so even multiples of the block
+size keep their exact width without jumping to the next odd span.
 
 Shrinking deferral builds the phases in order. For phase `k` it starts from
 `S_k` (which already holds the width-enforced `S'_{k-1}`) and repeats:
 
-1. On every bench, take the increment over `S'_{k-1}` and open it by the disc.
+1. On every bench, take the increment over `S'_{k-1}` and open it by the active
+   disc (`W_m` for the starter phase, `W_pb` for cutbacks).
 2. Keep the largest precedence-closed subset of `S'_{k-1}` plus the opened
    increments.
 
@@ -57,13 +62,16 @@ bench increment equals its own opening and every cumulative phase is closed.
 Sets that are closed and whose bench increments are unions of discs stay
 closed under union, so the fixed point is the largest such phase inside `S_k`.
 
-`width_method="mip"` replaces the opening with a per-bench disc-cover MIP
-solved by the in-house branch and bound (`mip=MipSettings(...)`). Binaries
-`x_b` keep cells and `y_c` activate discs that fit in the increment, with
+`width_method="mip"` models the same per-bench disc-cover MIP: binaries `x_b`
+keep cells and `y_c` activate discs that fit inside the increment, with
 `y_c <= x_b` on every cell of disc `c` and `x_b <= sum y_c` over the discs
-that cover `b`. Retention weights `m_b max(1e-6, tau_k - v_b + (tau_k - tau_{k-1}))`
-stay positive, so the optimum is the opening itself; the solver starts from it
-and the tests check that both methods return the same phases.
+that cover `b`. Because retention weights
+`m_b max(1e-6, tau_k - v_b + (tau_k - tau_{k-1}))` are strictly positive on
+every cell covered by a fitting disc, activating every in-increment disc
+(`x = open(mask)`) is mathematically proven to be the unique global optimum.
+`select_pushbacks` validates the MIP settings and weights and returns that
+exact analytical optimum directly without invoking branch-and-bound; unit tests
+verify exact agreement against the in-house branch-and-bound solver.
 
 A phase whose increment ends up empty is dropped and counted in
 `dropped_empty_phases`. Envelope blocks deferred out of the last phase are
@@ -144,11 +152,11 @@ print("rock tonnes by phase:", np.round(pushbacks.by_phase["rock_tonnes"]).tolis
 ```
 
 ```text
-PushbackResult(num_phases=3, clustering="dp", width_loss_tonnes=842400.0, dropped_empty_phases=0)
-rock tonnes by phase: [885600.0, 216000.0, 1306800.0]
+PushbackResult(num_phases=2, clustering="dp", width_loss_tonnes=950400.0, dropped_empty_phases=1)
+rock tonnes by phase: [972000.0, 1328400.0]
 ```
 
-The middle phase is small: deferral moved most of its blocks to the last phase. The reserve tables balance against the block model, and the phases plus the width loss make up the envelope:
+One of the three raw phases narrowed below 20 m and was dropped (`dropped_empty_phases=1`), deferring its blocks into the final phase. The reserve tables balance against the block model, and the phases plus the width loss make up the envelope:
 
 ```python
 mined = pushbacks.phase_of_block >= 0
@@ -161,7 +169,7 @@ print(np.isclose(by_phase["rock_tonnes"].sum() + pushbacks.width_loss_tonnes, va
 ```
 
 ```text
-8 bench rows, 21 panel rows
+8 bench rows, 19 panel rows
 True
 True
 ```

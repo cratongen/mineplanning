@@ -18,21 +18,23 @@ Once a block is blasted, the mine must choose where to send it: waste dump, heap
 </figure>
 
 ??? math "The math: block economic value and cut-offs"
-    For a block of mass $T_b = \rho_b \Delta x \Delta y \Delta z$ (tonnes) and grade $g_b$, the net value at destination $d$ is:
+    For a block of mass $T_b = \rho_b \Delta x \Delta y \Delta z$ (tonnes) and grade $g_b$, the net value at destination $d$ under revenue factor $\lambda > 0$ is:
 
-    $$v_{b,d} = T_b \left( s_d g_b R_d (P_d - S_d) - c^{\text{proc}}_d - c^{\text{mine}}_d \right)$$
+    $$v_{b,d} = T_b \left( \lambda s_d g_b R_d (P_d - S_d) - c^{\text{proc}}_d - c^{\text{mine}}_d \right)$$
 
-    where $s_d$ is the grade unit scale (for example $0.01$ for `% Cu`), $R_d$ is metallurgical recovery, $P_d - S_d$ is net price, $c^{\text{proc}}_d$ is processing cost per tonne, and $c^{\text{mine}}_d$ is mining cost per tonne. The block's economic value is $v_b = \max_d v_{b,d}$.
+    where $s_d$ is the grade unit scale (for example $0.01$ for `% Cu`), $R_d$ is metallurgical recovery, $P_d - S_d$ is net price, $c^{\text{proc}}_d$ is processing cost per tonne, and $c^{\text{mine}}_d$ is mining cost per tonne. A waste destination has value $v_{b,\text{waste}} = -T_b (c^{\text{mine}}_{\text{waste}} + c^{\text{proc}}_{\text{waste}})$, where $c^{\text{proc}}_{\text{waste}}$ accounts for acid rock drainage or rehandling treatment when non-zero. The block's economic value is $v_b = \max_d v_{b,d}$.
 
-    - **Marginal cut-off** (breakeven vs waste once already mined): $g_{\text{marg}} = \dfrac{c^{\text{proc}}_d}{s_d R_d (P_d - S_d)}$.
-    - **Break-even cut-off** (covers mining plus processing): $g_{\text{BE}} = \dfrac{c^{\text{proc}}_d + c^{\text{mine}}_d}{s_d R_d (P_d - S_d)}$.
+    - **Marginal cut-off** (breakeven vs the cheapest active waste destination once mined): $g_{\text{marg}} = \dfrac{(c^{\text{mine}}_d - c^{\text{mine}}_{\text{waste}}) + (c^{\text{proc}}_d - c^{\text{proc}}_{\text{waste}})}{\lambda s_d R_d (P_d - S_d)}$. When ore and waste share the same mining cost, waste treatment is zero, and $\lambda = 1$, this simplifies to $\dfrac{c^{\text{proc}}_d}{s_d R_d (P_d - S_d)}$.
+    - **Break-even cut-off** (covers mining plus processing): $g_{\text{BE}} = \dfrac{c^{\text{proc}}_d + c^{\text{mine}}_d}{\lambda s_d R_d (P_d - S_d)}$.
+
+    Note that `evaluate_economics` models metallurgical recovery $R_d$ only and assumes pre-diluted SMU block grades; apply mining dilution and mining recovery to the input grades or `revenue_per_t_attr` when modelling open-pit ore loss separately.
 
 !!! key "Key idea"
     Blocks between the marginal cut-off and the break-even cut-off have negative total value ($v_b < 0$), yet they still go to the mill or leach pad **if** they have to be excavated anyway to expose deeper ore, because processing them loses less money than dumping them as waste.
 
 ## Slope precedence graphs
 
-Open-pit walls cannot stand vertically. Geotechnical engineers divide the deposit into domains and specify face angle, bench height, and catch-berm width by wall azimuth in a `SlopeSectorTable`. From those inter-ramp angles, `build_slope_precedence` builds a `PrecedenceGraph` of directed `(successor, predecessor)` arcs: mining block `b` requires mining every block inside the upward cone above `b` up to `max_bench_span` benches high.
+Open-pit walls cannot stand vertically. Geotechnical engineers divide the deposit into domains and specify face angle, bench height, and catch-berm width by wall azimuth in a `SlopeSectorTable`. Note that `wall_azimuth_deg` uses the **outward wall normal** (north wall `0`, east wall `90`, south wall `180`, west wall `270`), which is 180 degrees opposite to geotechnical wall dip direction (into the pit). From those inter-ramp angles, `build_slope_precedence` builds a `PrecedenceGraph` of directed `(successor, predecessor)` arcs: mining block `b` requires mining every block inside the upward cone above `b` up to `max_bench_span` benches high.
 
 On a synthetic 24 x 24 x 10 copper block model split into a steeper west domain (`68 deg` face, `5.5 m` berm) and a flatter east domain (`60 deg` face, `7.0 m` berm):
 
@@ -71,7 +73,7 @@ econ = mp.EconomicModel(
         mp.Destination("mill", grade_attr="cu", price=8500.0, selling_cost=500.0, recovery=0.88, grade_scale=0.01, mining_cost_per_t=2.5, processing_cost_per_t=14.0),
     ]
 )
-graph = mp.build_slope_precedence(model, slopes, max_bench_span=4)
+graph = mp.build_slope_precedence(model, slopes, max_bench_span=8)
 val = mp.evaluate_economics(model, econ)
 ore = val.ore_tonnes > 0
 closure = graph.closure_of(ore)
@@ -85,17 +87,17 @@ print(f"closure blocks={int(closure.sum())}, closure value=${val.value[closure].
 ```text
 leach marginal=0.091, breakeven=0.148
 mill  marginal=0.199, breakeven=0.234
-PrecedenceGraph(5760 nodes, 145956 arcs)
+PrecedenceGraph(5760 nodes, 208122 arcs)
 ore blocks=3205, ore value=$45,013,860
-closure blocks=4957, closure value=$33,187,860
+closure blocks=4959, closure value=$33,174,360
 ```
 
 ![Block destinations and economic value curve](images/l01_destinations_and_section.png)
 
-Notice what just happened: taking the slope closure of **all** 3,205 ore blocks forces the mine to strip 1,752 additional waste blocks above deep marginal ore, dropping total value from `$45.01M` to `$33.19M`. Chapter 2 shows how to pick the exact closed subset that maximizes total value.
+Notice what just happened: taking the slope closure of **all** 3,205 ore blocks forces the mine to strip 1,754 additional waste blocks above deep marginal ore, dropping total value from `$45.01M` to `$33.17M`. Chapter 2 shows how to pick the exact closed subset that maximizes total value.
 
 !!! pitfall "Pitfall"
-    Setting `max_bench_span=1` produces a coarse "staircase" approximation that can distort diagonal wall angles by more than 10 degrees on cubic blocks. Use `max_bench_span=4` to `8` so multi-bench knight's-move arcs capture intermediate azimuths accurately.
+    Setting `max_bench_span` too low distorts pit walls on cubic blocks: `max_bench_span=1` produces a coarse staircase that can distort diagonal wall angles by more than 10 degrees, and even `max_bench_span=4` can steepen a `46.4 deg` inter-ramp wall to `53.1 deg` along grid axes. Keep `max_bench_span=8` so multi-bench knight's-move arcs capture both steep angles and intermediate azimuths accurately.
 
 !!! check "Check before you move on"
     - Does `val.tonnes.sum()` equal the sum of `density * cell_volume` over all non-air blocks?

@@ -259,7 +259,10 @@ impl PreparedModel {
             Self::MohrCoulomb { c, tphi } => (c, tphi),
             Self::HoekBrown(hb) => hb.tangent_c_tphi(sigma_n),
             Self::Bedding { apparent_dip_deg } => {
-                let delta = (alpha_rad.to_degrees() - apparent_dip_deg).abs().min(90.0);
+                let raw = (alpha_rad.to_degrees() - apparent_dip_deg)
+                    .abs()
+                    .rem_euclid(180.0);
+                let delta = raw.min(180.0 - raw);
                 let (c, phi) = m.instantaneous(sigma_n, delta);
                 (c, phi.tan())
             }
@@ -435,5 +438,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bedding_acute_angle_folds_across_90_deg() {
+        let knots = vec![[0.0, 5.0, 12.0], [30.0, 15.0, 20.0], [90.0, 60.0, 38.0]];
+        let bed = DomainStrength::new(
+            1,
+            25.0,
+            StrengthModel::Bedding {
+                dip_deg: 85.0,
+                dip_dir_deg: 270.0,
+                knots,
+            },
+            0.0,
+            None,
+        )
+        .unwrap();
+        // Sliding east (90 deg) while bedding dips west (270 deg) at 85 deg -> apparent dip = -85 deg.
+        let prep = PreparedModel::new(&bed, 90.0);
+        // Steep headscarp slice alpha = +68.2 deg: obtuse difference = 153.2 deg, true acute angle = 26.8 deg.
+        let alpha_rad = 68.2_f64.to_radians();
+        let (c, tphi) = prep.c_tphi(&bed, 100.0, alpha_rad);
+        let expected_delta: f64 = 180.0 - (68.2_f64 - (-85.0_f64)).abs();
+        let (c_exp, phi_exp) = bed.instantaneous(100.0, expected_delta);
+        assert!((expected_delta - 26.8).abs() < 1e-12);
+        assert!(
+            (c - c_exp).abs() < 1e-12,
+            "cohesion {c} != expected {c_exp} at delta={expected_delta}"
+        );
+        assert!(
+            (tphi - phi_exp.tan()).abs() < 1e-12,
+            "tan(phi) {tphi} != expected {} at delta={expected_delta}",
+            phi_exp.tan()
+        );
+        // Must NOT clamp to perpendicular intact rock (c = 60, phi = 38 deg).
+        assert!(c < 15.0);
     }
 }

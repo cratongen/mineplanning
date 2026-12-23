@@ -300,7 +300,7 @@ impl PyBlockValuation {
         columns.set_item("contained_metal", &self.contained_metal)?;
         columns.set_item("recovered_metal", &self.recovered_metal)?;
         let units = PyDict::new(py);
-        for name in ["tonnes", "ore_tonnes", "contained_metal", "recovered_metal"] {
+        for name in ["tonnes", "ore_tonnes"] {
             units.set_item(name, "t")?;
         }
         let kwargs = PyDict::new(py);

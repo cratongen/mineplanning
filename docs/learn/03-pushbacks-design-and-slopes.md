@@ -17,7 +17,7 @@ An ultimate pit shell is a mathematical block mask, not yet a mineable excavatio
 
 ### 1. Pushbacks and minimum mining width
 
-Raw shell increments can produce 5 m slivers along a bench wall that no excavator can mine. `select_pushbacks` clusters nested shells into tonnage-balanced phases and opens each bench increment with a circular structuring element of diameter `min_pushback_width_m` (and `min_mining_width_m` on the pit floor), then restores slope closure. The trimmed rock is accounted for explicitly as `width_loss_tonnes` and `width_loss_value` so nothing vanishes silently.
+Raw shell increments can produce 5 m slivers along a bench wall that no excavator can mine. `select_pushbacks` clusters nested shells into tonnage-balanced phases, opens the starter pit (phase 0) with a circular structuring element of diameter `min_mining_width_m` and every subsequent pushback cutback with diameter `min_pushback_width_m`, then restores slope closure. The trimmed rock is accounted for explicitly as `width_loss_tonnes` and `width_loss_value` so nothing vanishes silently.
 
 ### 2. Parametric pit design and reconciliation
 
@@ -38,7 +38,7 @@ Calling `pit.reconcile(model, econ)` decomposes every reserve quantity (total to
 
 ## Worked example: design, reconciliation, and slope check
 
-On a 36 x 36 x 6 conical pit with weathered rock (`geotech = 1`) above `z = 30 m` and fresh rock (`geotech = 2`) below, we design benches and an `18 m` wide ramp at `10%` grade, reconcile against the shell, and run `check_pit_slopes`:
+On a 36 x 36 x 6 conical pit with weathered rock (`geotech = 1`) above `z = 30 m` and fresh rock (`geotech = 2`) below, we design benches and an `18 m` wide two-lane haul ramp (sized for ~50-60 t rigid/articulated haul trucks under the standard `3.5x` truck-width guideline; 100-240 t haulers require `25-35 m` ramps) at `10%` grade, reconcile against the shell, and run `check_pit_slopes`:
 
 ```python
 ramp = mp.RampRule(exit_point=(180.0, 340.0, 60.0), exit_azimuth_deg=0.0, width_m=18.0, max_gradient=0.10)
@@ -66,7 +66,7 @@ print(
 
 ```text
 design tonnes=4,125,065 t (shell 4,039,200, disc +23,266, ramp +62,599)
-worst slope FoS: Bishop=1.87, Spencer=1.89, MP=1.87
+worst slope FoS: Bishop=1.92, Spencer=1.93, MP=1.94
 ```
 
 ![Parametric pit design and critical 2D slope section](images/l03_design_and_slope_check.png)
