@@ -172,3 +172,91 @@ sets = np.vstack([p_shells, ev_pit.mask])
 for col, field in [("total_tonnes", ev.tonnes), ("contained_metal", ev.contained_metal), ("value", ev.value)]:
     assert np.allclose(summary[f"{col}_mean"], sets.astype(float) @ field, rtol=1e-11)
 assert np.isclose(summary["value_mean"][-1], ev_pit.total_value, rtol=1e-11)
+
+try:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import matplotlib.pyplot as plt
+    from common import ACCENT, GRAY, HIGHLIGHT, LIGHT, TEAL, save
+
+    # Figure 1: Nested shells cross-section + pit-by-pit tonnage and value curve.
+    iy_mid = ny // 2
+    cu_sec = columns["cu"].reshape(nz, ny, nx)[:, iy_mid, :]
+    x_edges = 1000.0 + np.arange(nx + 1) * 10.0
+    z_edges = 100.0 + np.arange(nz + 1) * 10.0
+    xc = 1000.0 + (np.arange(nx) + 0.5) * 10.0
+    zc = 100.0 + (np.arange(nz) + 0.5) * 10.0
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 4.0))
+    im = ax1.pcolormesh(x_edges, z_edges, cu_sec, cmap="cividis", vmin=0.0, vmax=1.2)
+    for k, col, lw, ls in ((0, "white", 1.8, "--"), (2, TEAL, 1.6, "-."), (8, HIGHLIGHT, 2.2, "-")):
+        mask_k = shells.shells[k].mask.reshape(nz, ny, nx)[:, iy_mid, :].astype(float)
+        if mask_k.any():
+            ax1.contour(xc, zc, mask_k, levels=[0.5], colors=[col], linewidths=lw, linestyles=ls)
+            ax1.plot([], [], color=col, lw=lw, ls=ls, label=f"RF {rfs[k]:.2f}")
+    ax1.set_title("Nested pit shells on section y = 2125 m")
+    ax1.set_xlabel("Easting (m)")
+    ax1.set_ylabel("Elevation (m)")
+    ax1.legend(
+        loc="lower right", fontsize=8, frameon=True, facecolor="white", framealpha=0.88, edgecolor="none"
+    )
+    fig.colorbar(im, ax=ax1, label="Cu (%)")
+
+    ore_mt = np.array([s.ore_tonnes for s in shells.shells]) / 1e6
+    waste_mt = np.array([s.waste_tonnes for s in shells.shells]) / 1e6
+    val_m = np.array([s.total_value for s in shells.shells]) / 1e6
+    width = 0.055
+    ax2.bar(rfs, ore_mt, width=width, color=ACCENT, label="Ore (Mt)")
+    ax2.bar(
+        rfs, waste_mt, width=width, bottom=ore_mt, color=LIGHT, edgecolor=GRAY, lw=0.6, label="Waste (Mt)"
+    )
+    ax2.set_title("Pit-by-pit tonnage and undiscounted value")
+    ax2.set_xlabel("Revenue factor")
+    ax2.set_ylabel("Cumulative rock (Mt)")
+    ax2_r = ax2.twinx()
+    ax2_r.spines["top"].set_visible(False)
+    ax2_r.spines["right"].set_visible(True)
+    ax2_r.spines["right"].set_color(HIGHLIGHT)
+    ax2_r.plot(rfs, val_m, color=HIGHLIGHT, marker="o", ms=4, lw=2.0, label="Value (M$)")
+    ax2_r.set_ylabel("Shell value at RF (M$)", color=HIGHLIGHT)
+    ax2_r.tick_params(axis="y", colors=HIGHLIGHT)
+    h1, l1 = ax2.get_legend_handles_labels()
+    h2, l2 = ax2_r.get_legend_handles_labels()
+    ax2.legend(h1 + h2, l1 + l2, loc="upper left", fontsize=8)
+    fig.tight_layout()
+    save(fig, "nested_shells_and_pit_by_pit")
+
+    # Figure 2: Block mining probability cross-section and value spread across 16 realisations.
+    prob_sec = risk.mining_probability.reshape(nz, ny, nx)[:, iy_mid, :]
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 3.8))
+    im = ax1.pcolormesh(x_edges, z_edges, prob_sec, cmap="cividis", vmin=0.0, vmax=1.0)
+    ev_sec = ev_pit.mask.reshape(nz, ny, nx)[:, iy_mid, :].astype(float)
+    ax1.contour(xc, zc, ev_sec, levels=[0.5], colors=[HIGHLIGHT], linewidths=2.0)
+    ax1.plot([], [], color=HIGHLIGHT, lw=2.0, label="EV pit contour")
+    ax1.set_title("Block mining probability across 16 realisations")
+    ax1.set_xlabel("Easting (m)")
+    ax1.set_ylabel("Elevation (m)")
+    ax1.legend(
+        loc="lower right", fontsize=8, frameon=True, facecolor="white", framealpha=0.88, edgecolor="none"
+    )
+    fig.colorbar(im, ax=ax1, label="Mining probability")
+
+    names = [f"P{int(q * 100)}" for q in qs] + ["EV pit"]
+    xpos = np.arange(len(names))
+    means = summary["value_mean"] / 1e6
+    p10 = summary["value_p10"] / 1e6
+    p90 = summary["value_p90"] / 1e6
+    ax2.vlines(xpos, p10, p90, color=ACCENT, lw=4.0, alpha=0.5, label="P10 to P90 range")
+    ax2.scatter(xpos, means, color=HIGHLIGHT, s=55, zorder=4, label="Expected value")
+    ax2.set_xticks(xpos)
+    ax2.set_xticklabels(names)
+    ax2.set_title("Shell value distribution over 16 realisations")
+    ax2.set_xlabel("Candidate shell")
+    ax2.set_ylabel("Realised pit value (M$)")
+    ax2.legend(loc="lower right", fontsize=8)
+    fig.tight_layout()
+    save(fig, "pit_risk_shells")
+except ImportError:
+    pass

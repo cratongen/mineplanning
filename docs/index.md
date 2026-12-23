@@ -1,5 +1,6 @@
 ---
 title: mineplanning
+hide: [navigation, toc]
 ---
 
 # mineplanning
@@ -9,39 +10,40 @@ title: mineplanning
 ![mineplanning](brand/wordmark-black.svg#only-light){ width="372" }
 ![mineplanning](brand/wordmark-white.svg#only-dark){ width="372" }
 
-<p class="mp-pitch">Open-pit and underground mine planning on a block model: block value, slope precedence, pits and pushbacks, stopes and their development, pit and dump design, and slope checks.</p>
+<p class="mp-pitch">Open-pit and underground mine planning on a block model: block value, slope precedence, pits and pushbacks, stopes and their development, parametric pit and dump design, and limit-equilibrium slope checks.</p>
 
-[Install](install.md){ .md-button .md-button--primary }
-[Guide](guide/value-and-precedence.md){ .md-button }
+[Get started](#start-here){ .md-button .md-button--primary }
 [Examples](examples/01-value-and-precedence.md){ .md-button }
+[API reference](api/value-and-precedence.md){ .md-button }
 
 </div>
 
-mineplanning takes a block model and turns it into mine plans. On the open-pit side it values each
-block, builds the slope precedence, finds the ultimate pit and nested shells, cuts pushbacks that keep
-a minimum mining width, designs benches, berms, ramps and dumps, and checks the designed walls with
-limit equilibrium. On the underground side it lays a stope framework over a vein, generates stope
-shapes with dilution skins, selects the most valuable set that keeps its pillars, and lays out the
-decline, accesses and ore drives that reach it.
+mineplanning turns a block model into checked open-pit and underground engineering plans. The core is Rust in double precision with Python bindings (`import mineplanning as mp`), NumPy is the only runtime dependency, every operation is a top-level function, and results are deterministic across thread counts.
 
-The core is Rust and the Python package is `import mineplanning as mp`. NumPy is the only runtime
-dependency. Every operation is a top-level function, and every result is the same on any number of
-threads. Lengths are metres and densities t/m3.
+## Start here
 
-mineplanning is alpha software at version 0.1.0 and is not on PyPI yet. You build it from source
-([Install](install.md)).
+<ol class="bt-path" markdown>
+<li markdown="block">**[Install](install.md)**
+
+Install from PyPI with `pip install "mineplanning[plot]"` or build from source.
+</li>
+<li markdown="block">**[Learning track](learn/01-block-value-and-precedence.md)**
+
+Five chapters from block economics and slope precedence to stochastic risk.
+</li>
+<li markdown="block">**[Quick tour](examples/01-value-and-precedence.md)**
+
+Eight runnable scripts with verified outputs and rendered engineering figures.
+</li>
+<li markdown="block">**[Case studies](case-studies/index.md)**
+
+Three full deposit studies, from raw block models to checked mine designs.
+</li>
+</ol>
 
 ## Quick start
 
-Build it from a clone of the repository, then run Python in its environment:
-
-```sh
-mise install
-mise run py:build
-mise exec -- uv run --no-sync python
-```
-
-Find the ultimate pit of a small copper deposit, 20 x 20 x 8 blocks of 10 m:
+Find the ultimate pit of a small copper deposit (20 x 20 x 8 blocks of 10 m):
 
 ```python
 import mineplanning as mp
@@ -86,48 +88,90 @@ PrecedenceGraph(3200 nodes, 73512 arcs)
 value 25,362,880, closed: True
 ```
 
-The model here is a plain mapping of NumPy arrays. Any object whose `__minetypes__()` dict has kind
-`block_model` or `grid` works the same way ([Protocol](protocol.md)).
+The model is a plain dict of NumPy arrays. Any object whose `__minetypes__()` dict has kind `block_model` or `grid` works the same way ([Protocol](protocol.md)).
 
-## Areas
+## With a coding agent
 
-| Area | Entry points | Guide |
-| --- | --- | --- |
-| Block value and slope precedence | `EconomicModel`, `evaluate_economics`, `SlopeSectorTable`, `build_slope_precedence` | [Block value and slope precedence](guide/value-and-precedence.md) |
-| Ultimate pit and nested shells | `solve_ultimate_pit`, `solve_nested_shells`, `pseudoflow_max_closure` | [Ultimate pit and nested shells](guide/ultimate-pit-and-shells.md) |
-| Pushbacks and pit reserves | `select_pushbacks`, `evaluate_pit_reserves` | [Pushbacks and pit reserves](guide/pushbacks-and-pit-reserves.md) |
-| Stope frameworks and candidates | `StopeFramework`, `StopeRules`, `generate_stope_candidates` | [Underground frameworks and stope candidates](guide/stope-candidates.md) |
-| Pillar conflicts and stope selection | `build_pillar_conflicts`, `select_stopes`, `select_stopes_cvar`, `merge_stope_pools`, `select_stope_designs`, `solve_realisation_stopes`, `stope_risk_profile`, `solve_lp`, `solve_mip` | [Pillar conflicts and stope selection](guide/stope-selection.md) |
-| Underground development | `dubins_path_3d`, `design_underground_development`, `optimize_stopes_with_development`, `locate_shaft_and_orepass`, `npv_access_junction` | [Underground development and graded Dubins paths](guide/underground-development.md) |
-| Pit and dump design | `design_pit`, `DesignedPit.reconcile`, `pit_panels`, `design_dump` | [Parametric pit and dump design](guide/pit-design.md) |
-| Slope checks | `check_pit_slopes`, `check_section_2d` | [Limit-equilibrium slope checks](guide/slope-checks.md) |
-| Acceptance checks | the tests and the asserts in each example | [Acceptance checks](guide/acceptance-checks.md) |
+mineplanning ships complete `.pyi` type stubs, NumPy-style docstrings, and a zero-dependency plain-dict protocol (`__minetypes__`). Point a coding agent at the [organization guide](guide/organization.md) and [page finder](guide/finder.md), and inspect exact signatures straight from the installed package:
 
-## In the cratongen family
+```sh
+mise exec -- uv run --no-sync python -c "import inspect, mineplanning as mp; print(inspect.signature(mp.solve_nested_shells))"
+```
 
-mineplanning imports no other cratongen library, and none imports it. The libraries exchange data as
-plain dicts of NumPy arrays: an object hands one out from its `__minetypes__()` method, with a
-`protocol` version (1) and a `kind`.
+## Modules
 
-- Block models come in from boitata (a `BlockModel`, kind
-  `block_model`) and from orebodies (seeded synthetic
-  deposits, passed as their arrays in a mapping with `origin`, `size`, `count` and `columns`).
-- Solids, surfaces and strings go out as kind `mesh` and `polylines`, which
-  wireframes reads for mesh booleans, clipping and block
-  fractions. When wireframes is installed, `DesignedPit.to_surface` uses it to clip a pit to the
-  ground.
-- Reserve tables (kind `table`), precedence arcs, bench-phase panels, stope solids and development
-  layouts go out to minescheduling, which schedules
-  them. minescheduling also reuses the Rust crates `mineplanning-core` and `mineplanning-solver`.
+<div class="grid cards" markdown>
 
-[Protocol](protocol.md) lists every kind mineplanning reads and writes, with the grid rule.
+-   :material-school-outline: **[Learn](learn/index.md)**
 
-## Where to go next
+    ---
 
-| Page | What it covers |
-| --- | --- |
-| [Install](install.md) | A build from source with mise, the Python versions, the optional sibling checkout |
-| [Guide](guide/value-and-precedence.md) | Each area: what it computes, its arguments and rules, and a short example |
-| [Examples](examples/01-value-and-precedence.md) | One full script per area on seeded data, with its printed output |
-| [Protocol](protocol.md) | The `__minetypes__` kinds mineplanning reads and writes |
-| [API reference](api/value-and-precedence.md) | Every public class and function, from the docstrings |
+    Five progressive chapters covering open-pit optimization, underground stoping, pit design, slope stability, and geological uncertainty.
+
+-   :material-sitemap-outline: **[Guide](guide/organization.md)**
+
+    ---
+
+    How the library is organized, conventions, error hierarchy, and [which page answers your question](guide/finder.md).
+
+-   :material-book-open-page-variant-outline: **[Case studies](case-studies/index.md)**
+
+    ---
+
+    Three end-to-end engineering studies: open-pit design to checked walls, underground vein stopes and decline, and stochastic risk frontiers.
+
+-   :material-currency-usd: **[Block value and precedence](guide/value-and-precedence.md)**
+
+    ---
+
+    Multi-destination block economics, grade-dependent recovery, cut-off grades, and anisotropic 3D slope precedence graphs.
+
+-   :material-layers-triple-outline: **[Ultimate pits and nested shells](guide/ultimate-pit-and-shells.md)**
+
+    ---
+
+    Warm-started Hochbaum pseudoflow maximum closure across revenue factors, expected-value pits, probability shells, and pit risk frontiers.
+
+-   :material-chart-bar-stacked: **[Pushbacks and pit reserves](guide/pushbacks-and-pit-reserves.md)**
+
+    ---
+
+    Tonnage-balanced mining phases with morphological minimum-width enforcement and bench-phase-destination reserve tables.
+
+-   :material-vector-polygon: **[Stope frameworks and candidates](guide/stope-candidates.md)**
+
+    ---
+
+    Oriented 3D vein lattices, section dynamic programming, planned hangingwall and footwall dilution skins, and rejection audits.
+
+-   :material-graph-outline: **[Pillar conflicts and stope selection](guide/stope-selection.md)**
+
+    ---
+
+    Rib, sill, and substope conflict graphs, branch-and-cut MIP selection, design alternatives, destination recourse, and CVaR frontiers.
+
+-   :material-road-variant: **[Underground development](guide/underground-development.md)**
+
+    ---
+
+    Graded 3D Dubins declines, level accesses, footwall drives, cost-coupled stope re-selection, shaft/orepass placement, and NPV junctions.
+
+-   :material-compass-outline: **[Parametric pit and dump design](guide/pit-design.md)**
+
+    ---
+
+    Bench-berm-ramp pit strings, draped waste dumps, deterministic design replay, sub-blocked shell-to-design reconciliation, and closed meshes.
+
+-   :material-slope-downhill: **[Limit-equilibrium slope checks](guide/slope-checks.md)**
+
+    ---
+
+    Automated 2D wall sections, Bishop, Spencer, and Morgenstern-Price slices, phreatic surfaces, Hoek-Brown and Mohr-Coulomb strengths, and PoF.
+
+-   :material-swap-horizontal: **[Protocol and cratongen family](protocol.md)**
+
+    ---
+
+    Zero-coupling data exchange with boitata, orebodies, wireframes, and minescheduling via versioned `__minetypes__` dicts.
+
+</div>

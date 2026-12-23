@@ -1,0 +1,81 @@
+<svg class="bt-svg" viewBox="0 0 720 470" role="img" aria-labelledby="g-api-map-t">
+<title id="g-api-map-t">mineplanning in five layers: plain-dict inputs enter rules and valuation, pass through graphs and solvers, leave as Table, Mesh and Polylines protocol objects, powered by a deterministic Rust core</title>
+
+<g class="a-fade" style="--d:0s">
+<text class="small" x="14" y="46">1. Inputs</text>
+<rect class="f-paper s-muted" x="128" y="18" width="268" height="48" stroke-width="1.5"/>
+<text x="262" y="38" text-anchor="middle">Plain dicts or __minetypes__()</text>
+<text class="small" x="262" y="55" text-anchor="middle">block_model, grid, subblocked layouts</text>
+<rect class="f-paper s-muted" x="412" y="18" width="272" height="48" stroke-width="1.5"/>
+<text x="548" y="38" text-anchor="middle">Surfaces, strings and realisations</text>
+<text class="small" x="548" y="55" text-anchor="middle">mesh topographies, polylines, (N, S) grade arrays</text>
+</g>
+
+<path class="s-muted none a-draw" style="--d:.4s" pathLength="1" stroke-width="1.5" d="M406 66 V88"/>
+<path class="f-muted a-fade" style="--d:.7s" d="M401 86 L406 94 L411 86 Z"/>
+
+<g class="a-fade" style="--d:.6s">
+<text class="small" x="14" y="132">2. Rules</text>
+<rect class="f-night-soft s-night" x="128" y="96" width="556" height="76" stroke-width="2"/>
+<text x="142" y="114">Immutable engineering rules and value objects</text>
+<rect class="f-paper s-night" x="142" y="124" width="102" height="26" stroke-width="1.2"/>
+<text class="mono" x="193" y="141" text-anchor="middle">EconomicModel</text>
+<rect class="f-paper s-night" x="252" y="124" width="110" height="26" stroke-width="1.2"/>
+<text class="mono" x="307" y="141" text-anchor="middle">SlopeSectorTable</text>
+<rect class="f-paper s-night" x="370" y="124" width="100" height="26" stroke-width="1.2"/>
+<text class="mono" x="420" y="141" text-anchor="middle">StopeRules</text>
+<rect class="f-paper s-night" x="478" y="124" width="96" height="26" stroke-width="1.2"/>
+<text class="mono" x="526" y="141" text-anchor="middle">PillarRules</text>
+<rect class="f-paper s-night" x="582" y="124" width="90" height="26" stroke-width="1.2"/>
+<text class="mono" x="627" y="141" text-anchor="middle">RampRule</text>
+<text class="small" x="406" y="165" text-anchor="middle">JSON serialisable (to_json / from_json), validated up front, metres and t/m3</text>
+</g>
+
+<path class="s-muted none a-draw" style="--d:1.1s" pathLength="1" stroke-width="1.5" d="M220 172 V196"/>
+<path class="f-muted a-fade" style="--d:1.4s" d="M215 194 L220 202 L225 194 Z"/>
+<path class="s-muted none a-draw" style="--d:1.1s" pathLength="1" stroke-width="1.5" d="M592 172 V196"/>
+<path class="f-muted a-fade" style="--d:1.4s" d="M587 194 L592 202 L597 194 Z"/>
+
+<g class="a-fade" style="--d:1.3s">
+<text class="small" x="14" y="252">3. Solve</text>
+<rect class="f-ember-soft s-ember" x="128" y="204" width="176" height="96" stroke-width="1.6"/>
+<text x="216" y="226" text-anchor="middle">Open-pit pipeline</text>
+<text class="small" x="216" y="247" text-anchor="middle">PrecedenceGraph</text>
+<text class="small" x="216" y="263" text-anchor="middle">pseudoflow shells, pushbacks</text>
+<text class="small" x="216" y="286" text-anchor="middle">design_pit, check_pit_slopes</text>
+
+<rect class="f-flame-soft s-flame" x="318" y="204" width="176" height="96" stroke-width="1.6"/>
+<text x="406" y="226" text-anchor="middle">Underground pipeline</text>
+<text class="small" x="406" y="247" text-anchor="middle">StopeFramework, section DP</text>
+<text class="small" x="406" y="263" text-anchor="middle">ConflictGraph, MIP / CVaR</text>
+<text class="small" x="406" y="286" text-anchor="middle">Dubins decline, shaft/orepass</text>
+
+<rect class="f-teal-soft s-teal" x="508" y="204" width="176" height="96" stroke-width="1.6"/>
+<text x="596" y="226" text-anchor="middle">Shared solvers</text>
+<text class="small" x="596" y="247" text-anchor="middle">pseudoflow_max_closure</text>
+<text class="small" x="596" y="263" text-anchor="middle">solve_lp, solve_mip</text>
+<text class="small" x="596" y="286" text-anchor="middle">solve_gle_surface</text>
+</g>
+
+<path class="s-muted none a-draw" style="--d:2.0s" pathLength="1" stroke-width="1.5" d="M262 300 V324"/>
+<path class="f-muted a-fade" style="--d:2.3s" d="M257 322 L262 330 L267 322 Z"/>
+<path class="s-muted none a-draw" style="--d:2.0s" pathLength="1" stroke-width="1.5" d="M548 300 V324"/>
+<path class="f-muted a-fade" style="--d:2.3s" d="M543 322 L548 330 L553 322 Z"/>
+
+<g class="a-fade" style="--d:2.2s">
+<text class="small" x="14" y="358">4. Outputs</text>
+<rect class="f-paper s-muted" x="128" y="332" width="268" height="48" stroke-width="1.5"/>
+<text x="262" y="352" text-anchor="middle">Table (Arrow C stream)</text>
+<text class="small" x="262" y="369" text-anchor="middle">Reserves, panels, slices; to_pandas / to_polars</text>
+<rect class="f-paper s-muted" x="412" y="332" width="272" height="48" stroke-width="1.5"/>
+<text x="548" y="352" text-anchor="middle">Mesh and Polylines</text>
+<text class="small" x="548" y="369" text-anchor="middle">Closed solids, bench strings, ramp and decline traces</text>
+</g>
+
+<g class="a-fade" style="--d:2.8s">
+<text class="small" x="14" y="430">5. Core</text>
+<rect class="f-night-soft s-night dash" x="128" y="400" width="556" height="54" stroke-width="1.5"/>
+<text x="406" y="422" text-anchor="middle">Rust workspace: f64 kernels, Hochbaum pseudoflow, branch-and-cut MIP, GLE slices</text>
+<text class="small" x="406" y="441" text-anchor="middle">Deterministic across thread counts, zero runtime dependencies beyond NumPy</text>
+</g>
+</svg>

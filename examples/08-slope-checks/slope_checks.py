@@ -28,12 +28,14 @@ import numpy as np
 
 acads = np.array([[0.0, 25.0], [20.0, 25.0], [40.0, 35.0], [70.0, 35.0]])
 soil = mp.DomainStrength.mohr_coulomb(1, unit_weight_kn_m3=20.0, cohesion_kpa=3.0, friction_deg=19.6)
-r = mp.check_section_2d(acads, [soil], bottom_y=20.0, params=mp.SlopeCheckParams(non_circular=False))
+r_acads = mp.check_section_2d(acads, [soil], bottom_y=20.0, params=mp.SlopeCheckParams(non_circular=False))
 print(
-    f"ACADS 1(a): Bishop {r.fos_bishop:.3f}, Spencer {r.fos_spencer:.3f}, "
-    f"Morgenstern-Price {r.fos_morgenstern_price:.3f} (lambda {r.lambda_morgenstern_price:.3f})"
+    f"ACADS 1(a): Bishop {r_acads.fos_bishop:.3f}, Spencer {r_acads.fos_spencer:.3f}, "
+    f"Morgenstern-Price {r_acads.fos_morgenstern_price:.3f} (lambda {r_acads.lambda_morgenstern_price:.3f})"
 )
-assert all(abs(f - 0.985) <= 0.003 for f in (r.fos_bishop, r.fos_spencer, r.fos_morgenstern_price))
+assert all(
+    abs(f - 0.985) <= 0.003 for f in (r_acads.fos_bishop, r_acads.fos_spencer, r_acads.fos_morgenstern_price)
+)
 
 nx, ny, nz = 40, 40, 6
 idx = np.arange(nx * ny * nz)
@@ -174,3 +176,77 @@ for c in mp.cut_slope_sections(hill, slopes, section_spacing_m=1e6):
     )
     # a check that reruns: the wall height runs from the ground at the daylight to the floor
     assert abs(c.wall_height_m - (z_day - c.profile_xy[-1, 1])) < 1e-9
+
+try:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import matplotlib.pyplot as plt
+    from common import ACCENT, GRAY, HIGHLIGHT, INK, LIGHT, TEAL, save
+
+    def _draw_slope(ax, res, title_text, contact_y=None):
+        prof = np.asarray(res.profile_xy)
+        slip = np.asarray(res.critical_slip_xy)
+        st = res.slice_table
+        ax.plot(prof[:, 0], prof[:, 1], color=INK, lw=2.0, label="Slope profile")
+        ax.fill_between(prof[:, 0], prof[:, 1], float(slip[:, 1].min()) - 4.0, color=LIGHT, alpha=0.45)
+        if contact_y is not None:
+            ax.axhline(contact_y, color=GRAY, lw=1.2, ls="--", label=f"Domain contact (z={contact_y:.0f} m)")
+        # Draw slice verticals from slice base up to interpolated ground profile.
+        for xl, ybl in zip(st["x_left"], st["y_base_left"]):
+            xp = float(res.x_flip - xl) if res.mirrored else float(xl)
+            ytl = float(np.interp(xp, prof[:, 0], prof[:, 1]))
+            ax.plot([xp, xp], [ybl, ytl], color=ACCENT, lw=0.7, alpha=0.65)
+        ax.plot(
+            slip[:, 0],
+            slip[:, 1],
+            color=HIGHLIGHT,
+            lw=2.2,
+            label=f"Critical slip (MP={res.fos_morgenstern_price:.2f})",
+        )
+        ax.set_aspect("equal", adjustable="datalim")
+        ax.set_title(title_text)
+        ax.set_xlabel("Section distance (m)")
+        ax.set_ylabel("Elevation (m)")
+        ax.legend(loc="lower right", fontsize=7.6)
+
+    # Figure 1: ACADS 1(a) referee slope and worst pit wall section.
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.8, 4.0))
+    _draw_slope(ax1, r_acads, f"ACADS 1(a) referee slope (Bishop {r_acads.fos_bishop:.3f})")
+    _draw_slope(ax2, worst, f"Box pit worst section (sector {worst.sector})", contact_y=30.0)
+    fig.tight_layout()
+    save(fig, "limit_equilibrium_sections")
+
+    # Figure 2: Sector FoS vs acceptance limit and wet-pit slice pore pressure profile.
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 3.7))
+    secs = np.arange(len(t["sector"]))
+    w_bar = 0.32
+    ax1.bar(
+        secs - w_bar / 2, t["fos_morgenstern_price"], width=w_bar, color=ACCENT, label="Morgenstern-Price"
+    )
+    ax1.bar(secs + w_bar / 2, t["fos_spencer"], width=w_bar, color=TEAL, label="Spencer")
+    ax1.axhline(1.30, color=HIGHLIGHT, lw=1.6, ls="--", label="Acceptance FoS = 1.30")
+    ax1.set_xticks(secs)
+    ax1.set_xticklabels([f"S{int(s)}" for s in t["sector"]])
+    ax1.set_ylim(0.0, max(2.0, float(t["fos_morgenstern_price"].max()) * 1.18))
+    ax1.set_title("Pit wall factor of safety by sector")
+    ax1.set_xlabel("Geotechnical sector")
+    ax1.set_ylabel("Factor of safety")
+    ax1.legend(loc="lower right", fontsize=8)
+
+    wet_worst = min(wet.sections, key=lambda s: s.fos_morgenstern_price)
+    st_w = wet_worst.slice_table
+    xm_w = 0.5 * (st_w["x_left"] + st_w["x_right"])
+    ax2.fill_between(xm_w, 0.0, st_w["pore_pressure_kpa"], color=ACCENT, alpha=0.25)
+    ax2.plot(
+        xm_w, st_w["pore_pressure_kpa"], color=ACCENT, marker="o", ms=3.5, lw=1.8, label="Base pore pressure"
+    )
+    ax2.set_title(f"Slice pore pressure under tilted water table (sector {wet_worst.sector})")
+    ax2.set_xlabel("Section distance (m)")
+    ax2.set_ylabel("Pore pressure u (kPa)")
+    ax2.legend(loc="upper right", fontsize=8)
+    fig.tight_layout()
+    save(fig, "slope_sector_fos_and_pore_pressure")
+except ImportError:
+    pass

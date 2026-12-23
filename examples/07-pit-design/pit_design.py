@@ -197,3 +197,96 @@ smooth = mp.clean_string(digitized, smooth="bspline", smooth_steps=8)
 steps = np.hypot(*np.diff(smooth, axis=0).T)
 assert np.array_equal(smooth[[0, -1]], digitized[[0, -1]]) and steps.min() > 0.0
 print(f"smoothed edge: {len(smooth)} vertices, shortest step {steps.min():.2f} m")
+
+try:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import matplotlib.pyplot as plt
+    from common import ACCENT, GRAY, HIGHLIGHT, INK, TEAL, save
+
+    # Figure 1: Designed pit bench strings + spiral ramp (left) and waste dump lifts (right).
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 4.3))
+    toe_lbl, crest_lbl = "Toe strings", "Crest strings"
+    for s in pit.strings:
+        pts = np.vstack([s.coords[:, :2], s.coords[0, :2]])
+        if s.kind == "toe":
+            ax1.plot(pts[:, 0], pts[:, 1], color=ACCENT, lw=1.1, label=toe_lbl)
+            toe_lbl = None
+        else:
+            ax1.plot(pts[:, 0], pts[:, 1], color=GRAY, lw=0.9, ls="--", label=crest_lbl)
+            crest_lbl = None
+    ax1.plot(pit.ramp["left_x"], pit.ramp["left_y"], color=HIGHLIGHT, lw=1.8, label="Spiral ramp")
+    ax1.plot(pit.ramp["right_x"], pit.ramp["right_y"], color=HIGHLIGHT, lw=1.8)
+    ax1.plot(
+        open_pit.daylight[0][:, 0],
+        open_pit.daylight[0][:, 1],
+        color=TEAL,
+        lw=1.6,
+        ls=":",
+        label="Daylight (tilted topo)",
+    )
+    ax1.set_aspect("equal")
+    ax1.set_title("Parametric pit design: toes, crests and spiral ramp")
+    ax1.set_xlabel("Easting (m)")
+    ax1.set_ylabel("Northing (m)")
+    ax1.legend(
+        loc="lower right", fontsize=7.6, frameon=True, facecolor="white", framealpha=0.92, edgecolor="none"
+    )
+
+    d_lbl = "Dump lift strings"
+    for s in dump.strings:
+        pts = np.vstack([s.coords[:, :2], s.coords[0, :2]])
+        col = HIGHLIGHT if s.bench == 0 else ACCENT
+        ax2.plot(
+            pts[:, 0],
+            pts[:, 1],
+            color=col,
+            lw=1.2,
+            label="Base lift" if s.bench == 0 and d_lbl else (d_lbl if s.bench == 1 else None),
+        )
+        if s.bench == 1:
+            d_lbl = None
+    ax2.set_aspect("equal")
+    ax2.set_title("Waste dump lift contours (flat 300 x 200 m toe)")
+    ax2.set_xlabel("Easting (m)")
+    ax2.set_ylabel("Northing (m)")
+    ax2.legend(
+        loc="upper right", fontsize=8, frameon=True, facecolor="white", framealpha=0.92, edgecolor="none"
+    )
+    fig.tight_layout()
+    save(fig, "pit_and_dump_plan")
+
+    # Figure 2: Bench-by-bench shell-to-design reconciliation and sector overall slope angles.
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 3.7))
+    benches = np.arange(len(by_bench))
+    w_bar = 0.25
+    ax1.bar(benches - w_bar, by_bench["tonnes_shell"] / 1e6, width=w_bar, color=GRAY, label="Shell")
+    ax1.bar(benches, by_bench["tonnes_design"] / 1e6, width=w_bar, color=ACCENT, label="Design")
+    ax1.bar(
+        benches + w_bar, by_bench["tonnes_delta_ramp"] / 1e6, width=w_bar, color=HIGHLIGHT, label="Ramp delta"
+    )
+    ax1.set_xticks(benches)
+    ax1.set_xticklabels([f"B{b}" for b in benches])
+    ax1.set_title("Shell-to-design tonnage reconciliation by bench")
+    ax1.set_xlabel("Bench (bottom to top)")
+    ax1.set_ylabel("Rock tonnage (Mt)")
+    ax1.legend(loc="upper left", fontsize=8)
+
+    az = rec.sectors["azimuth_deg"]
+    osa = rec.sectors["osa_deg"]
+    ax2.bar(np.arange(len(az)), osa, width=0.55, color=TEAL, alpha=0.85, label="Achieved OSA")
+    ira_ref = slopes.inter_ramp_angle(1, 0.0)
+    ax2.axhline(ira_ref, color=INK, lw=1.4, ls="--", label=f"Target IRA ({ira_ref:.1f} deg)")
+    ax2.set_xticks(np.arange(len(az)))
+    ax2.set_xticklabels([f"{a:.0f} deg" for a in az])
+    ax2.set_ylim(0.0, max(ira_ref + 8.0, float(osa.max()) + 6.0))
+    ax2.set_title("Achieved overall slope angle by wall sector")
+    ax2.set_xlabel("Sector azimuth")
+    ax2.set_ylabel("Slope angle (deg)")
+    ax2.legend(loc="lower right", fontsize=8)
+    fig.tight_layout()
+    save(fig, "pit_reconciliation_and_osa")
+except ImportError:
+    pass

@@ -249,3 +249,153 @@ l0, l1, l2 = (np.linalg.norm(grid - np.array(p[:2]), axis=1) for p in (breakout,
 npv = (60e6 + vc) * r ** (-(l0 + l1) / 1560.0) + (40e6 + vc) * r ** (-(l0 + l2) / 1560.0)
 npv -= vc * (r ** (-l0 / 1560.0) + 1.0)
 assert npv.max() <= j.npv
+
+try:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import matplotlib.pyplot as plt
+    from common import ACCENT, AMBER, GRAY, HIGHLIGHT, INK, TEAL, save
+
+    # Figure 1: Plan (X-Y) and elevation (X-Z) views of decline, level accesses, ore drives, and stopes.
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 4.1))
+    kind_style = {
+        0: (ACCENT, 2.2, "Decline"),
+        1: (HIGHLIGHT, 1.8, "Level access"),
+        2: (TEAL, 2.0, "Footwall ore drive"),
+    }
+    pl = layout.to_polylines().__minetypes__()
+    pl_coords, pl_off = pl["coords"], pl["part_offsets"]
+    seen_labels: set[int] = set()
+    for i in range(layout.n_segments):
+        pts = pl_coords[pl_off[i] : pl_off[i + 1]]
+        k = int(seg["kind"][i])
+        col, lw, lbl = kind_style[k]
+        show_lbl = lbl if k not in seen_labels else None
+        seen_labels.add(k)
+        ax1.plot(pts[:, 0], pts[:, 1], color=col, lw=lw, label=show_lbl)
+        ax2.plot(pts[:, 0], pts[:, 2], color=col, lw=lw, label=show_lbl)
+
+    # Mark portal and stope centroids.
+    px, py, pz, _ = dev.portal_pose
+    ax1.scatter([px], [py], color=INK, marker="^", s=70, zorder=6, label="Portal")
+    ax2.scatter([px], [pz], color=INK, marker="^", s=70, zorder=6, label="Portal")
+    cot = 1.0 / math.tan(math.radians(dip_deg))
+    st_x, st_y, st_z = [], [], []
+    for c in sel.selected:
+        zc = (c.level + 0.5) * 15.0
+        wc = float(c.walls.mean())
+        st_x.append(wc - zc * cot)
+        st_y.append(0.5 * (c.u_start_idx + c.u_end_idx) * 2.0)
+        st_z.append(zc)
+    ax1.scatter(st_x, st_y, color=AMBER, edgecolor=INK, s=55, zorder=5, label="Selected stopes")
+    ax2.scatter(st_x, st_z, color=AMBER, edgecolor=INK, s=55, zorder=5, label="Selected stopes")
+
+    ax1.set_aspect("equal", adjustable="datalim")
+    ax1.set_title("Underground development plan view (X-Y)")
+    ax1.set_xlabel("X across vein (m)")
+    ax1.set_ylabel("Y along strike (m)")
+    ax1.legend(loc="lower left", fontsize=7.8)
+
+    ax2.set_title("Development elevation projection (X-Z)")
+    ax2.set_xlabel("X across vein (m)")
+    ax2.set_ylabel("Elevation Z (m)")
+    ax2.legend(loc="upper right", fontsize=7.8)
+    fig.tight_layout()
+    save(fig, "decline_and_stopes_layout")
+
+    # Figure 2: Mine-scale shaft/orepass placement and NPV access junction contours.
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 3.9))
+    d0 = np.arange(7)
+    d1 = np.arange(7, 12)
+    ax1.scatter(
+        access_xy[d0, 0],
+        access_xy[d0, 1],
+        s=ore_t[d0] / 4e4,
+        color=ACCENT,
+        alpha=0.8,
+        label="Decline 0 levels",
+    )
+    ax1.scatter(
+        access_xy[d1, 0], access_xy[d1, 1], s=ore_t[d1] / 4e4, color=TEAL, alpha=0.8, label="Decline 1 levels"
+    )
+    for k_pt in range(len(access_xy)):
+        ax1.plot(
+            [access_xy[k_pt, 0], loc.orepass_xy[0]],
+            [access_xy[k_pt, 1], loc.orepass_xy[1]],
+            color=GRAY,
+            lw=0.7,
+            alpha=0.5,
+        )
+    ax1.plot(
+        [loc.orepass_xy[0], loc.shaft_xy[0]],
+        [loc.orepass_xy[1], loc.shaft_xy[1]],
+        color=HIGHLIGHT,
+        lw=2.2,
+        label="Haulage drive",
+    )
+    ax1.plot([900.0, 950.0], [-200.0, 600.0], color=INK, lw=1.2, ls="--", label="Shaft standoff")
+    ax1.scatter(
+        [loc.orepass_xy[0]],
+        [loc.orepass_xy[1]],
+        color=AMBER,
+        edgecolor=INK,
+        s=90,
+        marker="s",
+        zorder=6,
+        label="Orepass",
+    )
+    ax1.scatter(
+        [loc.shaft_xy[0]],
+        [loc.shaft_xy[1]],
+        color=HIGHLIGHT,
+        edgecolor=INK,
+        s=100,
+        marker="D",
+        zorder=6,
+        label="Shaft",
+    )
+    ax1.set_title("Mine-scale shaft and orepass plan")
+    ax1.set_xlabel("Easting (m)")
+    ax1.set_ylabel("Northing (m)")
+    ax1.legend(loc="upper left", fontsize=7.5)
+
+    # Right: NPV contour over breakout -> drawpoints triangle.
+    step = 10
+    gxs = gx[::step, ::step]
+    gys = gy[::step, ::step]
+    npv_grid = npv.reshape(gx.shape)[::step, ::step] / 1e6
+    cs = ax2.contourf(gxs, gys, npv_grid, levels=16, cmap="cividis")
+    ax2.plot([breakout[0], j.junction[0]], [breakout[1], j.junction[1]], color="white", lw=2.2)
+    ax2.plot([j.junction[0], dp1[0]], [j.junction[1], dp1[1]], color="white", lw=2.2)
+    ax2.plot([j.junction[0], dp2[0]], [j.junction[1], dp2[1]], color="white", lw=2.2)
+    ax2.scatter(
+        [breakout[0], dp1[0], dp2[0]],
+        [breakout[1], dp1[1], dp2[1]],
+        color=INK,
+        edgecolor="white",
+        s=60,
+        zorder=6,
+    )
+    ax2.scatter(
+        [j.junction[0]],
+        [j.junction[1]],
+        color=HIGHLIGHT,
+        edgecolor="white",
+        s=95,
+        marker="*",
+        zorder=7,
+        label="Optimal junction",
+    )
+    ax2.set_title("NPV-optimal access junction (M$)")
+    ax2.set_xlabel("X (m)")
+    ax2.set_ylabel("Y (m)")
+    ax2.legend(
+        loc="upper left", fontsize=8, frameon=True, facecolor="white", framealpha=0.88, edgecolor="none"
+    )
+    fig.colorbar(cs, ax=ax2, label="NPV (M$)")
+    fig.tight_layout()
+    save(fig, "shaft_orepass_and_npv_junction")
+except ImportError:
+    pass

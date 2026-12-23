@@ -1,0 +1,4 @@
+--8<-- "glossary/openpit.md"
+--8<-- "glossary/underground.md"
+--8<-- "glossary/design-and-slopes.md"
+--8<-- "glossary/stochastic-and-protocol.md"

@@ -1,7 +1,7 @@
 ultimate pit (RF=1.00): 5479 blocks, ore=13,359,500 t, waste=1,707,750 t, SR=0.13, value=$148,106,875
-shell  0 (RF=0.40): 2628 blocks, tonnes= 7,227,000 t, value=$  8,887,981, mergers=5104
-shell  6 (RF=0.85): 5381 blocks, tonnes=14,797,750 t, value=$106,727,486, mergers=29
-shell 12 (RF=1.30): 5593 blocks, tonnes=15,380,750 t, value=$236,468,539, mergers=16
+shell  0 (RF=0.40): 2628 blocks, tonnes= 7,227,000 t, value=$  8,887,981, mergers=11152
+shell  6 (RF=0.85): 5381 blocks, tonnes=14,797,750 t, value=$106,727,486, mergers=2268
+shell 12 (RF=1.30): 5593 blocks, tonnes=15,380,750 t, value=$236,468,539, mergers=1209
 graph of the 4637 positive blocks: 151478 of 153904 arcs, same shells
 EV pit over 16 realisations: 5499 blocks, value=$157,104,977; block value sum EV=$156,240,055 vs E-type=$147,256,979
 realisation pits: 5387 to 5475 blocks

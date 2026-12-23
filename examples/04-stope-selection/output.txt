@@ -1,13 +1,13 @@
 ConflictGraph(264 candidates, 13608 edges, 85 cliques, 1 components)
 6 stopes, optimal, incumbent 3074702.7, bound 3074702.7
-1 components; levels opened: [0, 2]
-level [0, 2]
-diluted_tonnes [9946.2, 9679.44]
-diluted_grade [4.12, 4.21]
-value [1566506.91, 1571056.88]
-balance holds: 19625.6 t, 81727.5 g
+1 components; levels opened: [1, 3]
+level [1, 3]
+diluted_tonnes [9679.44, 9946.2]
+diluted_grade [4.21, 4.12]
+value [1569897.92, 1566720.96]
+balance holds: 19625.6 t, 81710.4 g
 6 solids, 992 triangles
-sub-blocked: 1360 contact cells halved, diluted metal 81704.0 g against 81727.5 g
+sub-blocked: 1360 contact cells halved, diluted metal 81693.3 g against 81710.4 g
 lambda_ev=1.0: 6 stopes, E=3100467.4, CVaR=2669483.2
 lambda_ev=0.0: 6 stopes, E=3064053.7, CVaR=2819696.3
 frontier (CVaR, E): [(2669483.2, 3100467.4), (2772634.8, 3082666.9), (2792905.5, 3064536.6), (2819641.1, 3064083.7), (2819696.3, 3064053.7)]
@@ -32,12 +32,12 @@ sill pillar 8 m: StopeDesignPool(3 parts, 648 candidates, 13 designs, 68380 edge
   design 1 (parent -1): cost 20,000, 3 stopes, value 1569897.9
   design 3 (parent -1): cost 20,000, 3 stopes, value 1566721.0
 levels at z = 0 alone: incumbent 3074702.7; the design alternatives add 1531951.4
-RealisationStopes(20 realisations, 2549 blocks in at least one layout): 240 blocks in at least 18 of the 20 layouts
-  levels opened: [0, 2] in 7 layouts, [1, 3] in 13 layouts
-  level 0: diluted tonnes P10 0.0, P50 0.0, P90 8524.3, mean 3001.4
-  level 1: diluted tonnes P10 0.0, P50 8791.0, P90 9234.8, mean 5847.3
-  level 2: diluted tonnes P10 0.0, P50 0.0, P90 8613.2, mean 3001.4
-  level 3: diluted tonnes P10 0.0, P50 8880.0, P90 9146.7, mean 5887.3
+RealisationStopes(20 realisations, 2549 blocks in at least one layout): 242 blocks in at least 18 of the 20 layouts
+  levels opened: [0, 2] in 6 layouts, [1, 3] in 14 layouts
+  level 0: diluted tonnes P10 0.0, P50 0.0, P90 8524.3, mean 2575.1
+  level 1: diluted tonnes P10 0.0, P50 8791.0, P90 9234.8, mean 6273.5
+  level 2: diluted tonnes P10 0.0, P50 0.0, P90 8613.2, mean 2575.1
+  level 3: diluted tonnes P10 0.0, P50 8880.0, P90 9146.7, mean 6313.5
 risk-averse layout over 20 realisations: value P10 2839669.5, P50 2973818.4, P90 3461958.6
   level 0: 3 stopes, diluted grade P10 3.93, P90 4.62, value P10 1330493.6, P90 1679257.7
   level 2: 3 stopes, diluted grade P10 4.53, P90 5.41, value P10 1354520.7, P90 1726752.7

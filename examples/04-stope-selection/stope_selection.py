@@ -629,3 +629,114 @@ print(
     f"single-realisation layouts, mean value over the ensemble: {mean_value.min():.1f} to "
     f"{mean_value.max():.1f}; expected-value layout {neutral:.1f}"
 )
+
+try:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import matplotlib.pyplot as plt
+    from common import ACCENT, GRAY, HIGHLIGHT, INK, TEAL, save
+    from matplotlib import patches
+
+    # Figure 1: Long-section (strike u vs elevation z) of selected stopes and level summary.
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 3.8))
+    st = sel.by_stope
+    grades = st["diluted_grade"]
+    cmap = plt.get_cmap("cividis")
+    norm = plt.Normalize(vmin=max(2.5, float(grades.min()) - 0.2), vmax=float(grades.max()) + 0.2)
+    for row in range(len(st)):
+        u0, u1 = float(st["u_start"][row]), float(st["u_end"][row])
+        z0 = float(st["level"][row]) * 15.0
+        rect = patches.Rectangle(
+            (u0, z0),
+            u1 - u0,
+            15.0,
+            facecolor=cmap(norm(float(grades[row]))),
+            edgecolor=INK,
+            linewidth=1.4,
+        )
+        ax1.add_patch(rect)
+        ax1.text(
+            0.5 * (u0 + u1),
+            z0 + 7.5,
+            f"S{int(st['stope_id'][row])}\n{grades[row]:.1f}",
+            ha="center",
+            va="center",
+            fontsize=7.5,
+            color="white" if grades[row] < 5.5 else INK,
+            fontweight="bold",
+        )
+    for lv_i in range(5):
+        ax1.axhline(lv_i * 15.0, color=GRAY, lw=0.7, ls=":")
+    ax1.set_xlim(0.0, 40.0)
+    ax1.set_ylim(-2.0, 62.0)
+    ax1.set_title("Selected stopes in long-section (u vs Z)")
+    ax1.set_xlabel("Strike u (m)")
+    ax1.set_ylabel("Elevation Z (m)")
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+    fig.colorbar(sm, ax=ax1, label="Diluted Au (g/t)")
+
+    # Right: Comparison of net value across development cost sensitivity.
+    dev_costs = [d / 1e3 for d, _, _ in layouts]
+    n_stopes = [cnt for _, cnt, _ in layouts]
+    net_vals = [v / 1e3 for _, _, v in layouts]
+    ax2.plot(dev_costs, net_vals, color=ACCENT, marker="o", lw=2.0, label="Net value (k$)")
+    for x_d, y_v, cnt in zip(dev_costs, net_vals, n_stopes):
+        ax2.annotate(f"{cnt} stopes", (x_d, y_v), xytext=(4, 6), textcoords="offset points", fontsize=8)
+    ax2.set_title("Fill-mode selection vs fixed stope development cost")
+    ax2.set_xlabel("Fixed development cost per stope (k$)")
+    ax2.set_ylabel("Optimal net value (k$)")
+    fig.tight_layout()
+    save(fig, "stope_selection_long_section")
+
+    # Figure 2: CVaR vs Expected Value frontier and per-level realisation tonnage quantiles.
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 3.8))
+    f_cvar = [p.cvar / 1e3 for p in front]
+    f_ev = [p.expected_value / 1e3 for p in front]
+    ax1.plot(f_cvar, f_ev, color=ACCENT, marker="o", ms=6, lw=2.0, label="CVaR Pareto frontier")
+    ax1.scatter(
+        [risk[1.0].cvar / 1e3],
+        [risk[1.0].expected_value / 1e3],
+        color=HIGHLIGHT,
+        s=70,
+        zorder=5,
+        label="Risk-neutral (lambda=1)",
+    )
+    ax1.scatter(
+        [risk[0.0].cvar / 1e3],
+        [risk[0.0].expected_value / 1e3],
+        color=TEAL,
+        s=70,
+        zorder=5,
+        label="Max CVaR (lambda=0)",
+    )
+    ax1.set_title("Stope CVaR vs expected value frontier (alpha = 10%)")
+    ax1.set_xlabel("CVaR (k$)")
+    ax1.set_ylabel("Expected value (k$)")
+    ax1.legend(loc="lower left", fontsize=8)
+
+    lvs = lv["level"]
+    ax2.vlines(
+        lvs,
+        lv["diluted_tonnes_p10"] / 1e3,
+        lv["diluted_tonnes_p90"] / 1e3,
+        color=ACCENT,
+        lw=5,
+        alpha=0.4,
+        label="P10 to P90",
+    )
+    ax2.scatter(lvs, lv["diluted_tonnes_p50"] / 1e3, color=INK, s=45, zorder=4, label="P50")
+    ax2.scatter(
+        lvs, lv["diluted_tonnes_mean"] / 1e3, color=HIGHLIGHT, marker="D", s=45, zorder=5, label="Mean"
+    )
+    ax2.set_xticks(lvs)
+    ax2.set_xticklabels([f"Level {int(k)}" for k in lvs])
+    ax2.set_title("Per-realisation optimal level tonnage quantiles")
+    ax2.set_ylabel("Diluted tonnes (kt)")
+    ax2.legend(loc="upper right", fontsize=8)
+    fig.tight_layout()
+    save(fig, "stope_cvar_and_inventory_risk")
+except ImportError:
+    pass

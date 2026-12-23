@@ -21,6 +21,7 @@ theme:
     - navigation.footer
     - search.suggest
     - content.code.copy
+    - content.tabs.link
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
@@ -36,26 +37,47 @@ theme:
 extra_css:
   - brand/tokens.css
   - stylesheets/mineplanning.css
+  - stylesheets/components.css
+  - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css
+
+extra_javascript:
+  - javascripts/figures.js
+  - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js
+  - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js
+  - javascripts/katex-init.js
 
 markdown_extensions:
   - admonition
   - attr_list
   - md_in_html
   - tables
+  - abbr
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.arithmatex: {generic: true}
   - pymdownx.highlight
   - pymdownx.superfences
   - pymdownx.details
+  - pymdownx.tabbed: {alternate_style: true}
+  - pymdownx.snippets:
+      base_path: [".", "docs/snippets"]
+      check_paths: true
+      auto_append: ["glossary.md"]
   - toc: {permalink: true}
 
 hooks:
   - docs/hooks.py
-# The design notes under docs/design are the milestone records; they stay in the repository and
-# out of the site.
+# The design notes under docs/design are milestone records; snippets and render scripts stay
+# in the repository and out of the built site.
 exclude_docs: |
   design/
+  snippets/
   hooks.py
   griffe_runtime_docs.py
   __pycache__/
+  learn/render.py
+  case-studies/scripts/
 
 validation:
   nav:
@@ -97,7 +119,21 @@ plugins:
 nav:
   - Home: index.md
   - Install: install.md
+  - Learn:
+      - Overview: learn/index.md
+      - 1. Block value and precedence: learn/01-block-value-and-precedence.md
+      - 2. Ultimate pits and shells: learn/02-ultimate-pits-and-shells.md
+      - 3. Pushbacks, design and slopes: learn/03-pushbacks-design-and-slopes.md
+      - 4. Stopes and development: learn/04-underground-stopes-and-development.md
+      - 5. Uncertainty and risk: learn/05-uncertainty-and-reconciliation.md
+  - Case studies:
+      - Overview: case-studies/index.md
+      - 1. Open-pit from blocks to checked walls: case-studies/01-openpit-from-blocks-to-checked-walls.md
+      - 2. Underground vein stopes and decline: case-studies/02-underground-vein-stopes-and-decline.md
+      - 3. Geological uncertainty and risk: case-studies/03-geological-uncertainty-and-risk.md
   - Guide:
+      - How mineplanning is organized: guide/organization.md
+      - Which page do I need?: guide/finder.md
       - Block value and slope precedence: guide/value-and-precedence.md
       - Ultimate pit and nested shells: guide/ultimate-pit-and-shells.md
       - Pushbacks and pit reserves: guide/pushbacks-and-pit-reserves.md
@@ -107,6 +143,7 @@ nav:
       - Parametric pit and dump design: guide/pit-design.md
       - Limit-equilibrium slope checks: guide/slope-checks.md
       - Acceptance checks: guide/acceptance-checks.md
+      - Glossary: guide/glossary.md
   - Examples:
       - Value and precedence: examples/01-value-and-precedence.md
       - Stope candidates: examples/02-stope-candidates.md
