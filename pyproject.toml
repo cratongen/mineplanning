@@ -34,7 +34,9 @@ dynamic = ["version"]
 plot = ["matplotlib>=3.8"]
 
 [project.urls]
+Homepage = "https://cratongen.github.io/mineplanning/"
 Repository = "https://github.com/cratongen/mineplanning"
+Documentation = "https://cratongen.github.io/mineplanning/"
 
 [dependency-groups]
 dev = [

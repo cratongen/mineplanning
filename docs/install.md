@@ -1,8 +1,15 @@
 # Install
 
-mineplanning is not on PyPI yet and has no wheels or conda package. You build it from a clone of the
-repository. The build compiles the Rust core and installs the Python package into the project's
-`.venv`.
+Install `mineplanning` from PyPI:
+
+```sh
+pip install mineplanning           # numpy is the only runtime dependency
+pip install "mineplanning[plot]"   # adds matplotlib for figures
+```
+
+Prebuilt `cp311-abi3` wheels are published for Linux (`x86_64` and `aarch64`, manylinux and
+musllinux), macOS (Intel and Apple Silicon), and Windows (`x64`) on CPython 3.11 and newer. On
+other platforms pip builds from the source distribution, which requires a Rust 1.97+ toolchain.
 
 ## From source with mise
 
