@@ -1,24 +1,18 @@
-DesignedPit(6 benches, floor 0.0 m, 644 ramp stations, 0 validation errors)
-ramp: 644 stations, 791 m plan length
-         tonnes: shell      5,065,200  discretization       -7,167  ramp      +71,752  design      5,129,785
-     ore_tonnes: shell      1,728,000  discretization       -3,642  ramp           +0  design      1,724,358
-   waste_tonnes: shell      3,337,200  discretization       -3,525  ramp      +71,752  design      3,405,427
-contained_metal: shell      3,456,000  discretization       -7,284  ramp           +0  design      3,448,716
-          value: shell    128,109,600  discretization     -277,031  ramp     -143,503  design    127,689,065
-sub-blocked: design ore 1,737,858 t against 1,724,358 t on whole blocks
-sector   0.0 deg: overall slope 32.65 deg
-sector  90.0 deg: overall slope 32.65 deg
-sector 180.0 deg: overall slope 32.65 deg
-sector 270.0 deg: overall slope 32.65 deg
-screening: straight wall 252,000 m3, 100 m radius 269,640 m3
-design ramp slices: 26,575 m3
-5 m blocks: 6 benches of 10 m, design 5,129,785 t
-pit surface: Mesh(4148 vertices, 8292 triangles), 1,900,275 m3
-road edge stations in the mesh: 607
-under topography: 5 benches, 627,263 m3 below the ground
-DesignedDump(5 lifts, volume_m3=1208760.0, stop="setback_closes")
-DesignedDump(4 lifts, volume_m3=86091.9, stop="apex")
-draped dump surface: Mesh(66058 vertices, 131786 triangles), 86,088 m3
-road across the crest: 1 piece inside (287.3 m), 2 outside
-loop cut: 6 vertices -> [[0.0, 0.0], [40.0, 0.0], [40.0, -20.0], [100.0, -20.0]]
-smoothed edge: 25 vertices, shortest step 2.37 m
+DesignedPit(17 benches, floor 2220.0 m, 2183 ramp stations, 0 validation errors)
+ramp: 2183 stations, 2567 m plan length
+         tonnes: shell    129,697,672  discretization   +13,531,913  ramp    +9,402,681  design    152,632,266
+     ore_tonnes: shell     71,163,191  discretization    +2,545,146  ramp      +774,100  design     74,482,437
+   waste_tonnes: shell     58,534,481  discretization   +10,986,768  ramp    +8,628,581  design     78,149,830
+contained_metal: shell        252,628  discretization        +1,910  ramp        +1,261  design        255,799
+          value: shell    637,678,838  discretization   -47,716,495  ramp   -24,676,834  design    565,285,509
+sector   0.0 deg: overall slope 41.73 deg
+sector  90.0 deg: overall slope 34.44 deg
+sector 180.0 deg: overall slope 40.22 deg
+sector 270.0 deg: overall slope 46.09 deg
+screening (255 m depth): straight 6.34 Mm3, 180 m radius 6.68 Mm3
+design ramp slice volume: 3.73 Mm3
+pit surface: Mesh(149794 vertices, 299518 triangles), void volume 59.99 Mm3
+apron dump: DesignedDump(7 lifts, volume_m3=8178522.1, stop="apex"), 8.18 Mm3
+hillside-draped dump: DesignedDump(5 lifts, volume_m3=683480.1, stop="apex"), 0.68 Mm3
+haul road across crest: 1 piece inside (899.2 m), 2 outside
+digitized road cleanup: 6 -> 4 vertices, B-spline 25 vertices

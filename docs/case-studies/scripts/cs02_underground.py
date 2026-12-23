@@ -1,7 +1,8 @@
-"""Case study 2: Underground dipping gold vein from stopes to Dubins decline and shaft.
+"""Case study 2: Archean orogenic gold vein from stopes to Dubins decline and hoisting shaft.
 
-Runs the full underground mine design pipeline, asserts invariants, prints verified metrics,
-and writes 3 figures to docs/case-studies/images/.
+Runs the full underground mine design pipeline on mp.datasets.orogenic_au_vein(n_levels=6),
+asserts engineering invariants, prints verified metrics, and writes 3 figures to
+docs/case-studies/images/.
 """
 
 from __future__ import annotations
@@ -25,97 +26,50 @@ OUT.mkdir(parents=True, exist_ok=True)
 
 
 def main():
-    # 1. Dipping gold vein block model
-    dip_deg = 76.0
-    origin = np.array([-20.0, 0.0, -5.0])
-    size = np.array([1.0, 2.0, 5.0])
-    count = np.array([52, 20, 14])
-    nx, ny, nz = count
-    iz, iy, ix = np.meshgrid(np.arange(nz), np.arange(ny), np.arange(nx), indexing="ij")
-    cx = origin[0] + (ix.ravel() + 0.5) * size[0]
-    cy = origin[1] + (iy.ravel() + 0.5) * size[1]
-    cz = origin[2] + (iz.ravel() + 0.5) * size[2]
-    w = cx + cz / np.tan(np.radians(dip_deg))
-    density = np.full(cx.size, 2.85)
-    au = np.where(np.abs(w - 12.0) <= 2.5, 4.0 + 3.0 * np.sin(cy / 7.0) ** 2, 0.4)
-    domain = np.where(cz < 30.0, 1, 2).astype(np.int32)
-
-    model = {
-        "origin": origin,
-        "size": size,
-        "count": count,
-        "columns": {"density": density, "au": au, "domain": domain},
-        "units": {"density": "t/m3", "au": "g/t"},
-        "length_unit": "m",
-    }
-
-    fw = mp.StopeFramework.planar(
-        model,
-        origin=(0.0, 0.0, 0.0),
-        strike_deg=0.0,
-        dip_deg=dip_deg,
-        section_spacing_m=2.0,
-        level_interval_m=15.0,
-        cell_m=1.0,
-        u_count=20,
-        v_count=4,
-        w_count=30,
-    )
-    rules = mp.StopeRules(
-        length_m=(6.0, 12.0),
-        true_width_m=(3.0, 10.0),
-        skins_m=(0.5, 0.5, 0.3, 0.3),
-        cutoff_grade=2.5,
-        grade_attr="au",
-    )
-    econ = mp.EconomicModel(
-        [
-            mp.Destination("waste", kind="waste", mining_cost_per_t=0.0),
-            mp.Destination(
-                "mill",
-                grade_attr="au",
-                price=90.0,
-                recovery=0.92,
-                mining_cost_per_t=45.0,
-                processing_cost_per_t=25.0,
-            ),
-        ]
-    )
+    # 1. Archean shear-hosted dipping gold vein (6 levels x 20 m, 180 m strike, plunging shoots)
+    bundle = mp.datasets.orogenic_au_vein(seed=2026, n_levels=6)
+    model = bundle["model"]
+    fw = bundle["framework"]
+    rules = bundle["rules"]
+    pillars = bundle["pillars"]
+    fill = bundle["fill_pillars"]
+    econ = bundle["econ"]
+    dev_rules = bundle["dev_rules"]
+    base_costs = bundle["level_opening_costs"]
+    meta = bundle["meta"]
+    dip_deg = meta["dip_deg"]
+    z_base = meta["z_base"]
+    lvl_h = meta["level_interval_m"]
 
     pool = mp.generate_stope_candidates(fw, rules, econ, model)
-    pillars = mp.PillarRules(mode="pillar", rib_pillar_m=4.0, sill_pillar_m=5.0, substope_pillar_m=2.0)
     graph = mp.build_pillar_conflicts(fw, rules, pool, pillars)
     print(f"STEP 1: {pool}, {graph}")
 
-    # 2. Fill-mode sensitivity to fixed stope development cost
-    fill = mp.PillarRules(mode="fill", rib_pillar_m=0.0, sill_pillar_m=5.0, substope_pillar_m=2.0)
-    exact = mp.MipSettings(rel_gap=0.0, abs_gap=1e-6, time_limit_s=60.0)
-    base_costs = {0: 2.0e4, 1: 2.0e4, 2: 2.0e4, 3: 2.0e4}
+    # 2. Cemented paste-fill mode sensitivity to fixed per-stope development cost (slot raise + drawpoint)
+    exact = mp.MipSettings(rel_gap=1e-4, abs_gap=1e-6, time_limit_s=60.0)
     sens = []
-    for dev_cost in (0.0, 5.0e4, 1.0e5, 1.5e5):
+    for dev_cost in (0.0, 2.5e5, 5.0e5, 8.0e5):
         r_d = mp.StopeRules(
-            length_m=(6.0, 12.0),
-            true_width_m=(3.0, 10.0),
-            skins_m=(0.5, 0.5, 0.3, 0.3),
-            cutoff_grade=2.5,
-            grade_attr="au",
+            length_m=rules.length_m,
+            true_width_m=rules.true_width_m,
+            skins_m=rules.skins_m,
+            cutoff_grade=rules.cutoff_grade,
+            grade_attr=rules.grade_attr,
+            wall_step_cells=rules.wall_step_cells,
             stope_development_cost=dev_cost,
         )
         p_d = mp.generate_stope_candidates(fw, r_d, econ, model)
         g_d = mp.build_pillar_conflicts(fw, r_d, p_d, fill)
         s_d = mp.select_stopes(fw, r_d, p_d, g_d, econ, model, level_opening_costs=base_costs, mip=exact)
         mean_len = float((s_d.by_stope["u_end"] - s_d.by_stope["u_start"]).mean())
-        sens.append((dev_cost, len(s_d.selected_ids), mean_len, float(s_d.report.incumbent)))
+        ton_kt = float(s_d.by_stope["diluted_tonnes"].sum()) / 1e3
+        sens.append((dev_cost, len(s_d.selected_ids), mean_len, ton_kt, float(s_d.report.incumbent)))
         print(
-            f"STEP 2: dev_cost=${dev_cost:,.0f} -> {len(s_d.selected_ids)} stopes, mean_len={mean_len:.1f} m, net=${s_d.report.incumbent:,.0f}"
+            f"STEP 2: dev_cost=${dev_cost:,.0f} -> {len(s_d.selected_ids)} stopes, "
+            f"mean_len={mean_len:.1f} m, {ton_kt:.1f} kt, net=${s_d.report.incumbent / 1e6:.2f}M"
         )
 
-    # 3. Coupled stopes + Dubins decline development optimization
-    dev_rules = mp.DevelopmentRules(
-        portal_pose=(-160.0, 20.0, 80.0, 90.0),
-        stope_standoff_m=20.0,
-        footwall_drive_offset_m=8.0,
-    )
+    # 3. Coupled stopes + graded 3D Dubins decline development optimization
     sel, layout, passes = mp.optimize_stopes_with_development(
         fw, rules, pool, graph, dev_rules, econ, model, mip=exact
     )
@@ -125,7 +79,7 @@ def main():
     assert abs(mesh.volume - expect_vol) <= 1e-3 * expect_vol
     assert layout.min_stope_clearance_m >= dev_rules.stope_standoff_m - 1e-9
 
-    # Verify precedence DAG and exact mass balance
+    # Verify precedence DAG and exact block-fraction mass & metal balance
     mp.PrecedenceGraph(layout.n_segments + len(sel.selected_ids), layout.precedence_arcs)
     preds = collections.defaultdict(set)
     for succ, pred in layout.precedence_arcs.tolist():
@@ -139,8 +93,10 @@ def main():
         kinds = {(int(seg["kind"][i]), int(seg["level"][i])) for i in seen}
         assert {(0, c.level), (1, c.level), (2, c.level)} <= kinds
 
-    cell = float(np.prod(size))
-    phi = np.zeros(cx.size)
+    cell = float(np.prod(model["size"]))
+    density = model["columns"]["density"]
+    au = model["columns"]["au"]
+    phi = np.zeros(density.size)
     for c in sel.selected:
         nodes, _, dil = mp.stope_block_fractions(fw, rules, c)
         phi[nodes] += dil
@@ -152,123 +108,106 @@ def main():
     print("STEP 3: Coupled development passes:")
     for i, p in enumerate(passes):
         print(
-            f"  pass {i}: {len(p.selected_ids)} stopes, stope_val=${p.stope_value:,.0f}, opening=${p.opening_cost:,.0f}, net=${p.net_value:,.0f}"
+            f"  pass {i}: {len(p.selected_ids)} stopes, stope_val=${p.stope_value / 1e6:.2f}M, "
+            f"opening=${p.opening_cost / 1e6:.2f}M, net=${p.net_value / 1e6:.2f}M"
         )
     print(
         f"  Final layout: {layout.n_segments} headings, {seg['length_m'].sum():.1f} m, "
         f"volume={mesh.volume:,.0f} m3, clearance={layout.min_stope_clearance_m:.2f} m, "
-        f"reserves={tonnes:,.1f} t @ {metal / tonnes:.2f} g/t Au"
+        f"reserves={tonnes / 1e3:.1f} kt @ {metal / tonnes:.2f} g/t Au ({metal / 31.1035 / 1e3:.1f} koz)"
     )
 
-    # 4. Mine-scale hoisting shaft, orepass, and NPV access junction
-    levels = np.arange(300.0, -301.0, -100.0)
-    upper = levels >= -100.0
-    access_xy = np.vstack(
-        [
-            np.column_stack([0.9 * (300.0 - levels), np.zeros(7)]),
-            np.column_stack([0.6 * (300.0 - levels[upper]), 120.0 + 0.3 * (300.0 - levels[upper])]),
-        ]
-    )
-    access_rl = np.concatenate([levels, levels[upper]])
-    ore_t = np.array([0.4, 0.8, 1.6, 2.2, 2.0, 1.4, 0.6, 0.2, 0.5, 0.9, 0.7, 0.3]) * 3e6
+    # 4. Mine-scale deep hoisting shaft, orepass, and twin-drawpoint NPV access junction
+    sh = bundle["shaft_scenario"]
     loc = mp.locate_shaft_and_orepass(
-        access_xy,
-        access_rl,
-        ore_t,
-        decline=[0] * 7 + [1] * 5,
-        decline_gradient=[1 / 7, 1 / 6],
-        standoff_line=((900.0, -200.0), (950.0, 600.0)),
-        surface_rl=1000.0,
-        shaft_sump_m=120.0,
-        shaft_cost_per_m=25000.0,
-        orepass_cost_per_m=1210.0,
-        orepass_fixed_cost=1.0e6,
-        drive_cost_per_m=3265.0,
-        drive_haul_cost_per_tkm=0.75,
-        decline_up_cost_per_tkm=0.75,
-        decline_down_cost_per_tkm=0.85,
+        sh["access_xy"],
+        sh["access_rl"],
+        sh["ore_tonnes"],
+        **{k: v for k, v in sh.items() if k not in ("access_xy", "access_rl", "ore_tonnes")},
     )
-    breakout, dp1, dp2 = (0.0, 0.0, 0.0), (900.0, 500.0, 0.0), (1000.0, -300.0, 0.0)
+    breakout, dp1, dp2 = (0.0, 0.0, -500.0), (850.0, 460.0, -500.0), (960.0, -280.0, -500.0)
     j = mp.npv_access_junction(
         breakout,
         dp1,
         dp2,
-        value_1=60e6,
-        value_2=40e6,
-        cost_per_m=6000.0,
-        advance_m_per_year=1560.0,
+        value_1=95e6,
+        value_2=65e6,
+        cost_per_m=6200.0,
+        advance_m_per_year=1650.0,
         discount_rate=0.10,
     )
     print(
         f"STEP 4: haul={loc.haul_level_rl:.0f} RL, tips={loc.tipping_levels_rl}, "
-        f"orepass={np.round(loc.orepass_xy, 1).tolist()}, shaft={np.round(loc.shaft_xy, 1).tolist()}, total=${loc.total_cost / 1e6:.2f}M"
+        f"orepass={np.round(loc.orepass_xy, 1).tolist()}, shaft={np.round(loc.shaft_xy, 1).tolist()}, "
+        f"total=${loc.total_cost / 1e6:.2f}M (reserve={sh['ore_tonnes'].sum() / 1e6:.1f} Mt)"
     )
     print(
         f"  NPV junction: {j.case} at {np.round(j.junction, 1).tolist()}, "
         f"links={np.round(j.link_lengths_m, 1).tolist()} m, NPV=${j.npv / 1e6:.2f}M"
     )
 
-    # --- Figure 1: Coupled stope long-section + fill-mode development cost sensitivity ---
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 3.8))
+    # --- Figure 1: Coupled stope long-section over plunging shoots + fill-mode dev-cost sensitivity ---
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 4.1))
     st = sel.by_stope
     grades = st["diluted_grade"]
     cmap = plt.get_cmap("cividis")
-    norm = plt.Normalize(vmin=3.5, vmax=5.5)
+    norm = plt.Normalize(vmin=2.8, vmax=max(9.0, float(grades.max()) + 0.5))
     for row in range(len(st)):
         u0, u1 = float(st["u_start"][row]), float(st["u_end"][row])
-        z0 = float(st["level"][row]) * 15.0
+        z_lvl = z_base + float(st["level"][row]) * lvl_h
         rect = patches.Rectangle(
-            (u0, z0), u1 - u0, 15.0, facecolor=cmap(norm(float(grades[row]))), edgecolor=INK, lw=1.4
+            (u0, z_lvl), u1 - u0, lvl_h, facecolor=cmap(norm(float(grades[row]))), edgecolor=INK, lw=1.2
         )
         ax1.add_patch(rect)
-        ax1.text(
-            0.5 * (u0 + u1),
-            z0 + 7.5,
-            f"{grades[row]:.1f} g/t\n{st['diluted_tonnes'][row] / 1e3:.1f} kt",
-            ha="center",
-            va="center",
-            color="white",
-            fontsize=7.5,
-            fontweight="bold",
-        )
-    for lv_i in range(5):
-        ax1.axhline(lv_i * 15.0, color=GRAY, lw=0.7, ls=":")
-    ax1.set_xlim(0, 40)
-    ax1.set_ylim(-2, 62)
-    ax1.set_title("Selected stopes after development feedback (u vs Z)")
+        if u1 - u0 >= 14.0:
+            ax1.text(
+                0.5 * (u0 + u1),
+                z_lvl + 0.5 * lvl_h,
+                f"{grades[row]:.1f}\n{st['diluted_tonnes'][row] / 1e3:.0f}kt",
+                ha="center",
+                va="center",
+                color="white" if grades[row] < 7.2 else INK,
+                fontsize=6.5,
+                fontweight="bold",
+            )
+    for lv_i in range(meta["n_levels"] + 1):
+        ax1.axhline(z_base + lv_i * lvl_h, color=GRAY, lw=0.7, ls=":")
+    ax1.set_xlim(0.0, meta["strike_length_m"])
+    ax1.set_ylim(z_base - 4.0, z_base + meta["n_levels"] * lvl_h + 4.0)
+    ax1.set_title("Selected stopes along plunging shoots (u vs RL)")
     ax1.set_xlabel("Strike u (m)")
-    ax1.set_ylabel("Elevation Z (m)")
+    ax1.set_ylabel("Elevation (m RL)")
     sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
     sm.set_array([])
     fig.colorbar(sm, ax=ax1, label="Diluted Au (g/t)")
 
     xs = [s[0] / 1e3 for s in sens]
-    ys = [s[3] / 1e6 for s in sens]
+    ys = [s[4] / 1e6 for s in sens]
     ax2.plot(xs, ys, color=ACCENT, marker="o", lw=2.2, label="Net value (M$)")
-    for x_d, cnt, ml, y_v in sens:
+    for x_d, cnt, ml, _, y_v in sens:
         ax2.annotate(
-            f"{cnt} stopes\n({ml:.0f} m)",
+            f"{cnt} stopes\n({ml:.1f} m)",
             (x_d / 1e3, y_v / 1e6),
-            xytext=(4, 6),
+            xytext=(5, 6),
             textcoords="offset points",
-            fontsize=7.8,
+            fontsize=7.6,
         )
-    ax2.set_xlim(-8.0, 172.0)
-    ax2.set_ylim(5.35, 6.95)
-    ax2.set_title("Fill-mode stope sizing vs fixed development cost")
-    ax2.set_xlabel("Fixed cost per stope (k$)")
+    ax2.set_xlim(-40.0, 920.0)
+    ax2.set_ylim(min(ys) - 8.0, max(ys) + 12.0)
+    ax2.set_title("Paste-fill stope sizing vs fixed development cost")
+    ax2.set_xlabel("Fixed development cost per stope (k$)")
     ax2.set_ylabel("Optimal net value (M$)")
     fig.tight_layout()
     save(fig, "cs02_stopes_and_cost_sensitivity", out_dir=OUT)
 
-    # --- Figure 2: Plan and elevation of converged Dubins decline ---
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 4.0))
+    # --- Figure 2: Plan and elevation of converged 3D Dubins decline ---
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 4.1))
     pl = layout.to_polylines().__minetypes__()
     pl_c, pl_o = pl["coords"], pl["part_offsets"]
     kind_style = {
-        0: (ACCENT, 2.2, "Decline"),
+        0: (ACCENT, 2.2, "Decline (1:7)"),
         1: (HIGHLIGHT, 1.8, "Level access"),
-        2: (TEAL, 2.0, "Ore drive"),
+        2: (TEAL, 2.0, "Footwall ore drive"),
     }
     seen_k: set[int] = set()
     for i in range(layout.n_segments):
@@ -278,33 +217,43 @@ def main():
         ax1.plot(pts[:, 0], pts[:, 1], color=col, lw=lw, label=lbl if k not in seen_k else None)
         ax2.plot(pts[:, 0], pts[:, 2], color=col, lw=lw, label=lbl if k not in seen_k else None)
         seen_k.add(k)
-    ax1.scatter([-160.0], [20.0], color=INK, marker="^", s=70, zorder=6, label="Portal")
-    ax2.scatter([-160.0], [80.0], color=INK, marker="^", s=70, zorder=6, label="Portal")
+    px, py, pz, _ = dev_rules.portal_pose
+    ax1.scatter([px], [py], color=INK, marker="^", s=70, zorder=6, label="Decline breakout")
+    ax2.scatter([px], [pz], color=INK, marker="^", s=70, zorder=6, label="Decline breakout")
     cot = 1.0 / math.tan(math.radians(dip_deg))
-    sx = [float(c.walls.mean()) - (c.level + 0.5) * 15.0 * cot for c in sel.selected]
-    sy = [0.5 * (c.u_start_idx + c.u_end_idx) * 2.0 for c in sel.selected]
-    sz = [(c.level + 0.5) * 15.0 for c in sel.selected]
-    ax1.scatter(sx, sy, color=AMBER, edgecolor=INK, s=55, zorder=5, label="Stopes")
-    ax2.scatter(sx, sz, color=AMBER, edgecolor=INK, s=55, zorder=5, label="Stopes")
+    sx = [float(c.walls.mean()) - (c.level + 0.5) * lvl_h * cot for c in sel.selected]
+    sy = [0.5 * (c.u_start_idx + c.u_end_idx) * 5.0 for c in sel.selected]
+    sz = [z_base + (c.level + 0.5) * lvl_h for c in sel.selected]
+    ax1.scatter(sx, sy, color=AMBER, edgecolor=INK, s=48, zorder=5, label="Selected stopes")
+    ax2.scatter(sx, sz, color=AMBER, edgecolor=INK, s=48, zorder=5, label="Selected stopes")
     ax1.set_aspect("equal", adjustable="datalim")
-    ax1.set_title("Converged decline and accesses in plan (X-Y)")
-    ax1.set_xlabel("X across vein (m)")
+    ax1.set_title("Converged 3D Dubins decline and accesses (plan)")
+    ax1.set_xlabel("X across shear (m)")
     ax1.set_ylabel("Y along strike (m)")
-    ax1.legend(loc="lower left", fontsize=7.8)
-    ax2.set_title("Decline elevation profile (X-Z)")
-    ax2.set_xlabel("X across vein (m)")
-    ax2.set_ylabel("Elevation Z (m)")
-    ax2.legend(loc="upper right", fontsize=7.8)
+    ax1.legend(loc="lower left", fontsize=7.6)
+    ax2.set_title("Development elevation profile (X vs RL)")
+    ax2.set_xlabel("X across shear (m)")
+    ax2.set_ylabel("Elevation (m RL)")
+    ax2.legend(loc="lower left", fontsize=7.6)
     fig.tight_layout()
     save(fig, "cs02_decline_and_infrastructure", out_dir=OUT)
 
-    # --- Figure 3: Shaft/orepass plan + NPV junction surface ---
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 3.8))
+    # --- Figure 3: Deep hoisting shaft/orepass plan + NPV junction surface ---
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 3.9))
+    access_xy = sh["access_xy"]
+    ore_t = sh["ore_tonnes"]
+    d0 = np.asarray(sh["decline"]) == 0
+    d1 = ~d0
     ax1.scatter(
-        access_xy[:7, 0], access_xy[:7, 1], s=ore_t[:7] / 4e4, color=ACCENT, alpha=0.8, label="Decline 0"
+        access_xy[d0, 0],
+        access_xy[d0, 1],
+        s=ore_t[d0] / 3.5e4,
+        color=ACCENT,
+        alpha=0.8,
+        label="North decline",
     )
     ax1.scatter(
-        access_xy[7:, 0], access_xy[7:, 1], s=ore_t[7:] / 4e4, color=TEAL, alpha=0.8, label="Decline 1"
+        access_xy[d1, 0], access_xy[d1, 1], s=ore_t[d1] / 3.5e4, color=TEAL, alpha=0.8, label="South decline"
     )
     for k_pt in range(len(access_xy)):
         ax1.plot(
@@ -321,7 +270,8 @@ def main():
         lw=2.2,
         label="Haulage drive",
     )
-    ax1.plot([900.0, 950.0], [-200.0, 600.0], color=INK, lw=1.2, ls="--", label="Standoff")
+    s0, s1 = sh["standoff_line"]
+    ax1.plot([s0[0], s1[0]], [s0[1], s1[1]], color=INK, lw=1.2, ls="--", label="Shaft standoff")
     ax1.scatter(
         [loc.orepass_xy[0]],
         [loc.orepass_xy[1]],
@@ -340,21 +290,21 @@ def main():
         s=100,
         marker="D",
         zorder=6,
-        label="Shaft",
+        label="Hoisting shaft",
     )
-    ax1.set_title("Mine-scale hoisting shaft and orepass")
+    ax1.set_title("Deep mine hoisting shaft and orepass (-300 to -900 RL)")
     ax1.set_xlabel("Easting (m)")
     ax1.set_ylabel("Northing (m)")
     ax1.legend(loc="upper left", fontsize=7.5)
 
-    gx, gy = np.meshgrid(np.linspace(0.0, 1000.0, 101), np.linspace(-300.0, 500.0, 81))
+    gx, gy = np.meshgrid(np.linspace(0.0, 960.0, 97), np.linspace(-280.0, 460.0, 75))
     grid = np.column_stack([gx.ravel(), gy.ravel()])
-    r_d, vc = 1.10, 6000.0 * 1560.0 / math.log(1.10)
+    r_d, vc = 1.10, 6200.0 * 1650.0 / math.log(1.10)
     l0, l1, l2 = (np.linalg.norm(grid - np.array(p[:2]), axis=1) for p in (breakout, dp1, dp2))
     npv_v = (
-        (60e6 + vc) * r_d ** (-(l0 + l1) / 1560.0)
-        + (40e6 + vc) * r_d ** (-(l0 + l2) / 1560.0)
-        - vc * (r_d ** (-l0 / 1560.0) + 1.0)
+        (95e6 + vc) * r_d ** (-(l0 + l1) / 1650.0)
+        + (65e6 + vc) * r_d ** (-(l0 + l2) / 1650.0)
+        - vc * (r_d ** (-l0 / 1650.0) + 1.0)
     ) / 1e6
     cs = ax2.contourf(gx, gy, npv_v.reshape(gx.shape), levels=15, cmap="cividis")
     ax2.plot(
@@ -371,11 +321,11 @@ def main():
         zorder=7,
         label="Optimal junction",
     )
-    ax2.set_title("NPV-optimal twin-drawpoint junction (M$)")
+    ax2.set_title("NPV-optimal twin-drawpoint junction at -500 RL (M$)")
     ax2.set_xlabel("X (m)")
     ax2.set_ylabel("Y (m)")
     ax2.legend(
-        loc="upper left", fontsize=8, frameon=True, facecolor="white", framealpha=0.9, edgecolor="none"
+        loc="upper left", fontsize=7.8, frameon=True, facecolor="white", framealpha=0.9, edgecolor="none"
     )
     fig.colorbar(cs, ax=ax2, label="NPV (M$)")
     fig.tight_layout()

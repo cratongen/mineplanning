@@ -1,9 +1,10 @@
-domain 2 inter-ramp angle at   0.0 deg: 38.06
-domain 2 inter-ramp angle at  90.0 deg: 42.02
-domain 2 inter-ramp angle at 180.0 deg: 45.98
-PrecedenceGraph(24000 nodes, 564663 arcs)
-mill marginal cut-off: 0.199 % Cu
-mill break-even cut-off: 0.234 % Cu
-ore blocks: 22771 of 24000, value of all ore: 1,302,966,131
-blocks in the closure of the ore: 23909, value 1,295,142,381
-ore blocks with grade-dependent recovery: 22107, value 1,339,799,230
+domain 3 (east shear) inter-ramp angle at   0.0 deg: 40.64
+domain 3 (east shear) inter-ramp angle at  90.0 deg: 42.65
+domain 3 (east shear) inter-ramp angle at 180.0 deg: 44.66
+PrecedenceGraph(26460 nodes, 489374 arcs)
+leach marginal cut-off: 0.109 % Cu
+mill  marginal cut-off: 0.204 % Cu
+mill  break-even cut-off: 0.241 % Cu
+ore blocks: 7167 of 21180 rock blocks, ore value: $800.29M
+blocks in the closure of the ore: 16701, value $570.66M
+ore blocks with Cu+Au smelter return: 4584, value $1,046.56M

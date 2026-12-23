@@ -29,33 +29,33 @@ Every block $b$ has a scalar weight $v_b$ (positive for high-margin ore, negativ
 
 ## Reading nested shells and pit-by-pit curves
 
-Running `solve_nested_shells` across 13 revenue factors from `0.35` to `1.25` on the two-domain copper model from Chapter 1 produces a strictly nested family of pits:
+Running `solve_nested_shells` across 15 revenue factors from `0.35` to `1.25` on the Cordillera Cu-Au porphyry from Chapter 1 produces a strictly nested family of pits:
 
 ```python
-rfs = np.linspace(0.35, 1.25, 13)
+rfs = np.linspace(0.35, 1.25, 15)
 shells = mp.solve_nested_shells(model, graph, econ, revenue_factors=rfs, warm_start=True)
 upit = mp.solve_ultimate_pit(model, graph, econ, revenue_factor=1.0)
 val_rf1 = mp.evaluate_economics(model, econ, revenue_factor=1.0)
 print(
-    f"upit blocks={int(upit.mask.sum())}, ore={upit.ore_tonnes:,.0f} t, "
-    f"waste={upit.waste_tonnes:,.0f} t, SR={upit.strip_ratio:.2f}, val=${upit.total_value:,.0f}"
+    f"upit blocks={int(upit.mask.sum())}, ore={upit.ore_tonnes / 1e6:.2f} Mt, "
+    f"waste={upit.waste_tonnes / 1e6:.2f} Mt, SR={upit.strip_ratio:.2f}, val=${upit.total_value / 1e6:.2f}M"
 )
-print(f"RF=0.50 blocks={int(shells.shells[2].mask.sum())}, val@RF1=${val_rf1.value[shells.shells[2].mask].sum()/1e6:.2f}M")
-print(f"RF=1.25 blocks={int(shells.shells[-1].mask.sum())}, val@RF1=${val_rf1.value[shells.shells[-1].mask].sum()/1e6:.2f}M")
+print(f"RF={rfs[2]:.2f} blocks={int(shells.shells[2].mask.sum())}, val@RF1=${val_rf1.value[shells.shells[2].mask].sum()/1e6:.2f}M")
+print(f"RF={rfs[-1]:.2f} blocks={int(shells.shells[-1].mask.sum())}, val@RF1=${val_rf1.value[shells.shells[-1].mask].sum()/1e6:.2f}M")
 ```
 
 ```text
-upit blocks=2880, ore=6,469,200 t, waste=1,306,800 t, SR=0.20, val=$41,223,103
-RF=0.50 blocks=810, val@RF1=$27.93M
-RF=1.25 blocks=3492, val@RF1=$40.44M
+upit blocks=9175, ore=43.84 Mt, waste=34.82 Mt, SR=0.79, val=$686.41M
+RF=0.48 blocks=5120, val@RF1=$575.58M
+RF=1.25 blocks=10857, val@RF1=$678.16M
 ```
 
 ![Nested shells section and pit-by-pit curve](images/l02_shells_and_pit_by_pit.png)
 
 Look closely at the two panels:
 
-1. On the left, the west wall (`x < 120 m`, Domain 1) stands noticeably steeper than the east wall (`x >= 120 m`, Domain 2), directly reflecting the two geotechnical domains in `SlopeSectorTable`.
-2. On the right, evaluating every shell at **base prices (`RF = 1.0`)** reveals the classic pit-by-pit plateau: the small `RF = 0.50` core already captures `$27.93M` (68% of ultimate value) with minimal stripping, value peaks at `RF = 1.00` (`$41.22M`), and pushing out to `RF = 1.25` adds lower-grade rock that reduces base-case value to `$40.44M`.
+1. On the left, the pit walls reflect the three geotechnical domains beneath the 3D terrain: flatter through the weathered cap and east shear zone, steeper in the competent west volcaniclastics.
+2. On the right, evaluating every shell at **base prices (`RF = 1.0`)** reveals the classic pit-by-pit plateau: the small `RF = 0.48` starter core already captures `$575.58M` (`83.9%` of ultimate value), value peaks at `RF = 1.00` (`$686.41M`, `SR = 0.79`), and pushing out to `RF = 1.25` strips extra low-grade rock that lowers base-case value to `$678.16M`.
 
 !!! pitfall "Pitfall"
     Do not confuse a shell's value at its own scaled revenue factor `s.total_value` with its value at base-case prices `val_rf1.value[s.mask].sum()`. Only the base-case value peaks at `RF = 1.00`; scaled value rises forever as price increases.

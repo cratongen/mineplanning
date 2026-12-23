@@ -1,44 +1,26 @@
-ConflictGraph(264 candidates, 13608 edges, 85 cliques, 1 components)
-6 stopes, optimal, incumbent 3074702.7, bound 3074702.7
-1 components; levels opened: [1, 3]
-level [1, 3]
-diluted_tonnes [9679.44, 9946.2]
-diluted_grade [4.21, 4.12]
-value [1569897.92, 1566720.96]
-balance holds: 19625.6 t, 81710.4 g
-6 solids, 992 triangles
-sub-blocked: 1360 contact cells halved, diluted metal 81693.3 g against 81710.4 g
-lambda_ev=1.0: 6 stopes, E=3100467.4, CVaR=2669483.2
-lambda_ev=0.0: 6 stopes, E=3064053.7, CVaR=2819696.3
-frontier (CVaR, E): [(2669483.2, 3100467.4), (2772634.8, 3082666.9), (2792905.5, 3064536.6), (2819641.1, 3064083.7), (2819696.3, 3064053.7)]
-benders, lambda_ev=0.0: 6 stopes, CVaR=2819696.3, optimal
-union pool: 534 viable shapes from [264, 218, 264] (E-type, P10, P90)
-union pool, lambda_ev=0.0: 6 stopes, E=3070393.2, CVaR=2838150.9
+ConflictGraph(470 candidates, 15056 edges, 120 cliques, 1 components)
+18 stopes, optimal, incumbent $107.16M, bound $107.16M
+1 components; levels opened: [0, 2, 4]
+level [0, 2, 4]
+diluted_tonnes [99579.14, 98957.49, 81959.78]
+diluted_grade [6.02, 5.57, 5.82]
+value [40544616.74, 36577167.75, 32000621.13]
+balance holds: 280.5 kt, 52.37 koz Au
+18 solids, 3168 triangles
+sub-blocked: 1557 contact cells halved, exact reserve agreement verified
+lambda_ev=1.0: 18 stopes, E=$109.12M, CVaR=$97.67M
+lambda_ev=0.0: 19 stopes, E=$107.80M, CVaR=$98.83M
+frontier (CVaR M$, E M$): [(97.67, 109.12), (97.75, 109.1), (97.97, 109.02), (98.26, 108.8), (98.34, 108.5), (98.51, 108.37), (98.69, 108.28), (98.72, 108.11), (98.83, 107.8)]
+benders, lambda_ev=0.0: 19 stopes, CVaR=$98.83M, optimal
+union pool: 1165 viable shapes from [470, 441, 482] (E-type, P10, P90)
+union pool, lambda_ev=0.0: 19 stopes, E=$108.32M, CVaR=$99.50M
 C7: LP bound 3.50, root bound after cuts 3.00, optimal
-development cost 0: 10 stopes, mean length 8.0 m, 24598.7 t, net value 3865923.1
-development cost 50,000: 8 stopes, mean length 10.0 m, 24598.7 t, net value 3465923.1
-development cost 150,000: 6 stopes, mean length 12.0 m, 22201.1 t, net value 2705013.4
-always_mill: 5 stopes, E=267821.2, CVaR=192373.7, mean mill feed 11538.7 t, mean waste 0.0 t in 0 of 20 realisations
-cutoff_waste: 5 stopes, E=257941.4, CVaR=189038.0, mean mill feed 10739.9 t, mean waste 798.8 t in 12 of 20 realisations
-best_destination: 5 stopes, E=263251.1, CVaR=192527.0, mean mill feed 11339.0 t, mean waste 199.7 t in 3 of 20 realisations
-sill pillar 5 m: StopeDesignPool(3 parts, 648 candidates, 13 designs, 42300 edges), 10448 between two frameworks
-  designs [0, 3, 11, 21]: 9 stopes, optimal, incumbent 4606654.1, bound 4606654.1, gap 0.0e+00
-  design 0 (parent -1): cost 20,000, 3 stopes, value 1566506.9
-  design 3 (parent -1): cost 20,000, 3 stopes, value 1566721.0
-  design 11 (parent -1): cost 12,000, 0 stopes, value 0.0
-  design 21 (parent 11): cost 8,000, 3 stopes, value 1568257.0
-sill pillar 8 m: StopeDesignPool(3 parts, 648 candidates, 13 designs, 68380 edges), 34576 between two frameworks
-  designs [1, 3]: 6 stopes, optimal, incumbent 3074702.7, bound 3074702.7, gap 0.0e+00
-  design 1 (parent -1): cost 20,000, 3 stopes, value 1569897.9
-  design 3 (parent -1): cost 20,000, 3 stopes, value 1566721.0
-levels at z = 0 alone: incumbent 3074702.7; the design alternatives add 1531951.4
-RealisationStopes(20 realisations, 2549 blocks in at least one layout): 242 blocks in at least 18 of the 20 layouts
-  levels opened: [0, 2] in 6 layouts, [1, 3] in 14 layouts
-  level 0: diluted tonnes P10 0.0, P50 0.0, P90 8524.3, mean 2575.1
-  level 1: diluted tonnes P10 0.0, P50 8791.0, P90 9234.8, mean 6273.5
-  level 2: diluted tonnes P10 0.0, P50 0.0, P90 8613.2, mean 2575.1
-  level 3: diluted tonnes P10 0.0, P50 8880.0, P90 9146.7, mean 6313.5
-risk-averse layout over 20 realisations: value P10 2839669.5, P50 2973818.4, P90 3461958.6
-  level 0: 3 stopes, diluted grade P10 3.93, P90 4.62, value P10 1330493.6, P90 1679257.7
-  level 2: 3 stopes, diluted grade P10 4.53, P90 5.41, value P10 1354520.7, P90 1726752.7
-single-realisation layouts, mean value over the ensemble: 2779410.7 to 3058520.0; expected-value layout 3100467.4
+dev cost $0k: 28 stopes, mean length 18.2 m, 333.9 kt, net $123.17M
+dev cost $250k: 21 stopes, mean length 24.0 m, 332.4 kt, net $117.85M
+dev cost $600k: 20 stopes, mean length 25.0 m, 329.7 kt, net $110.76M
+always_mill     : 18 stopes, E=$23.58M, CVaR=$20.62M, mean waste=0.0 kt
+cutoff_waste    : 18 stopes, E=$23.47M, CVaR=$20.53M, mean waste=1.6 kt
+best_destination: 18 stopes, E=$23.58M, CVaR=$20.62M, mean waste=0.0 kt
+joint level-elevation alternatives: designs [0, 3, 4, 11], 19 stopes, incumbent $113.64M (base $107.16M)
+RealisationStopes(20 realisations, 4550 blocks in at least one layout): 2356 blocks in >= 90% of layouts
+single-realisation layouts mean value: $103.75M to $107.76M

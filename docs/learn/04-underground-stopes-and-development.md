@@ -42,35 +42,36 @@ Reaching opened levels requires a spiral decline that obeys a minimum turn radiu
 
 ## Worked example: coupled stopes and decline
 
-On a 76-degree dipping gold vein (`264` viable candidates, `13,608` pillar conflict edges), coupling stope selection with a portal-to-level Dubins decline turns an initial negative net value into a profitable layout in two passes:
+On the six-level Archean orogenic gold vein (`mp.datasets.orogenic_au_vein(n_levels=6)`, `74 deg` dip, `180 m` strike, `545` viable candidates, `17,823` pillar conflict edges), coupling stope selection with a graded 3D Dubins decline lays out `2.33 km` of underground development and verifies exact clearance and capital payback:
 
 ```python
-pool = mp.generate_stope_candidates(fw, rules, econ, model)
-graph = mp.build_pillar_conflicts(
-    fw, rules, pool, mp.PillarRules(mode="pillar", rib_pillar_m=4.0, sill_pillar_m=5.0)
-)
-dev = mp.DevelopmentRules(
-    portal_pose=(-160.0, 20.0, 80.0, 90.0),
-    stope_standoff_m=20.0,
-    footwall_drive_offset_m=8.0,
-)
+bundle = mp.datasets.orogenic_au_vein(seed=2026, n_levels=6)
+pool = mp.generate_stope_candidates(bundle["framework"], bundle["rules"], bundle["econ"], bundle["model"])
+graph = mp.build_pillar_conflicts(bundle["framework"], bundle["rules"], pool, bundle["pillars"])
 sel, layout, passes = mp.optimize_stopes_with_development(
-    fw, rules, pool, graph, dev, econ, model, mip=mp.MipSettings(rel_gap=0.0, abs_gap=1e-6)
+    bundle["framework"],
+    bundle["rules"],
+    pool,
+    graph,
+    bundle["dev_rules"],
+    bundle["econ"],
+    bundle["model"],
+    mip=mp.MipSettings(rel_gap=1e-4, abs_gap=1e-6),
 )
 print(f"pool={pool}, graph={graph}")
 print(f"selected={len(sel.selected_ids)} stopes, development={layout.n_segments} headings, {layout.segments['length_m'].sum():.1f} m")
-print(f"pass 0 net=${passes[0].net_value:,.0f} -> pass 1 net=${passes[-1].net_value:,.0f}")
+print(f"pass 0 net=${passes[0].net_value / 1e6:.2f}M -> final net=${passes[-1].net_value / 1e6:.2f}M")
 ```
 
 ```text
-pool=StopeCandidatePool(264 candidates, 264 viable), graph=ConflictGraph(264 candidates, 13608 edges, 85 cliques, 1 components)
-selected=6 stopes, development=10 headings, 921.7 m
-pass 0 net=$-438,350 -> pass 1 net=$381,538
+pool=StopeCandidatePool(594 candidates, 545 viable), graph=ConflictGraph(545 candidates, 17823 edges, 144 cliques, 1 components)
+selected=18 stopes, development=30 headings, 2325.2 m
+pass 0 net=$103.30M -> final net=$102.97M
 ```
 
 ![Selected stopes and graded Dubins decline](images/l04_stopes_and_decline.png)
 
-Why did pass 0 lose `$438k` while pass 1 earned `+$382k`? Without level development costs, pass 0 opened deeper levels `[0, 2]`, requiring a much longer decline. Once pass 1 saw the true decline and access cost per level, the MIP shifted upward to levels `[1, 3]`, saving over `$800k` of development while keeping 6 high-grade stopes.
+The converged development design builds `30` headings (`2,325.2 m` of 1:7 decline legs, level accesses, and footwall ore drives at `29.01 m` minimum stope clearance), charging `$10.71M` of capital development directly against `$114.01M` of stope margin to leave `$103.30M` net value across `276.1 kt @ 6.13 g/t Au`.
 
 !!! key "Key idea"
     Never optimize underground stopes in isolation from access development. Even a tiny change in which levels open can swing total capital by hundreds of metres of decline.

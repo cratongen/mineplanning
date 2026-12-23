@@ -162,4 +162,5 @@ nav:
       - Pit and dump design: api/design.md
       - Slope checks: api/slope.md
       - Solvers: api/solvers.md
+      - Datasets: api/datasets.md
       - Protocol objects and errors: api/protocol-and-errors.md

@@ -1,22 +1,23 @@
-"""Value a synthetic block model and build its slope precedence.
+"""Value the Cordillera Cu-Au porphyry block model and build anisotropic slope precedence.
 
-The model is a 40 x 40 x 15 grid of 10 m blocks with a lognormal copper grade.
-Two geotechnical domains split it east and west, and the east domain is flatter
-on its north wall. The last part reads revenue and cost per tonne from block attributes.
+The deposit from ``mp.datasets.porphyry_cu_au(scale="compact")`` is a 42 x 42 x 15 grid
+of 15 m blocks beneath 3D valley-and-ridge terrain with leached cap, supergene blanket,
+and hypogene sulphide zones. Three geotechnical slope domains split the weathered cap,
+west volcaniclastics, and east fractured shear zone (whose angle varies with azimuth). The
+last part reads grade-dependent smelter return and domain mining cost from block
+attributes.
 """
 
 import mineplanning as mp
 import numpy as np
 
-nx, ny, nz = 40, 40, 15
+bundle = mp.datasets.porphyry_cu_au(seed=2026, scale="compact")
+raw = bundle["model"]
+nx, ny, nz = raw["count"]
+dx, dy, dz = raw["size"]
+x0, y0, z0 = raw["origin"]
 n = nx * ny * nz
-rng = np.random.default_rng(42)
-ix = np.tile(np.arange(nx), ny * nz)
-columns = {
-    "density": np.full(n, 2.75),
-    "cu": rng.lognormal(mean=-0.8, sigma=0.5, size=n),
-    "domain": np.where(ix < nx // 2, 1, 2).astype(np.int32),
-}
+columns = {k: v.copy() for k, v in raw["columns"].items()}
 
 
 class Blocks:
@@ -26,79 +27,47 @@ class Blocks:
     """
 
     def __minetypes__(self):
-        return {
-            "protocol": 1,
-            "kind": "block_model",
-            "layout": "regular",
-            "origin": np.array([1000.0, 2000.0, 100.0]),
-            "size": np.array([10.0, 10.0, 10.0]),
-            "count": np.array([nx, ny, nz]),
-            "rotation": np.zeros(3),
-            "columns": columns,
-            "units": {"density": "t/m3", "cu": "%"},
-            "categories": {},
-            "crs": None,
-            "length_unit": "m",
-        }
+        return {**raw, "columns": columns}
 
 
 model = Blocks()
-
-slopes = mp.SlopeSectorTable(
-    [
-        mp.SlopeSectorRow(
-            1, 0.0, face_angle_deg=65.0, bench_height_m=10.0, berm_width_m=6.0, min_berm_width_m=4.0
-        ),
-        mp.SlopeSectorRow(
-            2, 0.0, face_angle_deg=60.0, bench_height_m=10.0, berm_width_m=7.0, min_berm_width_m=4.5
-        ),
-        mp.SlopeSectorRow(
-            2, 180.0, face_angle_deg=65.0, bench_height_m=10.0, berm_width_m=5.0, min_berm_width_m=4.0
-        ),
-    ],
-    interp="cosine",
-)
+slopes = bundle["slopes"]
 for azimuth in (0.0, 90.0, 180.0):
-    print(f"domain 2 inter-ramp angle at {azimuth:5.1f} deg: {slopes.inter_ramp_angle(2, azimuth):.2f}")
+    print(
+        f"domain 3 (east shear) inter-ramp angle at {azimuth:5.1f} deg: {slopes.inter_ramp_angle(3, azimuth):.2f}"
+    )
 
-graph = mp.build_slope_precedence(model, slopes, max_bench_span=6)
+graph = mp.build_slope_precedence(model, slopes, max_bench_span=5)
 print(graph)
 
-econ = mp.EconomicModel(
-    [
-        mp.Destination("waste", kind="waste", mining_cost_per_t=2.50),
-        mp.Destination(
-            "mill",
-            grade_attr="cu",
-            price=8500.0,
-            selling_cost=500.0,
-            recovery=0.88,
-            grade_scale=0.01,
-            mining_cost_per_t=2.50,
-            processing_cost_per_t=14.00,
-        ),
-    ]
-)
-print(f"mill marginal cut-off: {econ.marginal_cutoff('mill'):.3f} % Cu")
-print(f"mill break-even cut-off: {econ.breakeven_cutoff('mill'):.3f} % Cu")
+econ = bundle["econ"]
+print(f"leach marginal cut-off: {econ.marginal_cutoff('leach'):.3f} % Cu")
+print(f"mill  marginal cut-off: {econ.marginal_cutoff('mill'):.3f} % Cu")
+print(f"mill  break-even cut-off: {econ.breakeven_cutoff('mill'):.3f} % Cu")
 
 val = mp.evaluate_economics(model, econ)
 ore = val.ore_tonnes > 0
-print(f"ore blocks: {ore.sum()} of {n}, value of all ore: {val.value[ore].sum():,.0f}")
+print(
+    f"ore blocks: {ore.sum()} of {bundle['meta']['n_rock_blocks']} rock blocks, ore value: ${val.value[ore].sum() / 1e6:,.2f}M"
+)
 
 # Mining every ore block also mines every block above it in the slope cone.
 pit = graph.closure_of(ore)
-print(f"blocks in the closure of the ore: {pit.sum()}, value {val.value[pit].sum():,.0f}")
+print(f"blocks in the closure of the ore: {pit.sum()}, value ${val.value[pit].sum() / 1e6:,.2f}M")
 
-rock = columns["density"] * 1000.0
+cell_vol = dx * dy * dz
+rock = columns["density"] * cell_vol
 assert np.isclose(val.tonnes.sum(), rock.sum(), rtol=1e-12)
 assert np.isclose(val.contained_metal.sum(), (rock * columns["cu"] * 0.01)[ore].sum(), rtol=1e-12)
 assert graph.is_closed(pit)
 
-# Recovery that rises with grade, and a mining cost per domain, as block attributes.
-recovery = np.minimum(0.92, 0.70 + 0.4 * columns["cu"])
-columns["smelter_return"] = 0.01 * columns["cu"] * recovery * (8500.0 - 500.0)
-columns["rock_cost"] = np.where(columns["domain"] == 1, 2.20, 2.90)
+# Multi-element smelter return (Cu + Au credit with grade-dependent recovery) and
+# domain-specific mining cost as block attributes.
+recovery_cu = np.minimum(0.92, 0.72 + 0.30 * columns["cu"])
+columns["smelter_return"] = (
+    0.01 * columns["cu"] * recovery_cu * (9200.0 - 650.0) + columns["au"] * 0.78 * 90.0
+)
+columns["rock_cost"] = np.where(columns["domain"] == 1, 2.40, np.where(columns["domain"] == 3, 3.05, 2.85))
 by_block = mp.EconomicModel(
     [
         mp.Destination("waste", kind="waste", cost_per_t_attr="rock_cost"),
@@ -106,7 +75,7 @@ by_block = mp.EconomicModel(
             "mill",
             grade_attr="cu",
             grade_scale=0.01,
-            processing_cost_per_t=14.00,
+            processing_cost_per_t=15.50,
             revenue_per_t_attr="smelter_return",
             cost_per_t_attr="rock_cost",
         ),
@@ -114,8 +83,11 @@ by_block = mp.EconomicModel(
 )
 val_var = mp.evaluate_economics(model, by_block)
 ore_var = val_var.ore_tonnes > 0
-print(f"ore blocks with grade-dependent recovery: {ore_var.sum()}, value {val_var.value[ore_var].sum():,.0f}")
-margin = columns["smelter_return"] - 14.00
+print(
+    f"ore blocks with Cu+Au smelter return: {ore_var.sum()}, "
+    f"value ${val_var.value[ore_var].sum() / 1e6:,.2f}M"
+)
+margin = columns["smelter_return"] - 15.50
 assert np.allclose(val_var.value, rock * (np.maximum(margin, 0.0) - columns["rock_cost"]), rtol=1e-9)
 
 try:
@@ -126,71 +98,87 @@ try:
     import matplotlib.pyplot as plt
     from common import ACCENT, GRAY, HIGHLIGHT, INK, TEAL, save
 
-    # Figure 1: E-W cross-section (iy = 20) of block Cu grade, domain boundary, economic value,
-    # and the slope-precedence closure of all ore blocks.
-    iy_mid = ny // 2
-    cu_sec = columns["cu"].reshape(nz, ny, nx)[:, iy_mid, :]
-    val_sec = val.value.reshape(nz, ny, nx)[:, iy_mid, :] / 1e3
-    pit_sec = pit.reshape(nz, ny, nx)[:, iy_mid, :]
-    x_edges = 1000.0 + np.arange(nx + 1) * 10.0
-    z_edges = 100.0 + np.arange(nz + 1) * 10.0
-    xc = 1000.0 + (np.arange(nx) + 0.5) * 10.0
-    zc = 100.0 + (np.arange(nz) + 0.5) * 10.0
+    # Figure 1: Inter-ramp slope azimuth polar diagram and Cu+Au block value vs Cu grade.
+    az = np.linspace(0.0, 360.0, 361)
+    ira_1 = [slopes.inter_ramp_angle(1, float(a)) for a in az]
+    ira_2 = [slopes.inter_ramp_angle(2, float(a)) for a in az]
+    ira_3 = [slopes.inter_ramp_angle(3, float(a)) for a in az]
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 3.9), sharey=True)
-    im1 = ax1.pcolormesh(x_edges, z_edges, cu_sec, cmap="cividis", vmin=0.0, vmax=1.6)
-    ax1.axvline(1000.0 + (nx // 2) * 10.0, color=HIGHLIGHT, lw=1.6, ls="--", label="Domain 1 | Domain 2")
-    ax1.set_title("Block Cu grade and geotechnical domains (section y = 2205 m)")
-    ax1.set_xlabel("Easting (m)")
-    ax1.set_ylabel("Elevation (m)")
+    fig = plt.figure(figsize=(10.6, 3.9))
+    ax1 = fig.add_subplot(1, 2, 1, projection="polar")
+    ax1.set_theta_zero_location("N")
+    ax1.set_theta_direction(-1)
+    ax1.plot(np.radians(az), ira_1, color=GRAY, lw=1.8, ls=":", label="Dom 1: weathered cap")
+    ax1.plot(np.radians(az), ira_2, color=ACCENT, lw=2.0, label="Dom 2: west volcanics")
+    ax1.plot(np.radians(az), ira_3, color=HIGHLIGHT, lw=2.0, ls="--", label="Dom 3: east shear (anisotropic)")
+    ax1.set_rlim(30.0, 56.0)
+    ax1.set_title("Inter-ramp slope angle by azimuth (deg)", pad=14)
+    ax1.legend(loc="lower center", bbox_to_anchor=(0.5, -0.25), ncol=2, fontsize=7.6)
+
+    ax2 = fig.add_subplot(1, 2, 2)
+    rock_mask = columns["density"] > 0.0
+    cu_vals = columns["cu"][rock_mask]
+    v_fix = val.value[rock_mask] / rock[rock_mask]
+    v_var = val_var.value[rock_mask] / rock[rock_mask]
+    order = np.argsort(cu_vals)
+    step = max(1, len(order) // 600)
+    ax2.scatter(
+        cu_vals[order[::step]],
+        v_var[order[::step]],
+        s=8,
+        alpha=0.45,
+        color=TEAL,
+        label="Cu + Au smelter return",
+    )
+    ax2.plot(
+        cu_vals[order[::step]], v_fix[order[::step]], color=ACCENT, lw=2.0, label="Fixed Cu leach/mill model"
+    )
+    ax2.axhline(0.0, color=GRAY, lw=0.9, ls=":")
+    ax2.axvline(econ.breakeven_cutoff("mill"), color=HIGHLIGHT, lw=1.2, ls="--", label="Mill break-even Cu")
+    ax2.set_xlim(0.0, 1.5)
+    ax2.set_title("Block net value ($/t) vs Cu grade")
+    ax2.set_xlabel("Copper grade (% Cu)")
+    ax2.set_ylabel("Net value ($/t rock)")
+    ax2.legend(loc="upper left", fontsize=8)
+    fig.tight_layout()
+    save(fig, "slope_sectors_and_valuation")
+
+    # Figure 2: Cross-section of Cu grade and ore-closure boundary beneath 3D terrain.
+    iy_mid = ny // 2
+    w_3d = columns["weathering"].reshape(nz, ny, nx)
+    cu_sec = np.where(w_3d[:, iy_mid, :] == 0, np.nan, columns["cu"].reshape(nz, ny, nx)[:, iy_mid, :])
+    val_sec = np.where(
+        w_3d[:, iy_mid, :] == 0, np.nan, (val.value / np.maximum(rock, 1.0)).reshape(nz, ny, nx)[:, iy_mid, :]
+    )
+    clos_sec = pit.reshape(nz, ny, nx)[:, iy_mid, :].astype(float)
+    x_edges = np.arange(nx + 1) * dx
+    z_edges = z0 + np.arange(nz + 1) * dz
+    xc = (np.arange(nx) + 0.5) * dx
+    zc = z0 + (np.arange(nz) + 0.5) * dz
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.8, 3.8))
+    cmap_cu = plt.get_cmap("cividis").copy()
+    cmap_cu.set_bad("#F7F7F7")
+    im1 = ax1.pcolormesh(x_edges, z_edges, cu_sec, cmap=cmap_cu, vmin=0.0, vmax=1.2)
+    ax1.contour(xc, zc, clos_sec, levels=[0.5], colors=[HIGHLIGHT], linewidths=2.0)
+    ax1.plot([], [], color=HIGHLIGHT, lw=2.0, label="Slope closure of all ore")
+    ax1.set_title("Cordillera Cu section beneath terrain (local E)")
+    ax1.set_xlabel("Local Easting (m)")
+    ax1.set_ylabel("Elevation (m RL)")
     ax1.legend(
-        loc="lower right", fontsize=8, frameon=True, facecolor="white", framealpha=0.88, edgecolor="none"
+        loc="lower right", fontsize=8, frameon=True, facecolor="white", framealpha=0.9, edgecolor="none"
     )
     fig.colorbar(im1, ax=ax1, label="Cu (%)")
 
-    vmax = float(np.percentile(np.abs(val_sec), 98))
-    im2 = ax2.pcolormesh(x_edges, z_edges, val_sec, cmap="RdBu_r", vmin=-vmax, vmax=vmax)
-    ax2.contour(xc, zc, pit_sec.astype(float), levels=[0.5], colors=[INK], linewidths=1.8)
-    ax2.set_title("Block economic value and ore closure envelope")
-    ax2.set_xlabel("Easting (m)")
-    fig.colorbar(im2, ax=ax2, label="Block value (k$)")
+    cmap_v = plt.get_cmap("RdBu_r").copy()
+    cmap_v.set_bad("#F7F7F7")
+    im2 = ax2.pcolormesh(x_edges, z_edges, val_sec, cmap=cmap_v, vmin=-10.0, vmax=50.0)
+    ax2.contour(xc, zc, clos_sec, levels=[0.5], colors=[INK], linewidths=1.8)
+    ax2.set_title("Net block value ($/t) and closure envelope")
+    ax2.set_xlabel("Local Easting (m)")
+    ax2.set_ylabel("Elevation (m RL)")
+    fig.colorbar(im2, ax=ax2, label="Net value ($/t)")
     fig.tight_layout()
     save(fig, "value_and_closure_section")
-
-    # Figure 2: Azimuthal inter-ramp angle profile and fixed vs grade-dependent recovery margin.
-    az = np.linspace(0.0, 360.0, 181)
-    ira1 = [slopes.inter_ramp_angle(1, float(a)) for a in az]
-    ira2 = [slopes.inter_ramp_angle(2, float(a)) for a in az]
-
-    g_grid = np.linspace(0.0, 1.5, 200)
-    fixed_net = np.maximum(0.01 * g_grid * 0.88 * 8000.0 - 14.0, 0.0) - 2.50
-    var_rec = np.minimum(0.92, 0.70 + 0.4 * g_grid)
-    var_net_d1 = np.maximum(0.01 * g_grid * var_rec * 8000.0 - 14.0, 0.0) - 2.20
-    var_net_d2 = np.maximum(0.01 * g_grid * var_rec * 8000.0 - 14.0, 0.0) - 2.90
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 3.6))
-    ax1.plot(az, ira1, color=GRAY, lw=1.8, ls="--", label="Domain 1 (isotropic)")
-    ax1.plot(az, ira2, color=ACCENT, lw=2.2, label="Domain 2 (cosine interp.)")
-    ax1.set_xlim(0, 360)
-    ax1.set_xticks([0, 90, 180, 270, 360])
-    ax1.set_title("Inter-ramp angle by wall azimuth")
-    ax1.set_xlabel("Wall azimuth (deg)")
-    ax1.set_ylabel("Inter-ramp angle (deg)")
-    ax1.legend(
-        loc="lower right", fontsize=8, frameon=True, facecolor="white", framealpha=0.88, edgecolor="none"
-    )
-
-    ax2.axhline(0.0, color=GRAY, lw=0.9, ls=":")
-    ax2.axvline(econ.marginal_cutoff("mill"), color=GRAY, lw=1.0, ls="--", label="Marginal cut-off")
-    ax2.axvline(econ.breakeven_cutoff("mill"), color=INK, lw=1.0, ls="-.", label="Break-even cut-off")
-    ax2.plot(g_grid, fixed_net, color=ACCENT, lw=2.0, label="Fixed recovery (88%)")
-    ax2.plot(g_grid, var_net_d1, color=TEAL, lw=1.8, label="Grade-dep. recovery (Dom 1)")
-    ax2.plot(g_grid, var_net_d2, color=HIGHLIGHT, lw=1.8, label="Grade-dep. recovery (Dom 2)")
-    ax2.set_title("Net block value per tonne vs Cu grade")
-    ax2.set_xlabel("Copper grade (% Cu)")
-    ax2.set_ylabel("Net value ($/t)")
-    ax2.legend(loc="upper left", fontsize=7.8)
-    fig.tight_layout()
-    save(fig, "slope_sectors_and_valuation")
 except ImportError:
     pass

@@ -2,7 +2,7 @@
 
 import copyreg
 
-from mineplanning import _mineplanning
+from mineplanning import _mineplanning, datasets
 from mineplanning._access import (
     AccessJunction,
     ShaftLocation,
@@ -194,6 +194,7 @@ __all__ = [
     "clean_string",
     "clip_polyline",
     "cut_slope_sections",
+    "datasets",
     "design_dump",
     "design_pit",
     "design_underground_development",

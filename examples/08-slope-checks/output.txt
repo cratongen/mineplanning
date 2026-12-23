@@ -1,23 +1,57 @@
 ACADS 1(a): Bishop 0.985, Spencer 0.984, Morgenstern-Price 0.984 (lambda -0.530)
-sector 0: 1 sections, FoS MP 1.50, Spencer 1.51, PoF <= 0.0008, passes True
-sector 1: 1 sections, FoS MP 1.50, Spencer 1.51, PoF <= 0.0008, passes True
-sector 2: 1 sections, FoS MP 1.50, Spencer 1.51, PoF <= 0.0008, passes True
-sector 3: 1 sections, FoS MP 1.50, Spencer 1.51, PoF <= 0.0008, passes True
-4 warnings, first: section 0 (sector 1, domain 1, wall azimuth 180.0, overall): tension on the critical surface (E < 0 or N - u l < 0) in slices 0 to 5 of 50 (slice_table rows from 0); no crack is inserted. The Rankine depth z_c = (2 c' / gamma) tan(45 + phi' / 2) at the entry slice (domain 1, c' 90.00 kPa, phi' 34.00 deg, gamma 24.00 kN/m3) is 14.105 m; enter it as tension_crack_depth_m to model the crack
-worst section 0: 50 slices, 27445 kN/m sliding mass
+dry sector 0: 6 sections, FoS MP 1.38, Spencer 1.38, PoF <= 0.0015, passes True
+dry sector 1: 8 sections, FoS MP 1.41, Spencer 1.41, PoF <= 0.0015, passes True
+dry sector 2: 6 sections, FoS MP 1.25, Spencer 1.24, PoF 0.0040, passes False
+dry sector 3: 9 sections, FoS MP 1.42, Spencer 1.42, PoF <= 0.0015, passes True
+worst dry section 26: 50 slices, 60,628 kN/m sliding mass
 5 input errors in one pass:
   no strength declared for domain 3
   domain 2: unit_weight_kn_m3 must be positive and finite
   domain 2: ru must lie in [0, 1)
   domain 2: cohesion must be >= 0 and finite
   domain 2: friction angle must lie in [0, 90)
-water table, sector 1: FoS MP 1.64, 38 of 50 slices below the water
-water table, sector 0: FoS MP 1.63, 39 of 50 slices below the water
-water table, sector 3: FoS MP 1.65, 38 of 50 slices below the water
-water table, sector 2: FoS MP 1.67, 37 of 50 slices below the water
-layered slope, research=False: reliability index none (F is the same in every trial)
+phreatic sector 1: FoS MP 1.57, 32 of 50 slices saturated (max u=329 kPa)
+phreatic sector 1: FoS MP 1.56, 33 of 50 slices saturated (max u=342 kPa)
+phreatic sector 1: FoS MP 1.55, 34 of 50 slices saturated (max u=386 kPa)
+phreatic sector 1: FoS MP 1.44, 33 of 50 slices saturated (max u=436 kPa)
+phreatic sector 1: FoS MP 1.44, 7 of 50 slices saturated (max u=73 kPa)
+phreatic sector 1: FoS MP 1.40, 14 of 50 slices saturated (max u=124 kPa)
+phreatic sector 1: FoS MP 1.39, 13 of 50 slices saturated (max u=124 kPa)
+phreatic sector 1: FoS MP 1.44, 36 of 50 slices saturated (max u=493 kPa)
+phreatic sector 1: FoS MP 1.48, 17 of 50 slices saturated (max u=164 kPa)
+phreatic sector 1: FoS MP 1.37, 37 of 50 slices saturated (max u=517 kPa)
+phreatic sector 1: FoS MP 1.46, 16 of 50 slices saturated (max u=152 kPa)
+phreatic sector 0: FoS MP 1.36, 37 of 50 slices saturated (max u=518 kPa)
+phreatic sector 0: FoS MP 1.46, 21 of 50 slices saturated (max u=169 kPa)
+phreatic sector 0: FoS MP 1.39, 36 of 50 slices saturated (max u=494 kPa)
+phreatic sector 0: FoS MP 1.39, 22 of 50 slices saturated (max u=184 kPa)
+phreatic sector 0: FoS MP 1.26, 37 of 50 slices saturated (max u=498 kPa)
+phreatic sector 0: FoS MP 1.39, 16 of 50 slices saturated (max u=153 kPa)
+phreatic sector 0: FoS MP 1.19, 37 of 50 slices saturated (max u=481 kPa)
+phreatic sector 0: FoS MP 1.32, 20 of 50 slices saturated (max u=191 kPa)
+phreatic sector 0: FoS MP 1.28, 38 of 50 slices saturated (max u=539 kPa)
+phreatic sector 3: FoS MP 1.32, 28 of 50 slices saturated (max u=321 kPa)
+phreatic sector 3: FoS MP 1.37, 18 of 50 slices saturated (max u=174 kPa)
+phreatic sector 0: FoS MP 1.30, 37 of 50 slices saturated (max u=416 kPa)
+phreatic sector 3: FoS MP 1.32, 39 of 50 slices saturated (max u=501 kPa)
+phreatic sector 3: FoS MP 1.42, 39 of 50 slices saturated (max u=527 kPa)
+phreatic sector 3: FoS MP 1.38, 38 of 50 slices saturated (max u=489 kPa)
+phreatic sector 3: FoS MP 1.43, 37 of 50 slices saturated (max u=473 kPa)
+phreatic sector 3: FoS MP 1.45, 35 of 50 slices saturated (max u=386 kPa)
+phreatic sector 2: FoS MP 1.44, 35 of 50 slices saturated (max u=402 kPa)
+phreatic sector 3: FoS MP 1.40, 35 of 50 slices saturated (max u=376 kPa)
+phreatic sector 2: FoS MP 1.25, 0 of 50 slices saturated (max u=0 kPa)
+phreatic sector 2: FoS MP 1.34, 30 of 50 slices saturated (max u=280 kPa)
+phreatic sector 2: FoS MP 1.59, 33 of 50 slices saturated (max u=325 kPa)
+layered slope, research=False: reliability index none (F constant on fixed surface)
 layered slope, research=True: reliability index 4.10
-sector 1: tallest wall 38.46 m, daylight at (269.2, 132.7, 38.46)
-sector 0: tallest wall 39.11 m, daylight at (282.2, 192.0, 39.11)
-sector 3: tallest wall 38.30 m, daylight at (266.1, 250.2, 38.30)
-sector 2: tallest wall 31.58 m, daylight at (131.7, 135.5, 31.58)
+sector 1: tallest wall 159.9 m under 3D terrain
+sector 2: tallest wall 159.8 m under 3D terrain
+sector 1: tallest wall 186.4 m under 3D terrain
+sector 0: tallest wall 200.4 m under 3D terrain
+sector 3: tallest wall 199.7 m under 3D terrain
+sector 0: tallest wall 196.7 m under 3D terrain
+sector 3: tallest wall 196.3 m under 3D terrain
+sector 2: tallest wall 175.1 m under 3D terrain
+sector 3: tallest wall 173.7 m under 3D terrain
+sector 2: tallest wall 170.8 m under 3D terrain

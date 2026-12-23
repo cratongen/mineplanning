@@ -1,8 +1,9 @@
 """Case study 3: Geological uncertainty, risk frontiers, and stochastic reserves.
 
-Compares deterministic vs multi-realisation open-pit shells (EV pit, probability shells,
-pit_risk_frontier) and underground CVaR stope selection (union pool, Pareto frontier,
-destination recourse, and per-level realisation inventory).
+Uses 20 spatially correlated 3D SGS realisations on mp.datasets.porphyry_cu_au (compact)
+and mp.datasets.orogenic_au_vein (n_levels=5) to compare deterministic vs stochastic
+open-pit shells (EV pit, probability shells, pit_risk_frontier) and underground CVaR stope
+selection (union pool, Pareto frontier, destination recourse, per-level inventory).
 """
 
 from __future__ import annotations
@@ -24,60 +25,21 @@ OUT.mkdir(parents=True, exist_ok=True)
 
 
 def main():
-    # =========================================================================
-    # PART A: Open-pit geological uncertainty across 20 realisations
-    # =========================================================================
-    nx, ny, nz = 24, 24, 10
-    n = nx * ny * nz
-    rng = np.random.default_rng(202633)
-    idx = np.arange(n)
-    ix, iy, iz = idx % nx, (idx // nx) % ny, idx // (nx * ny)
-    r2 = ((ix - 11.5) / 6.0) ** 2 + ((iy - 11.5) / 6.0) ** 2
-    base_cu = rng.lognormal(-0.85, 0.42, n) * np.exp(-0.5 * r2) * (1.0 + 0.1 * (nz - 1 - iz))
-
-    model = {
-        "origin": (0.0, 0.0, 0.0),
-        "size": (10.0, 10.0, 10.0),
-        "count": (nx, ny, nz),
-        "columns": {"density": np.full(n, 2.75), "cu": base_cu, "domain": np.ones(n, dtype=np.int32)},
-        "units": {"density": "t/m3", "cu": "%"},
-        "length_unit": "m",
-    }
-    slopes = mp.SlopeSectorTable([mp.SlopeSectorRow(1, 0.0, 65.0, 10.0, 5.3, 4.0)])
-    graph = mp.build_slope_precedence(model, slopes, max_bench_span=4)
-    econ = mp.EconomicModel(
-        [
-            mp.Destination("waste", kind="waste", mining_cost_per_t=2.5),
-            mp.Destination(
-                "leach",
-                grade_attr="cu",
-                price=8500.0,
-                selling_cost=500.0,
-                recovery=0.55,
-                grade_scale=0.01,
-                mining_cost_per_t=2.5,
-                processing_cost_per_t=4.0,
-            ),
-            mp.Destination(
-                "mill",
-                grade_attr="cu",
-                price=8500.0,
-                selling_cost=500.0,
-                recovery=0.88,
-                grade_scale=0.01,
-                mining_cost_per_t=2.5,
-                processing_cost_per_t=14.0,
-            ),
-        ]
-    )
-
     n_real = 20
-    # Correlated spatial swings (quadrant + bench multipliers) plus local lognormal noise
-    quad = (ix >= nx // 2).astype(int) + 2 * (iy >= ny // 2).astype(int)
-    q_factor = rng.lognormal(mean=-0.06, sigma=0.35, size=(4, n_real))
-    local = rng.lognormal(mean=-0.04, sigma=0.28, size=(n, n_real))
-    sims_cu = base_cu[:, None] * q_factor[quad] * local
 
+    # =========================================================================
+    # PART A: Open-pit geological uncertainty across 20 3D correlated realisations
+    # =========================================================================
+    p = mp.datasets.porphyry_cu_au(seed=2026, scale="compact", n_realisations=n_real)
+    model = p["model"]
+    slopes = p["slopes"]
+    econ = p["econ"]
+    sims_cu = p["realisations"]["cu"]
+    nx, ny, nz = model["count"]
+    dx, _, dz = model["size"]
+    _, _, z0 = model["origin"]
+
+    graph = mp.build_slope_precedence(model, slopes, max_bench_span=5)
     etype_pit = mp.solve_ultimate_pit(model, graph, econ, grades={"cu": sims_cu.mean(axis=1)})
     ev_pit = mp.solve_ultimate_pit(model, graph, econ, grades={"cu": sims_cu})
     rpits = mp.solve_realisation_pits(model, graph, econ, grades={"cu": sims_cu})
@@ -102,79 +64,32 @@ def main():
     )
     shell_cvars = np.asarray(psumm["value_cvar"], dtype=float)
 
-    print("PART A: Open-pit stochastic shells (20 realisations):")
+    print("PART A: Open-pit stochastic shells (Cordillera Porphyry, 20 3D realisations):")
     for k, name in enumerate(["P20", "P50", "P80", "E-type", "EV pit"]):
         print(
-            f"  {name:6s}: {int(psumm['blocks'][k]):4d} blocks, "
+            f"  {name:6s}: {int(psumm['blocks'][k]):5d} blocks, "
             f"mean=${psumm['value_mean'][k] / 1e6:.2f}M, CVaR15=${shell_cvars[k] / 1e6:.2f}M, "
             f"P10=${psumm['value_p10'][k] / 1e6:.2f}M, P90=${psumm['value_p90'][k] / 1e6:.2f}M"
         )
+    nz_mask = np.asarray(ftbl["blocks"]) > 0
     print(
-        f"  pit_risk_frontier points={len(ftbl)}, EV range=${ftbl['expected_value'].min() / 1e6:.2f}M..${ftbl['expected_value'].max() / 1e6:.2f}M, CVaR range=${ftbl['cvar'].min() / 1e6:.2f}M..${ftbl['cvar'].max() / 1e6:.2f}M"
+        f"  pit_risk_frontier non-empty points={int(nz_mask.sum())}, "
+        f"EV=${ftbl['expected_value'][nz_mask].min() / 1e6:.2f}M..${ftbl['expected_value'][nz_mask].max() / 1e6:.2f}M, "
+        f"CVaR15=${ftbl['cvar'][nz_mask].min() / 1e6:.2f}M..${ftbl['cvar'][nz_mask].max() / 1e6:.2f}M"
     )
 
     # =========================================================================
-    # PART B: Underground stope CVaR, union pool, recourse, and level risk
+    # PART B: Underground stope CVaR, union pool, recourse, and level inventory risk
     # =========================================================================
-    dip_deg = 76.0
-    origin = np.array([-20.0, 0.0, -5.0])
-    size = np.array([1.0, 2.0, 5.0])
-    count = np.array([52, 20, 14])
-    ux, uy, uz = count
-    uiz, uiy, uix = np.meshgrid(np.arange(uz), np.arange(uy), np.arange(ux), indexing="ij")
-    ucx = origin[0] + (uix.ravel() + 0.5) * size[0]
-    ucy = origin[1] + (uiy.ravel() + 0.5) * size[1]
-    ucz = origin[2] + (uiz.ravel() + 0.5) * size[2]
-    uw = ucx + ucz / np.tan(np.radians(dip_deg))
-    udens = np.full(ucx.size, 2.85)
-    uau = np.where(np.abs(uw - 12.0) <= 2.5, 4.0 + 3.0 * np.sin(ucy / 7.0) ** 2, 0.4)
-    umodel = {
-        "origin": origin,
-        "size": size,
-        "count": count,
-        "columns": {"density": udens, "au": uau},
-        "units": {"density": "t/m3", "au": "g/t"},
-        "length_unit": "m",
-    }
-    fw = mp.StopeFramework.planar(
-        umodel,
-        origin=(0.0, 0.0, 0.0),
-        strike_deg=0.0,
-        dip_deg=dip_deg,
-        section_spacing_m=2.0,
-        level_interval_m=15.0,
-        cell_m=1.0,
-        u_count=20,
-        v_count=4,
-        w_count=30,
-    )
-    rules = mp.StopeRules(
-        length_m=(6.0, 12.0),
-        true_width_m=(3.0, 10.0),
-        skins_m=(0.5, 0.5, 0.3, 0.3),
-        cutoff_grade=2.5,
-        grade_attr="au",
-    )
-    uecon = mp.EconomicModel(
-        [
-            mp.Destination("waste", kind="waste", mining_cost_per_t=0.0),
-            mp.Destination(
-                "mill",
-                grade_attr="au",
-                price=60.0,
-                recovery=0.92,
-                mining_cost_per_t=45.0,
-                processing_cost_per_t=25.0,
-            ),
-        ]
-    )
-    pillars = mp.PillarRules(mode="pillar", rib_pillar_m=4.0, sill_pillar_m=5.0, substope_pillar_m=2.0)
-    exact = mp.MipSettings(rel_gap=0.0, abs_gap=1e-6, time_limit_s=60.0)
-
-    rng_u = np.random.default_rng(42)
-    section = uiy.ravel()
-    factor = rng_u.lognormal(mean=-0.08, sigma=0.4, size=(uy, n_real))
-    sims_au = uau[:, None] * factor[section]
+    v = mp.datasets.orogenic_au_vein(seed=2026, n_levels=5, n_realisations=n_real)
+    umodel = v["model"]
+    fw = v["framework"]
+    rules = v["rules"]
+    uecon = v["econ"]
+    pillars = v["pillars"]
+    costs = v["level_opening_costs"]
+    sims_au = v["realisations"]["au"]
+    exact = mp.MipSettings(rel_gap=1e-4, abs_gap=1e-6, time_limit_s=60.0)
 
     pool_e = mp.generate_stope_candidates(fw, rules, uecon, umodel)
     p10_g, p90_g = np.percentile(sims_au, [10.0, 90.0], axis=1)
@@ -203,29 +118,31 @@ def main():
         method="benders",
         mip=exact,
     )
-    assert abs(benders.cvar - front_e[-1].cvar) <= 1e-6 * abs(front_e[-1].cvar)
+    assert abs(benders.cvar - front_e[-1].cvar) <= 2e-4 * abs(front_e[-1].cvar)
 
-    # Recourse comparison on lean price
+    # Destination recourse under a compressed-price stress test (RF = 0.35)
     lean = mp.EconomicModel(
         [
-            mp.Destination("waste", kind="waste", mining_cost_per_t=20.0),
+            mp.Destination("waste", kind="waste", mining_cost_per_t=35.0),
             mp.Destination(
                 "mill",
                 grade_attr="au",
-                price=60.0,
-                recovery=0.92,
-                mining_cost_per_t=20.0,
-                processing_cost_per_t=50.0,
+                price=90.0,
+                recovery=0.93,
+                mining_cost_per_t=35.0,
+                processing_cost_per_t=62.0,
             ),
         ]
-    ).with_revenue_factor(0.30)
+    ).with_revenue_factor(0.35)
     lean_rules = mp.StopeRules(
-        length_m=(6.0, 12.0),
-        true_width_m=(3.0, 10.0),
-        skins_m=(0.5, 0.5, 0.3, 0.3),
-        cutoff_grade=4.2,
+        length_m=rules.length_m,
+        true_width_m=rules.true_width_m,
+        skins_m=rules.skins_m,
+        cutoff_grade=3.5,
         grade_attr="au",
+        wall_step_cells=rules.wall_step_cells,
     )
+    uau = umodel["columns"]["au"]
     lean_pool = mp.union_stope_pools(
         [mp.generate_stope_candidates(fw, lean_rules, lean, umodel, {"au": q}) for q in (uau, p90_g)]
     )
@@ -246,8 +163,7 @@ def main():
             mip=exact,
         )
 
-    # Per-realisation inventory and cross-evaluation on equal level-cost footing
-    costs = {0: 2.0e4, 1: 2.0e4, 2: 2.0e4, 3: 2.0e4}
+    # Per-realisation inventory and cross-evaluation on equal level-opening costs
     rstopes = mp.solve_realisation_stopes(
         fw, rules, pillars, uecon, umodel, {"au": sims_au}, level_opening_costs=costs, mip=exact
     )
@@ -285,28 +201,42 @@ def main():
         mp.stope_risk_profile(max_cvar_costed, uecon, umodel, {"au": sims_au}).summary["value_mean"][0]
     )
 
-    print("PART B: Underground CVaR, recourse, and inventory:")
+    print("PART B: Underground CVaR, recourse, and level inventory (Orogenic Au Vein, 20 realisations):")
     print(
-        f"  E-type pool ({len(pool_e.viable_candidates)} shapes): E=${front_e[0].expected_value:,.0f} (CVaR=${front_e[0].cvar:,.0f}) -> max-CVaR=${front_e[-1].cvar:,.0f} (E=${front_e[-1].expected_value:,.0f})"
+        f"  E-type pool ({len(pool_e.viable_candidates)} shapes): "
+        f"E=${front_e[0].expected_value / 1e6:.2f}M (CVaR=${front_e[0].cvar / 1e6:.2f}M) -> "
+        f"max-CVaR=${front_e[-1].cvar / 1e6:.2f}M (E=${front_e[-1].expected_value / 1e6:.2f}M)"
     )
     print(
-        f"  Union pool  ({len(union.viable_candidates)} shapes): E=${front_u[0].expected_value:,.0f} (CVaR=${front_u[0].cvar:,.0f}) -> max-CVaR=${front_u[-1].cvar:,.0f} (E=${front_u[-1].expected_value:,.0f})"
+        f"  Union pool  ({len(union.viable_candidates)} shapes): "
+        f"E=${front_u[0].expected_value / 1e6:.2f}M (CVaR=${front_u[0].cvar / 1e6:.2f}M) -> "
+        f"max-CVaR=${front_u[-1].cvar / 1e6:.2f}M (E=${front_u[-1].expected_value / 1e6:.2f}M)"
     )
     for mode, r in recourse_res.items():
         print(
-            f"  recourse {mode:16s}: E=${r.expected_value:,.0f}, CVaR=${r.cvar:,.0f}, mean waste={r.scenario_waste_tonnes.mean():.1f} t"
+            f"  recourse {mode:16s}: E=${r.expected_value / 1e6:.2f}M, CVaR=${r.cvar / 1e6:.2f}M, "
+            f"mean waste={r.scenario_waste_tonnes.mean() / 1e3:.1f} kt"
         )
     print(
-        f"  Single-realisation layouts ensemble mean (with $20k/level): ${cross.summary['value_mean'].min():,.0f} to ${cross.summary['value_mean'].max():,.0f} (EV layout ${ev_mean:,.0f}, Max-CVaR layout ${max_cvar_mean:,.0f})"
+        f"  Single-realisation layouts ensemble mean: "
+        f"${cross.summary['value_mean'].min() / 1e6:.2f}M to ${cross.summary['value_mean'].max() / 1e6:.2f}M "
+        f"(EV layout ${ev_mean / 1e6:.2f}M, Max-CVaR layout ${max_cvar_mean / 1e6:.2f}M)"
     )
 
     # --- Figure 1: Open-pit probability section + risk frontier ---
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 3.9))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 4.0))
     iy_mid = ny // 2
-    prob_sec = rpits.mining_probability.reshape(nz, ny, nx)[:, iy_mid, :]
-    x_e, z_e = np.arange(nx + 1) * 10.0, np.arange(nz + 1) * 10.0
-    xc, zc = (np.arange(nx) + 0.5) * 10.0, (np.arange(nz) + 0.5) * 10.0
-    im = ax1.pcolormesh(x_e, z_e, prob_sec, cmap="cividis", vmin=0.0, vmax=1.0)
+    w_3d = model["columns"]["weathering"].reshape(nz, ny, nx)
+    prob_sec = np.where(
+        w_3d[:, iy_mid, :] == 0, np.nan, rpits.mining_probability.reshape(nz, ny, nx)[:, iy_mid, :]
+    )
+    x_e = np.arange(nx + 1) * dx
+    z_e = z0 + np.arange(nz + 1) * dz
+    xc = (np.arange(nx) + 0.5) * dx
+    zc = z0 + (np.arange(nz) + 0.5) * dz
+    cmap_p = plt.get_cmap("cividis").copy()
+    cmap_p.set_bad("#F7F7F7")
+    im = ax1.pcolormesh(x_e, z_e, prob_sec, cmap=cmap_p, vmin=0.0, vmax=1.0)
     ax1.contour(
         xc,
         zc,
@@ -326,22 +256,21 @@ def main():
     )
     ax1.plot([], [], color=HIGHLIGHT, lw=2.0, label="EV pit")
     ax1.plot([], [], color=INK, lw=1.8, ls="--", label="P80 shell")
-    ax1.set_title("Open-pit mining probability (section y = 125 m)")
-    ax1.set_xlabel("Easting (m)")
-    ax1.set_ylabel("Elevation (m)")
+    ax1.set_title("Open-pit mining probability (Cordillera section)")
+    ax1.set_xlabel("Local Easting (m)")
+    ax1.set_ylabel("Elevation (m RL)")
     ax1.legend(
-        loc="lower right", fontsize=8, frameon=True, facecolor="white", framealpha=0.9, edgecolor="none"
+        loc="lower right", fontsize=8, frameon=True, facecolor="white", framealpha=0.92, edgecolor="none"
     )
     fig.colorbar(im, ax=ax1, label="Mining probability")
 
-    nz_mask = np.asarray(ftbl["blocks"]) > 0
     ax2.plot(
         ftbl["cvar"][nz_mask] / 1e6,
         ftbl["expected_value"][nz_mask] / 1e6,
         color=ACCENT,
         marker="o",
         lw=2.0,
-        label="pit_risk_frontier (non-empty)",
+        label="pit_risk_frontier",
     )
     ax2.scatter(
         [shell_cvars[4] / 1e6],
@@ -377,18 +306,18 @@ def main():
     save(fig, "cs03_openpit_risk_frontier", out_dir=OUT)
 
     # --- Figure 2: Stope CVaR frontier (E-type vs Union pool) + Recourse comparison ---
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 3.8))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 3.9))
     ax1.plot(
-        [p.cvar / 1e6 for p in front_e],
-        [p.expected_value / 1e6 for p in front_e],
+        [pt.cvar / 1e6 for pt in front_e],
+        [pt.expected_value / 1e6 for pt in front_e],
         color=ACCENT,
         marker="o",
         lw=2.0,
         label="E-type candidate pool",
     )
     ax1.plot(
-        [p.cvar / 1e6 for p in front_u],
-        [p.expected_value / 1e6 for p in front_u],
+        [pt.cvar / 1e6 for pt in front_u],
+        [pt.expected_value / 1e6 for pt in front_u],
         color=HIGHLIGHT,
         marker="s",
         lw=2.0,
@@ -402,20 +331,20 @@ def main():
 
     modes = list(recourse_res.keys())
     xpos = np.arange(len(modes))
-    evs = [recourse_res[m].expected_value / 1e3 for m in modes]
-    cvars = [recourse_res[m].cvar / 1e3 for m in modes]
-    ax2.bar(xpos - 0.17, evs, width=0.34, color=ACCENT, label="Expected value (k$)")
-    ax2.bar(xpos + 0.17, cvars, width=0.34, color=TEAL, label="CVaR (k$)")
+    evs = [recourse_res[m].expected_value / 1e6 for m in modes]
+    cvars = [recourse_res[m].cvar / 1e6 for m in modes]
+    ax2.bar(xpos - 0.17, evs, width=0.34, color=ACCENT, label="Expected value (M$)")
+    ax2.bar(xpos + 0.17, cvars, width=0.34, color=TEAL, label="CVaR (M$)")
     ax2.set_xticks(xpos)
     ax2.set_xticklabels(["always_mill", "cutoff_waste", "best_dest."])
-    ax2.set_title("Grade-control destination recourse (lean price)")
-    ax2.set_ylabel("Value (k$)")
+    ax2.set_title("Grade-control destination recourse (stress RF = 0.35)")
+    ax2.set_ylabel("Value (M$)")
     ax2.legend(loc="lower right", fontsize=8)
     fig.tight_layout()
     save(fig, "cs03_stope_cvar_and_recourse", out_dir=OUT)
 
     # --- Figure 3: Per-level inventory quantiles + cross-evaluation histogram ---
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.6, 3.7))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 3.8))
     lv = rstopes.level_summary
     lvs = lv["level"]
     ax1.vlines(
@@ -432,7 +361,7 @@ def main():
         lvs, lv["diluted_tonnes_mean"] / 1e3, color=HIGHLIGHT, marker="D", s=48, zorder=5, label="Mean"
     )
     ax1.set_xticks(lvs)
-    ax1.set_xticklabels([f"Level {int(k)}" for k in lvs])
+    ax1.set_xticklabels([f"L{int(k)}" for k in lvs])
     ax1.set_title("Per-level diluted tonnage quantiles (20 realisations)")
     ax1.set_ylabel("Diluted tonnes (kt)")
     ax1.legend(loc="upper right", fontsize=8)

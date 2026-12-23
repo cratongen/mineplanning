@@ -38,35 +38,39 @@ Calling `pit.reconcile(model, econ)` decomposes every reserve quantity (total to
 
 ## Worked example: design, reconciliation, and slope check
 
-On a 36 x 36 x 6 conical pit with weathered rock (`geotech = 1`) above `z = 30 m` and fresh rock (`geotech = 2`) below, we design benches and an `18 m` wide two-lane haul ramp (sized for ~50-60 t rigid/articulated haul trucks under the standard `3.5x` truck-width guideline; 100-240 t haulers require `25-35 m` ramps) at `10%` grade, reconcile against the shell, and run `check_pit_slopes`:
+On the Cordillera Cu-Au porphyry (`mp.datasets.porphyry_cu_au(scale="standard")`, 56 x 56 x 18 blocks of 15 m beneath 3D valley-and-ridge terrain and four geotechnical domains), we design 17 benches with a `28 m` two-lane spiral haul ramp (sized for 150 to 220 t haul trucks at `10%` grade), reconcile against the shell, and run `check_pit_slopes`:
 
 ```python
-ramp = mp.RampRule(exit_point=(180.0, 340.0, 60.0), exit_azimuth_deg=0.0, width_m=18.0, max_gradient=0.10)
-dpit = mp.design_pit(dmodel, shell, dslopes, ramps=[ramp], min_floor_width_m=30.0, smoothing_radius_m=18.0)
-rec = dpit.reconcile(dmodel, econ)
-strengths = [
-    mp.DomainStrength.mohr_coulomb(1, unit_weight_kn_m3=24.0, cohesion_kpa=85.0, friction_deg=33.0, ru=0.12),
-    mp.DomainStrength.mohr_coulomb(2, unit_weight_kn_m3=27.0, cohesion_kpa=145.0, friction_deg=38.0, ru=0.08),
-]
+bundle = mp.datasets.porphyry_cu_au(seed=2026, scale="standard")
+dpit = mp.design_pit(
+    dmodel,
+    upit.mask,
+    bundle["design_slopes"],
+    ramps=[bundle["ramp"]],
+    min_floor_width_m=60.0,
+    smoothing_radius_m=30.0,
+    topography=bundle["topography"],
+)
+rec = dpit.reconcile(dmodel, bundle["econ"])
 chk = mp.check_pit_slopes(
-    dpit, dmodel, dslopes, strengths, domain="geotech",
+    dpit, dmodel, bundle["design_slopes"], bundle["strengths"], domain="geotech",
     params=mp.SlopeCheckParams(search_counts=(8, 8, 6), non_circular=False),
 )
 worst = min(chk.sections, key=lambda s: s.fos_morgenstern_price)
 print(
-    f"design tonnes={rec.summary['design'][0]:,.0f} t "
-    f"(shell {rec.summary['shell'][0]:,.0f}, disc {rec.summary['delta_discretization'][0]:+,.0f}, "
-    f"ramp {rec.summary['delta_ramp'][0]:+,.0f})"
+    f"design tonnes={rec.summary['design'][0] / 1e6:.2f} Mt "
+    f"(shell {rec.summary['shell'][0] / 1e6:.2f}, disc {rec.summary['delta_discretization'][0] / 1e6:+.2f}, "
+    f"ramp {rec.summary['delta_ramp'][0] / 1e6:+.2f})"
 )
 print(
-    f"worst slope FoS: Bishop={worst.fos_bishop:.2f}, Spencer={worst.fos_spencer:.2f}, "
+    f"worst dry slope FoS: Bishop={worst.fos_bishop:.2f}, Spencer={worst.fos_spencer:.2f}, "
     f"MP={worst.fos_morgenstern_price:.2f}"
 )
 ```
 
 ```text
-design tonnes=4,125,065 t (shell 4,039,200, disc +23,266, ramp +62,599)
-worst slope FoS: Bishop=1.92, Spencer=1.93, MP=1.94
+design tonnes=152.63 Mt (shell 129.70, disc +13.53, ramp +9.40)
+worst dry slope FoS: Bishop=1.36, Spencer=1.35, MP=1.35
 ```
 
 ![Parametric pit design and critical 2D slope section](images/l03_design_and_slope_check.png)

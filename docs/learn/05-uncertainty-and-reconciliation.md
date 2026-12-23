@@ -32,9 +32,12 @@ Given $S$ equiprobable geological realisations (for example from Sequential Gaus
 
 ## Open-pit probability shells vs EV pit
 
-Evaluating 20 lognormal grade realisations on our copper model compares four candidate shells: the deterministic `E-type` pit, the `EV` pit, and three probability shells (`P20`, `P50`, `P80`, where `P80` contains blocks mined in at least 80% of individual realisation pits):
+Evaluating 20 spatially correlated 3D grade realisations on the Cordillera Cu-Au porphyry (`mp.datasets.porphyry_cu_au(scale="compact", n_realisations=20)`) compares four candidate shells: the deterministic `E-type` pit, the `EV` pit, and three probability shells (`P20`, `P50`, `P80`, where `P80` contains blocks mined in at least 80% of individual realisation pits):
 
 ```python
+bundle = mp.datasets.porphyry_cu_au(seed=2026, scale="compact", n_realisations=20)
+model, slopes, econ, sims = bundle["model"], bundle["slopes"], bundle["econ"], bundle["realisations"]["cu"]
+graph = mp.build_slope_precedence(model, slopes, max_bench_span=5)
 ev_pit = mp.solve_ultimate_pit(model, graph, econ, grades={"cu": sims})
 etype_pit = mp.solve_ultimate_pit(model, graph, econ, grades={"cu": sims.mean(axis=1)})
 risk = mp.solve_realisation_pits(model, graph, econ, grades={"cu": sims})
@@ -42,15 +45,15 @@ p_shells = risk.probability_shells([0.2, 0.5, 0.8])
 summary, _ = mp.shell_risk_profile(
     model, econ, np.vstack([p_shells, etype_pit.mask, ev_pit.mask]), grades={"cu": sims}
 )
-print(f"E-type pit blocks={int(etype_pit.mask.sum())}, mean val=${summary['value_mean'][3]:,.0f}, P10=${summary['value_p10'][3]:,.0f}")
-print(f"EV pit     blocks={int(ev_pit.mask.sum())}, mean val=${summary['value_mean'][4]:,.0f}, P10=${summary['value_p10'][4]:,.0f}")
-print(f"P80 shell  blocks={int(p_shells[2].sum())}, mean val=${summary['value_mean'][2]:,.0f}, P10=${summary['value_p10'][2]:,.0f}")
+print(f"E-type pit blocks={int(etype_pit.mask.sum())}, mean=${summary['value_mean'][3] / 1e6:.2f}M, P10=${summary['value_p10'][3] / 1e6:.2f}M")
+print(f"EV pit     blocks={int(ev_pit.mask.sum())}, mean=${summary['value_mean'][4] / 1e6:.2f}M, P10=${summary['value_p10'][4] / 1e6:.2f}M")
+print(f"P80 shell  blocks={int(p_shells[2].sum())}, mean=${summary['value_mean'][2] / 1e6:.2f}M, P10=${summary['value_p10'][2] / 1e6:.2f}M")
 ```
 
 ```text
-E-type pit blocks=2819, mean val=$46,901,010, P10=$44,792,991
-EV pit     blocks=3057, mean val=$47,067,519, P10=$44,965,399
-P80 shell  blocks=2832, mean val=$46,396,076, P10=$44,298,031
+E-type pit blocks=9175, mean=$696.28M, P10=$503.56M
+EV pit     blocks=9444, mean=$696.44M, P10=$503.71M
+P80 shell  blocks=8568, mean=$692.04M, P10=$501.32M
 ```
 
 ![Block mining probability and realised value spread](images/l05_probability_shells_and_spread.png)
@@ -58,7 +61,7 @@ P80 shell  blocks=2832, mean val=$46,396,076, P10=$44,298,031
 Notice three mathematical facts guaranteed by `mineplanning`:
 
 1. Every probability shell $P_q$ is **automatically closed** under slope precedence without any repair heuristic, because if block $b$ appears in at least $q$ of the closed realisation pits, every predecessor of $b$ must also appear in at least those same pits.
-2. The EV pit achieves the highest expected value across all closed pits (`$47.07M`), beating the E-type pit (`$46.90M`) on both mean and P10 here.
+2. The EV pit achieves the highest expected value across all closed pits (`$696.44M`), beating the E-type pit (`$696.28M`) on both mean and P10 (`$503.71M` vs `$503.56M`).
 3. For underground stopes, `select_stopes_cvar`, `stope_cvar_frontier`, `solve_realisation_stopes`, and `stope_risk_profile` deliver the same stochastic discipline: exact per-realisation mass/metal/value balance, optional destination recourse (`cutoff_waste` or `best_destination`), and Benders scenario cuts for large ensembles.
 
 !!! key "Key idea"
