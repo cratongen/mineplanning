@@ -124,8 +124,13 @@ jobs:
       - name: pytest against the installed wheel
         shell: bash
         run: |
-          docker run --rm -v "$PWD:/src" -w /tmp "python:${{ matrix.python }}-${{ matrix.image }}" sh -ec '
-            python -m pip install -q --only-binary=:all: --find-links /src/dist "mineplanning[plot]" pytest
+          # matplotlib publishes no musllinux aarch64 wheel; test the core package without [plot] there.
+          pkg='mineplanning[plot]'
+          if [ "${{ matrix.platform }}" = musllinux-aarch64 ]; then
+            pkg='mineplanning'
+          fi
+          docker run --rm -v "$PWD:/src" -w /tmp -e PKG="$pkg" "python:${{ matrix.python }}-${{ matrix.image }}" sh -ec '
+            python -m pip install -q --only-binary=:all: --find-links /src/dist "$PKG" pytest
             python -c "import mineplanning, sys; assert \"site-packages\" in mineplanning.__file__; print(sys.version, mineplanning.__version__, mineplanning.__file__)"
             python -m pytest -q -p no:cacheprovider --rootdir=/src /src/python/tests
           '
