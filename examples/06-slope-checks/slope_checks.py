@@ -1,19 +1,18 @@
-"""Check real-world benchmark and porphyry pit walls with 2D limit equilibrium and PoF.
+"""Check the ACADS 1(a) referee slope and Cordillera pit walls with 2D limit equilibrium.
 
-First reproduces the canonical real-world ACADS 1(a) referee slope benchmark
-(``mp.datasets.acads_slope_benchmark()``; Donald and Giam, 1989) whose published GLE
-oracle band is 0.984 to 0.986. Next designs the Cordillera Cu-Au porphyry pit under 3D
-valley-and-ridge topography (``mp.datasets.porphyry_cu_au(scale="compact")``), checks all
-four geotechnical domains against Read and Stacey (2009) acceptance criteria under both
-drained and undepressurized phreatic conditions, demonstrates ``validate_slope_inputs``
-diagnostics, verifies slice vertical equilibrium and hydrostatic pore pressures, and
-compares fixed-surface vs ``research=True`` Monte Carlo reliability on a layered slope.
+Reproduces the ACADS 1(a) referee slope benchmark (``mp.datasets.acads_slope_benchmark()``;
+Donald and Giam, 1989) whose published GLE band is 0.984 to 0.986. Next designs the
+Cordillera Cu-Au porphyry pit under 3D valley-and-ridge topography
+(``mp.datasets.porphyry_cu_au(scale="compact")``), checks all four geotechnical domains
+against Read and Stacey (2009) acceptance criteria under drained and undepressurized
+phreatic conditions, verifies slice equilibrium, runs ``validate_slope_inputs``, and
+compares fixed-surface against ``research=True`` Monte Carlo reliability on a layered slope.
 """
 
 import mineplanning as mp
 import numpy as np
 
-# 1. Real-world published referee benchmark: ACADS 1(a) (Donald & Giam, 1989).
+# 1. Published referee benchmark: ACADS 1(a) (Donald & Giam, 1989).
 acads = mp.datasets.acads_slope_benchmark()
 r_acads = mp.check_section_2d(
     acads["profile_xy"],
@@ -102,7 +101,6 @@ wet = mp.check_pit_slopes(
     params=quick,
     phreatic_surface=bundle["phreatic_surface"],
 )
-cuts = mp.cut_slope_sections(pit, design_slopes, section_spacing_m=quick.section_spacing_m)
 for s in wet.sections:
     st = s.slice_table
     u = st["pore_pressure_kpa"]

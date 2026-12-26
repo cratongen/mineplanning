@@ -1,3 +1,0 @@
-StopeCandidatePool(594 candidates, 545 viable)
-viable stopes in table: 545, rejection categories: 1
-best candidate id=158 on level 1 (-300 RL): diluted_tonnes=18,772.3 t, diluted_grade=7.96 g/t, value=$10.69M

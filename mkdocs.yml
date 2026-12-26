@@ -76,7 +76,6 @@ exclude_docs: |
   hooks.py
   griffe_runtime_docs.py
   __pycache__/
-  learn/render.py
   case-studies/scripts/
 
 validation:
@@ -119,42 +118,26 @@ plugins:
 nav:
   - Home: index.md
   - Install: install.md
-  - Learn:
-      - Overview: learn/index.md
-      - 1. Block value and precedence: learn/01-block-value-and-precedence.md
-      - 2. Ultimate pits and shells: learn/02-ultimate-pits-and-shells.md
-      - 3. Pushbacks, design and slopes: learn/03-pushbacks-design-and-slopes.md
-      - 4. Stopes and development: learn/04-underground-stopes-and-development.md
-      - 5. Uncertainty and risk: learn/05-uncertainty-and-reconciliation.md
+  - Guide:
+      - Block value and slope precedence: guide/value-and-precedence.md
+      - Ultimate pits and pushbacks: guide/ultimate-pits-and-pushbacks.md
+      - Underground stopes and development: guide/stopes-and-development.md
+      - Parametric pit and dump design: guide/pit-design.md
+      - Limit-equilibrium slope checks: guide/slope-checks.md
+      - Protocol and acceptance checks: guide/protocol-and-acceptance.md
+  - Examples:
+      - Value and precedence: examples/01-value-and-precedence.md
+      - Pits and pushbacks: examples/02-pits-and-pushbacks.md
+      - Stopes and selection: examples/03-stopes-and-selection.md
+      - Underground development: examples/04-underground-development.md
+      - Pit design: examples/05-pit-design.md
+      - Slope checks: examples/06-slope-checks.md
   - Case studies:
       - Overview: case-studies/index.md
       - 1. Open-pit from blocks to checked walls: case-studies/01-openpit-from-blocks-to-checked-walls.md
       - 2. Underground vein stopes and decline: case-studies/02-underground-vein-stopes-and-decline.md
       - 3. Geological uncertainty and risk: case-studies/03-geological-uncertainty-and-risk.md
-  - Guide:
-      - How mineplanning is organized: guide/organization.md
-      - Which page do I need?: guide/finder.md
-      - Block value and slope precedence: guide/value-and-precedence.md
-      - Ultimate pit and nested shells: guide/ultimate-pit-and-shells.md
-      - Pushbacks and pit reserves: guide/pushbacks-and-pit-reserves.md
-      - Underground frameworks and stope candidates: guide/stope-candidates.md
-      - Pillar conflicts, stope selection, and reserves: guide/stope-selection.md
-      - Underground development and graded Dubins paths: guide/underground-development.md
-      - Parametric pit and dump design: guide/pit-design.md
-      - Limit-equilibrium slope checks: guide/slope-checks.md
-      - Acceptance checks: guide/acceptance-checks.md
-      - Glossary: guide/glossary.md
-  - Examples:
-      - Value and precedence: examples/01-value-and-precedence.md
-      - Stope candidates: examples/02-stope-candidates.md
-      - Pseudoflow pit and shells: examples/03-pseudoflow-pit-and-shells.md
-      - Stope selection: examples/04-stope-selection.md
-      - Pushbacks and pit reserves: examples/05-pushbacks-and-pit-reserves.md
-      - Underground development: examples/06-underground-development.md
-      - Pit design: examples/07-pit-design.md
-      - Slope checks: examples/08-slope-checks.md
-  - Protocol: protocol.md
-  - API reference:
+  - API:
       - Value and precedence: api/value-and-precedence.md
       - Pits, shells and pushbacks: api/pits.md
       - Stopes: api/stopes.md

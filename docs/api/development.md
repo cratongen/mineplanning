@@ -1,6 +1,6 @@
 # Underground development
 
-`dubins_path_2d` and `dubins_path_3d` give the shortest curve between two poses under a turning radius and, in 3D, a gradient limit. `design_underground_development` lays out a decline, level accesses and ore drives under `DevelopmentRules`, and `optimize_stopes_with_development` feeds the level costs back into stope selection. `locate_shaft_and_orepass` sites a shaft and an orepass over haul and tipping levels, and `npv_access_junction` places the NPV-optimal junction of one access to two drawpoints. See [Underground development and graded Dubins paths](../guide/underground-development.md).
+`dubins_path_2d` and `dubins_path_3d` compute shortest paths between poses under turning radius and gradient limits. `design_underground_development` lays out declines, level accesses, and ore drives under `DevelopmentRules`, and `optimize_stopes_with_development` feeds level opening costs back into stope selection. `locate_shaft_and_orepass` and `npv_access_junction` site strategic mine-scale access. Read [Underground stopes and development](../guide/stopes-and-development.md#underground-development) for the rules.
 
 ::: mineplanning.dubins_path_2d
 

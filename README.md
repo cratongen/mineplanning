@@ -8,7 +8,7 @@
 <h1 align="center">mineplanning</h1>
 
 <p align="center">
-  Open-pit and underground mine planning with a pure-Rust core and Python bindings.<br>
+  Open-pit and underground mine planning with a Rust core and Python bindings.<br>
   <a href="https://cratongen.github.io/mineplanning/">Docs</a> ·
   <a href="https://cratongen.github.io/mineplanning/examples/01-value-and-precedence/">Examples</a> ·
   <a href="https://cratongen.github.io/mineplanning/api/value-and-precedence/">API</a>
@@ -22,23 +22,70 @@
   <a href="https://github.com/cratongen/mineplanning/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-black.svg" alt="License: MIT"></a>
 </p>
 
-`mineplanning` covers open-pit and underground mine planning on an in-house pure-Rust solver core: multi-destination block economic value and cut-offs, variable-sector slope precedence, Hochbaum pseudoflow ultimate pits and warm-started nested shells, pushbacks with minimum mining width, parametric pit and ramp design, 2D limit-equilibrium slope checks, stope shape optimization with dilution skins and pillar-conflict selection (including CVaR), 3D graded Dubins development layout, and reserve reconciliation.
+`mineplanning` turns a block model into checked open-pit and underground mine plans. You import it as `import mineplanning as mp`, pass plain dicts of NumPy arrays (or any `__minetypes__` object), and run every solver in double-precision Rust with NumPy as the sole required runtime dependency.
 
-Imported as `import mineplanning as mp`, it is standalone with NumPy as its only runtime dependency (optional `plot` extra for Matplotlib) and exchanges block models, meshes, polylines, and Arrow tables with the rest of the `cratongen` family via the `__minetypes__` protocol and NumPy arrays.
+The package covers multi-destination block valuation, anisotropic 3D slope precedence, Hochbaum pseudoflow ultimate pits, warm-started nested shells, width-enforced pushbacks, parametric pit and dump design, 2D limit-equilibrium slope checks, stope shape optimization with dilution skins, pillar-conflict and CVaR stope selection, 3D graded Dubins development layout, and reserve reconciliation.
 
 ## Install
 
 ```sh
 pip install mineplanning
+pip install "mineplanning[plot]"
 ```
 
-Published on PyPI as `0.1.0` and imported as `import mineplanning as mp`. Wheels (`cp311-abi3`) cover Linux (x86_64 and aarch64, manylinux and musllinux), macOS (Intel and Apple Silicon), and Windows (x64) for Python >= 3.11. NumPy is the only runtime dependency; `pip install "mineplanning[plot]"` adds Matplotlib.
+Prebuilt `cp311-abi3` wheels support Linux (`x86_64` and `aarch64`, manylinux and musllinux), macOS (Intel and Apple Silicon), and Windows (`x64`) on Python 3.11 and newer. NumPy is the only required dependency. The `plot` extra adds Matplotlib for figures.
 
-See the [install page](https://cratongen.github.io/mineplanning/install/) for source builds with [mise](https://mise.jdx.dev/), sibling `wireframes` setup, and verification tasks.
+Read the [install guide](https://cratongen.github.io/mineplanning/install/) for source builds with [mise](https://mise.jdx.dev/), sibling `wireframes` setup, and verification tasks.
+
+## Quick start
+
+Solve the ultimate pit on a seeded 20 x 20 x 8 copper block model and verify slope closure:
+
+```python
+import mineplanning as mp
+import numpy as np
+
+nx, ny, nz = 20, 20, 8
+i = np.arange(nx * ny * nz)
+ix, iy, iz = i % nx, (i // nx) % ny, i // (nx * ny)
+cu = 1.2 * np.exp(-(((ix - 9.5) / 4) ** 2 + ((iy - 9.5) / 4) ** 2)) * (0.6 + 0.05 * iz)
+model = {
+    "origin": (0.0, 0.0, 0.0),
+    "size": (10.0, 10.0, 10.0),
+    "count": (nx, ny, nz),
+    "columns": {"density": np.full(i.size, 2.7), "cu": cu, "domain": np.ones(i.size, np.int32)},
+}
+slopes = mp.SlopeSectorTable([mp.SlopeSectorRow(1, 0.0, 65.0, 10.0, 5.3, 4.0)])
+graph = mp.build_slope_precedence(model, slopes, max_bench_span=4)
+econ = mp.EconomicModel(
+    [
+        mp.Destination("waste", kind="waste", mining_cost_per_t=2.5),
+        mp.Destination(
+            "mill",
+            grade_attr="cu",
+            price=8500.0,
+            selling_cost=500.0,
+            recovery=0.88,
+            grade_scale=0.01,
+            mining_cost_per_t=2.5,
+            processing_cost_per_t=14.0,
+        ),
+    ]
+)
+pit = mp.solve_ultimate_pit(model, graph, econ)
+assert graph.is_closed(pit.mask)
+print(f"{pit.mask.sum()} blocks, ore {pit.ore_tonnes:,.0f} t, value {pit.total_value:,.0f}")
+```
+
+## Documentation and examples
+
+- [Documentation](https://cratongen.github.io/mineplanning/): domain guides, case studies, and API reference.
+- [Examples](https://cratongen.github.io/mineplanning/examples/01-value-and-precedence/): 6 runnable scripts in [examples/](https://github.com/cratongen/mineplanning/tree/main/examples) covering valuation, pits and pushbacks, stopes and CVaR selection, underground development, pit and dump design, and slope checks.
+- [Case studies](https://cratongen.github.io/mineplanning/case-studies/): 3 full 3D deposit studies built on `mp.datasets`.
 
 ## Agent plugin
 
-Without help, a coding agent guesses at `mineplanning` calls. The plugin gives it the library's rules (grid origin and axis order, on-the-fly block value, units, missing values, and protocol handoffs) and tells it to read each signature from the installed package so generated code matches your version. One plugin serves Claude, Codex, ChatGPT and Antigravity.
+Install the `mineplanning` agent plugin to give coding agents the package rules (grid origin, axis order, on-the-fly block value, units, missing values, and `__minetypes__` handoffs) and direct signature lookups from the installed package.
 
 In [Claude Code](https://claude.com/claude-code):
 
@@ -47,7 +94,7 @@ In [Claude Code](https://claude.com/claude-code):
 /plugin install mineplanning@mineplanning
 ```
 
-In [Codex](https://developers.openai.com/codex), and from there in the ChatGPT desktop app:
+In [Codex](https://developers.openai.com/codex) and the ChatGPT desktop app:
 
 ```sh
 codex plugin marketplace add cratongen/mineplanning
@@ -59,10 +106,6 @@ In [Antigravity](https://antigravity.google):
 ```sh
 agy plugin install https://github.com/cratongen/mineplanning/tree/main/packaging/plugin
 ```
-
-## Examples
-
-The [examples folder](https://github.com/cratongen/mineplanning/tree/main/examples) holds 8 worked scripts covering open-pit and underground workflows from block value and slope precedence through stope selection, development layout, pit design, and slope checks; the [docs render them with recorded outputs](https://cratongen.github.io/mineplanning/examples/01-value-and-precedence/).
 
 ## License
 

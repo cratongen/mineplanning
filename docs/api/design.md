@@ -1,6 +1,6 @@
 # Pit and dump design
 
-`design_pit` turns a pit shell into benches, berms and a haul ramp under a `RampRule` and returns a `DesignedPit`. `replay_pit_design` rebuilds a design from its `DesignRecipe`, `pit_panels` cuts it into bench panels, and `design_dump` builds a waste dump. `ramp_volume_straight`, `ramp_volume_constant_radius` and `ramp_volume_pappus` screen ramp volumes before any bench is projected. The plan geometry functions at the end are the 2D kernel those designs use. See [Parametric pit and dump design](../guide/pit-design.md).
+`design_pit` turns a pit shell into benches, berms, and haul ramps under `RampRule` and returns a `DesignedPit`. `replay_pit_design` rebuilds a design from its `DesignRecipe`, `pit_panels` builds bench-phase panels, and `design_dump` projects flat or terrain-draped waste dumps. `ramp_volume_straight`, `ramp_volume_constant_radius`, and `ramp_volume_pappus` screen ramp volumes before bench projection. The plan geometry functions expose the underlying 2D kernel. Read [Parametric pit and dump design](../guide/pit-design.md) for the rules.
 
 ::: mineplanning.RampRule
 

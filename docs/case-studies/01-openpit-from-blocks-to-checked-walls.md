@@ -1,30 +1,15 @@
 # Open-pit from blocks to checked walls
 
-This study takes the **Cordillera Cu-Au Porphyry** (`mp.datasets.porphyry_cu_au(scale="standard")`,
-56 x 56 x 18 blocks of 15 m, 47,218 rock blocks beneath 3D valley-and-ridge terrain)
-through the complete open-pit engineering workflow: multi-destination valuation,
-anisotropic slope precedence, warm-started nested shells, width-enforced pushbacks,
-parametric bench-berm-ramp design under topography, exact reconciliation, waste dump
-sizing, and 2D limit-equilibrium slope checks under dry and groundwater conditions.
+This study runs the open-pit workflow on the Cordillera Cu-Au porphyry (`mp.datasets.porphyry_cu_au(scale="standard")`, 56 x 56 x 18 blocks of 15 m, 47,218 rock blocks beneath 3D terrain). You value blocks across waste, heap leach, and flotation mill destinations, build multi-domain slope precedence, solve warm-started nested shells, cut width-enforced pushbacks, design 17 benches with a 28 m spiral ramp under 3D topography, reconcile every bench, size a waste dump, and check 2D limit-equilibrium slope stability dry and under groundwater.
 
-!!! learn "Study scope and decision"
-    - **Deposit**: 840 x 840 x 270 m porphyry block model (2,220 to 2,490 m RL) with a
-      barren 45 m leached overburden cap, enriched supergene chalcocite blanket,
-      two-lobe hypogene primary sulphide body, a post-mineral barren dacite dike, and
-      four geotechnical domains (weathered cap, west volcanics, east fractured shear,
-      and deep potassic intrusive).
-    - **Economics (2026 basis)**: Cu `$9,200/t`, TC/RC and freight `$650/t`, mining
-      `$2.85/t`, heap leach (`58%` recovery, `$5.40/t`), flotation concentrator (`89%`
-      recovery, `$15.50/t`).
-    - **Key engineering question**: does the 17-bench designed pit with a `28 m` two-lane
-      spiral ramp (150 to 220 t haul truck class) preserve reserve value under 3D
-      topography and satisfy Read and Stacey (2009) overall wall acceptance (`FoS >= 1.30`,
-      `PoF <= 0.05`) when an undepressurized phreatic surface is present?
+!!! note "Study basis and question"
+    - **Deposit:** 840 x 840 x 270 m block model (2,220 to 2,490 m RL) with a barren 45 m leached cap, supergene chalcocite blanket, two-lobe hypogene sulphide core, post-mineral dacite dike, and four geotechnical domains (weathered cap, west volcanics, east fractured shear, deep potassic intrusive).
+    - **Economics:** Cu `$9,200/t`, TC/RC and freight `$650/t`, mining `$2.85/t`, heap leach (`58%` recovery, `$5.40/t`), flotation mill (`89%` recovery, `$15.50/t`).
+    - **Engineering question:** Does a 17-bench design with a `28 m` two-lane spiral ramp preserve reserve value under 3D topography and satisfy Read and Stacey (2009) overall wall acceptance (`FoS >= 1.30`, `PoF <= 0.05`) when an undepressurized phreatic surface is present?
 
-!!! step "Step 1: Block valuation, precedence graph, and nested shells"
-    Load the deposit bundle, build the anisotropic multi-domain `PrecedenceGraph`
-    (`max_bench_span=6`), and run warm-started Hochbaum pseudoflow across 19 revenue
-    factors (`0.30` to `1.20`):
+## Step 1: Block valuation, precedence graph, and nested shells
+
+Load the deposit bundle, build the multi-domain `PrecedenceGraph` (`max_bench_span=6`), and run warm-started Hochbaum pseudoflow across 19 revenue factors (`0.30` to `1.20`):
 
 ```python
 bundle = mp.datasets.porphyry_cu_au(seed=2026, scale="standard")
@@ -40,9 +25,9 @@ PrecedenceGraph(56448 nodes, 1446273 arcs) (47218 rock blocks)
 Ultimate pit (RF=1.0): 14955 blocks, ore=71.16 Mt, waste=58.53 Mt, SR=0.82, value=$637.68M
 ```
 
-!!! step "Step 2: Width-enforced pushbacks"
-    Cut 3 tonnage-balanced mining phases from 16 nested shells (`RF = 0.25` to `1.00`)
-    with a `30 m` starter floor width and `22 m` minimum pushback cutback width:
+## Step 2: Width-enforced pushbacks
+
+Cut 3 tonnage-balanced mining phases from 16 nested shells (`RF = 0.25` to `1.00`) with a `30 m` starter floor width and `22 m` minimum pushback cutback width:
 
 ```python
 pb = mp.select_pushbacks(
@@ -72,17 +57,11 @@ pb = mp.select_pushbacks(
 
 ![Nested pit shells and width-enforced pushbacks](images/cs01_shells_and_pushbacks.png)
 
-All three pushbacks deliver positive standalone margin with zero width loss against the
-ultimate pit envelope (`129.70 Mt` total). Phase 0 targets the NW supergene/hypogene core
-to bring forward `$462.40M` (`72.5%` of pit value) at `0.411% Cu`, Phase 1 expands into
-the SE lobe (`$150.48M`), and Phase 2 mines the higher-strip final pushback (`SR = 1.30`,
-`$24.80M`).
+All three pushbacks earn positive standalone margin with zero width loss against the `129.70 Mt` ultimate pit envelope. Phase 0 targets the NW supergene and hypogene core, bringing forward `$462.40M` (`72.5%` of pit value) at `0.411% Cu`. Phase 1 expands into the SE lobe (`$150.48M`), and Phase 2 mines the final `1.30` strip-ratio cutback (`$24.80M`).
 
-!!! step "Step 3: Parametric pit design under 3D topography, ramp reconciliation, and dump"
-    Convert the ultimate pit shell into 17 designed 15 m benches (`2,220 m RL` floor)
-    clipped cleanly to the 3D terrain mesh, with a `28 m` two-lane spiral haul ramp at
-    `10%` maximum gradient exiting SW into the valley, then reconcile every bench back to
-    the block model and size the starter western valley waste dump pad:
+## Step 3: Parametric pit design, reconciliation, and waste dump
+
+Convert the ultimate pit shell into 17 designed 15 m benches (`2,220 m RL` floor) clipped to the 3D terrain mesh, insert a `28 m` two-lane spiral haul ramp at `10%` maximum gradient exiting SW into the valley, reconcile every bench against the block model, and size the western valley starter waste dump:
 
 ```python
 pit = mp.design_pit(
@@ -107,18 +86,11 @@ Waste dump: DesignedDump(7 lifts, volume_m3=8178522.1, stop="apex") (8.18 Mm3 lo
 
 ![Designed pit strings, spiral ramp, and bench-by-bench reconciliation](images/cs01_design_and_reconciliation.png)
 
-Making the mathematical shell mineable at 150 to 220 t haul-truck geometry adds `+13.53 Mt`
-for bench smoothing and minimum floor width (`-$47.72M`) plus `+9.40 Mt` for the `2,567 m`
-spiral ramp (`-$24.68M`), yielding a reconciled reserve value of `$565.29M` (`88.6%`
-shell-to-design value conversion). The western valley starter pad (`550 x 380 m`, 7 lifts)
-provides `8.18 Mm3` of loose capacity, sufficient for initial pre-stripping while confirming
-that full life-of-mine waste (~`40 Mm3` loose at 1.35 swell) requires a second valley dump
-stage.
+Turning the block shell into a truck-mineable design adds `+13.53 Mt` from bench smoothing and minimum floor width (`-$47.72M`) plus `+9.40 Mt` for the `2,567 m` spiral ramp (`-$24.68M`). The reconciled design preserves `$565.29M` (`88.6%` of shell value). The `550 x 380 m` starter valley dump holds `8.18 Mm3` loose capacity across 7 lifts, enough for early pre-stripping while showing that full life-of-mine waste (about `40 Mm3` loose at 1.35 swell) needs a second dump stage.
 
-!!! step "Step 4: 2D limit-equilibrium slope checks (dry vs phreatic surface)"
-    Check all four azimuthal wall sectors across the four geotechnical domains against
-    `SlopeAcceptance(scale="overall", fos_min=1.30, pof_max=0.05, source="Read & Stacey (2009)")`
-    both dry and under the undepressurized phreatic surface:
+## Step 4: 2D limit-equilibrium slope checks
+
+Check all four azimuthal wall sectors across the four geotechnical domains against `SlopeAcceptance(scale="overall", fos_min=1.30, pof_max=0.05, source="Read & Stacey (2009)")` under dry conditions and under an undepressurized phreatic surface:
 
 <div class="bt-compare" markdown>
 
@@ -133,21 +105,19 @@ stage.
 
 ![Worst wet wall section and dry vs phreatic sector FoS](images/cs01_slope_stability.png)
 
-!!! key "Engineering decision"
-    Every wall sector meets Read and Stacey acceptance under drained/depressurized
-    conditions (`FoS = 1.35` to `1.55`). Left undepressurized, pore pressures behind the
-    ~220 m walls cut Morgenstern-Price FoS to `0.93` to `1.03` on the NE, SE, and NW
-    sectors (`PoF = 28%` to `84%`) and push the SW sector right onto the `1.30` threshold.
-    **Action**: commit to perimeter dewatering wells and sub-horizontal drain holes ahead
-    of Phase 1 to hold the phreatic surface behind the lower hypogene wall, or flatten the
-    NE and NW inter-ramp angles and re-run Step 1.
+## Engineering decision
 
-!!! check "Invariants verified in this study"
-    - Every nested shell and pushback phase passes `graph.is_closed(...)` and monotonic nesting.
-    - `DesignedPit.is_valid` reports `0` geometry errors under 3D topography, and `replay_pit_design` reproduces every vertex bit for bit.
-    - On every bench, `tonnes_shell + tonnes_delta_discretization + tonnes_delta_ramp == tonnes_design` to `1e-11`.
-    - Every slice of the critical limit-equilibrium section closes vertical force balance to `1e-10`.
+Every wall sector meets Read and Stacey acceptance when drained (`FoS = 1.35` to `1.55`). Under an undepressurized water table, pore pressures behind the 220 m walls drop Morgenstern-Price FoS to `0.93` to `1.03` on the NE, SE, and NW sectors (`PoF = 28%` to `84%`) and hold the SW sector on the `1.30` limit. Commit to perimeter dewatering wells and sub-horizontal drain holes ahead of Phase 1, or flatten the NE and NW inter-ramp angles and rerun Step 1.
+
+## Verified invariants
+
+- Every nested shell and pushback passes `graph.is_closed(...)` and monotonic nesting.
+- `DesignedPit.is_valid` reports `0` geometry errors under 3D topography, and `replay_pit_design` reproduces every vertex bit for bit.
+- On every bench, `tonnes_shell + tonnes_delta_discretization + tonnes_delta_ramp == tonnes_design` holds within `1e-11`.
+- Every slice on the critical limit-equilibrium section closes vertical force balance within `1e-10`.
+
+Run the script from a clone with `mise exec -- uv run --no-sync python docs/case-studies/scripts/cs01_openpit.py`.
 
 !!! seealso "See also"
     - Guide: [Parametric pit and dump design](../guide/pit-design.md), [Limit-equilibrium slope checks](../guide/slope-checks.md)
-    - Next case study: [2. Underground vein stopes and decline](02-underground-vein-stopes-and-decline.md)
+    - Next study: [2. Underground vein stopes and decline](02-underground-vein-stopes-and-decline.md)

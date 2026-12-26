@@ -12,38 +12,38 @@ hide: [navigation, toc]
 
 <p class="mp-pitch">Open-pit and underground mine planning on a block model: block value, slope precedence, pits and pushbacks, stopes and their development, parametric pit and dump design, and limit-equilibrium slope checks.</p>
 
-[Get started](#start-here){ .md-button .md-button--primary }
+[Install](install.md){ .md-button .md-button--primary }
 [Examples](examples/01-value-and-precedence.md){ .md-button }
-[API reference](api/value-and-precedence.md){ .md-button }
+[API](api/value-and-precedence.md){ .md-button }
 
 </div>
 
-mineplanning turns a block model into checked open-pit and underground engineering plans. The core is Rust in double precision with Python bindings (`import mineplanning as mp`), NumPy is the only runtime dependency, every operation is a top-level function, and results are deterministic across thread counts.
+`mineplanning` turns a block model into checked open-pit and underground engineering plans. You run every kernel in double-precision Rust through Python bindings (`import mineplanning as mp`), with NumPy as the sole required runtime dependency and deterministic outputs across thread counts.
 
 ## Start here
 
 <ol class="bt-path" markdown>
 <li markdown="block">**[Install](install.md)**
 
-Install from PyPI with `pip install "mineplanning[plot]"` or build from source.
+Install prebuilt wheels with `pip install "mineplanning[plot]"` or build from source with `mise`.
 </li>
-<li markdown="block">**[Learning track](learn/01-block-value-and-precedence.md)**
+<li markdown="block">**[Guide](guide/value-and-precedence.md)**
 
-Five chapters from block economics and slope precedence to stochastic risk.
+Six domain guides covering block economics, pits, pushbacks, stopes, development, pit design, slopes, and `__minetypes__`.
 </li>
-<li markdown="block">**[Quick tour](examples/01-value-and-precedence.md)**
+<li markdown="block">**[Examples](examples/01-value-and-precedence.md)**
 
-Eight runnable scripts with verified outputs and rendered engineering figures.
+Six runnable scripts with recorded outputs, quantitative assertions, and engineering figures.
 </li>
 <li markdown="block">**[Case studies](case-studies/index.md)**
 
-Three full deposit studies, from raw block models to checked mine designs.
+Three full deposit studies taking 3D models from raw blocks to checked walls, declines, and risk frontiers.
 </li>
 </ol>
 
 ## Quick start
 
-Find the ultimate pit of a small copper deposit (20 x 20 x 8 blocks of 10 m):
+Find the ultimate pit of a seeded copper deposit (20 x 20 x 8 blocks of 10 m):
 
 ```python
 import mineplanning as mp
@@ -88,90 +88,46 @@ PrecedenceGraph(3200 nodes, 73512 arcs)
 value 25,362,880, closed: True
 ```
 
-The model is a plain dict of NumPy arrays. Any object whose `__minetypes__()` dict has kind `block_model` or `grid` works the same way ([Protocol](protocol.md)).
-
-## With a coding agent
-
-mineplanning ships complete `.pyi` type stubs, NumPy-style docstrings, and a zero-dependency plain-dict protocol (`__minetypes__`). Point a coding agent at the [organization guide](guide/organization.md) and [page finder](guide/finder.md), and inspect exact signatures straight from the installed package:
-
-```sh
-mise exec -- uv run --no-sync python -c "import inspect, mineplanning as mp; print(inspect.signature(mp.solve_nested_shells))"
-```
+The model above is a plain dict of NumPy arrays. Any object whose `__minetypes__()` dict has kind `block_model` or `grid` works the same way ([Protocol and acceptance checks](guide/protocol-and-acceptance.md)).
 
 ## Modules
 
 <div class="grid cards" markdown>
 
--   :material-school-outline: **[Learn](learn/index.md)**
+-   :material-currency-usd: **[Block value and slope precedence](guide/value-and-precedence.md)**
 
     ---
 
-    Five progressive chapters covering open-pit optimization, underground stoping, pit design, slope stability, and geological uncertainty.
+    Multi-destination block economics, per-block revenue and cost columns, cut-off grades, and anisotropic 3D slope precedence graphs.
 
--   :material-sitemap-outline: **[Guide](guide/organization.md)**
-
-    ---
-
-    How the library is organized, conventions, error hierarchy, and [which page answers your question](guide/finder.md).
-
--   :material-book-open-page-variant-outline: **[Case studies](case-studies/index.md)**
+-   :material-layers-triple-outline: **[Ultimate pits and pushbacks](guide/ultimate-pits-and-pushbacks.md)**
 
     ---
 
-    Three end-to-end engineering studies: open-pit design to checked walls, underground vein stopes and decline, and stochastic risk frontiers.
+    Warm-started Hochbaum pseudoflow shells, probability shells, risk frontiers, width-enforced pushbacks, and bench-phase reserve tables.
 
--   :material-currency-usd: **[Block value and precedence](guide/value-and-precedence.md)**
-
-    ---
-
-    Multi-destination block economics, grade-dependent recovery, cut-off grades, and anisotropic 3D slope precedence graphs.
-
--   :material-layers-triple-outline: **[Ultimate pits and nested shells](guide/ultimate-pit-and-shells.md)**
+-   :material-graph-outline: **[Underground stopes and development](guide/stopes-and-development.md)**
 
     ---
 
-    Warm-started Hochbaum pseudoflow maximum closure across revenue factors, expected-value pits, probability shells, and pit risk frontiers.
-
--   :material-chart-bar-stacked: **[Pushbacks and pit reserves](guide/pushbacks-and-pit-reserves.md)**
-
-    ---
-
-    Tonnage-balanced mining phases with morphological minimum-width enforcement and bench-phase-destination reserve tables.
-
--   :material-vector-polygon: **[Stope frameworks and candidates](guide/stope-candidates.md)**
-
-    ---
-
-    Oriented 3D vein lattices, section dynamic programming, planned hangingwall and footwall dilution skins, and rejection audits.
-
--   :material-graph-outline: **[Pillar conflicts and stope selection](guide/stope-selection.md)**
-
-    ---
-
-    Rib, sill, and substope conflict graphs, branch-and-cut MIP selection, design alternatives, destination recourse, and CVaR frontiers.
-
--   :material-road-variant: **[Underground development](guide/underground-development.md)**
-
-    ---
-
-    Graded 3D Dubins declines, level accesses, footwall drives, cost-coupled stope re-selection, shaft/orepass placement, and NPV junctions.
+    Oriented vein frameworks, dilution skins, pillar-conflict MIP and CVaR selection, graded 3D Dubins declines, shafts, and NPV junctions.
 
 -   :material-compass-outline: **[Parametric pit and dump design](guide/pit-design.md)**
 
     ---
 
-    Bench-berm-ramp pit strings, draped waste dumps, deterministic design replay, sub-blocked shell-to-design reconciliation, and closed meshes.
+    Bench-berm-ramp pit strings, draped waste dumps, deterministic replay, exact shell-to-design reconciliation, and closed meshes.
 
 -   :material-slope-downhill: **[Limit-equilibrium slope checks](guide/slope-checks.md)**
 
     ---
 
-    Automated 2D wall sections, Bishop, Spencer, and Morgenstern-Price slices, phreatic surfaces, Hoek-Brown and Mohr-Coulomb strengths, and PoF.
+    Automated 2D wall sections, Bishop, Spencer, and Morgenstern-Price slices, 3D phreatic surfaces, Hoek-Brown strengths, and Monte Carlo PoF.
 
--   :material-swap-horizontal: **[Protocol and cratongen family](protocol.md)**
+-   :material-swap-horizontal: **[Protocol and acceptance checks](guide/protocol-and-acceptance.md)**
 
     ---
 
-    Zero-coupling data exchange with boitata, orebodies, wireframes, and minescheduling via versioned `__minetypes__` dicts.
+    Plain-dict `__minetypes__` data exchange, grid and unit conventions, error hierarchy, and verification tests.
 
 </div>

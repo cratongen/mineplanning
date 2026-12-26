@@ -1,11 +1,13 @@
-"""Select non-conflicting stopes on a dipping gold vein and report exact reserves.
+"""Generate stope candidates with dilution skins, select non-conflicting stopes, and check CVaR.
 
-Uses the Archean steeply dipping gold vein from ``mp.datasets.orogenic_au_vein(n_levels=5,
+Uses the steeply dipping Archean gold vein from ``mp.datasets.orogenic_au_vein(n_levels=5,
 n_realisations=20)`` across five 20 m sublevels (-300 to -200 m RL) and 180 m of strike.
-Demonstrates exact pillar-conflict MIP selection, exact block-fraction and sub-blocked
-reserves, CVaR Pareto frontiers with E-type and union pools, Benders scenario cuts,
-Chvatal-Gomory root odd-hole cuts, paste-fill fixed-cost sizing, destination recourse,
-competing level-elevation design alternatives, and per-realisation inventory risk.
+Section dynamic programming generates viable stope shapes with planned dilution skins and
+checks mass, metal, and true-width balances. Branch-and-cut MIP selection resolves rib and
+sill pillar conflicts, verifies exact block-fraction and sub-blocked reserves, traces CVaR
+Pareto frontiers (coupled and Benders), tests paste-fill fixed-cost sizing, evaluates
+destination recourse, compares competing level elevations, and measures per-realisation
+inventory risk.
 """
 
 import itertools
@@ -37,7 +39,21 @@ au_gpt = model["columns"]["au"]
 domain = model["columns"]["domain"]
 cell = float(np.prod(size))
 
+# Generate stope candidates by section dynamic programming and verify skin balances.
 pool = mp.generate_stope_candidates(fw, rules, econ, model)
+best = max(pool.viable_candidates, key=lambda c: c.value)
+print(pool)
+print(
+    f"best candidate id={best.id} on level {best.level} ({z_base + best.level * lvl_h:.0f} RL): "
+    f"diluted_tonnes={best.diluted_tonnes:,.1f} t, diluted_grade={best.diluted_grade:.2f} g/t, "
+    f"value=${best.value / 1e6:,.2f}M"
+)
+for c in pool.candidates:
+    assert np.isclose(c.designed_tonnes + c.skin_tonnes, c.diluted_tonnes, rtol=1e-12)
+    assert np.isclose(c.designed_metal + c.skin_metal, c.diluted_metal, rtol=1e-12)
+    assert np.isclose(c.diluted_grade, c.diluted_metal / c.diluted_tonnes, rtol=1e-12)
+    assert np.all((c.true_widths >= 3.0 - 1e-9) & (c.true_widths <= 12.0 + 1e-9))
+
 graph = mp.build_pillar_conflicts(fw, rules, pool, pillars)
 print(graph)
 

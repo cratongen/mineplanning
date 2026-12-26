@@ -2,9 +2,9 @@
 
 Uses the six-level Archean gold vein from ``mp.datasets.orogenic_au_vein(n_levels=6)``.
 A graded Dubins decline (25 m minimum radius, 1 in 7 maximum gradient) spirals down from
-the upper-mine breakout at -180 m RL beside the dipping shear. Each opened level receives
-an access crosscut outside the 25 m standoff and a footwall ore drive. Development costs
-feed back into stope selection until convergence, followed by deep-mine hoisting shaft and
+the upper-mine breakout at -180 m RL beside the dipping shear. Each opened level gets an
+access crosscut outside the 25 m standoff and a footwall ore drive. Development costs feed
+back into stope selection until convergence, followed by deep-mine hoisting shaft and
 orepass optimization (-300 to -900 m RL, 26.2 Mt) and twin-drawpoint NPV junction siting.
 """
 

@@ -1,11 +1,11 @@
 """Design benches, a 28 m spiral ramp, and valley waste dumps on the Cordillera porphyry.
 
-Turns the ultimate pit shell of ``mp.datasets.porphyry_cu_au(scale="compact")`` into
-parametric toe and crest bench strings clipped to the 3D valley-and-ridge topography,
-reconciles discretization and ramp deltas bench by bench, verifies bit-for-bit recipe
-replay, compares ramp-volume screening estimates, builds bench-phase scheduling panels,
-sizes both flat and hillside-draped waste dumps, and runs plan-view haul-road geometry
-operations (clipping, loop cutting, and B-spline smoothing).
+Turns the ultimate pit shell of ``mp.datasets.porphyry_cu_au(scale="standard")`` into
+parametric toe and crest bench strings clipped to the 3D valley-and-ridge topography.
+The script reconciles discretization and ramp deltas bench by bench, verifies bit-for-bit
+recipe replay, compares ramp-volume screening estimates, builds bench-phase scheduling
+panels, sizes both flat and hillside-draped waste dumps, and runs plan-view haul-road
+clipping and smoothing.
 """
 
 import mineplanning as mp
@@ -79,7 +79,7 @@ assert all(np.array_equal(a.coords, b.coords) for a, b in zip(pit.strings, again
 surface = pit.to_surface()
 print(f"pit surface: {surface}, void volume {surface.volume / 1e6:.2f} Mm3")
 
-# Waste dumps: flat western valley apron + hillside-draped dump over the 3D terrain mesh.
+# Waste dumps: flat western valley apron + hillside-draped dump over an inclined mesh.
 dump = mp.design_dump(bundle["dump_toe"], repose_angle_deg=37.0, lift_height_m=15.0, berm_setback_m=10.0)
 print(f"apron dump: {dump}, {dump.volume_m3 / 1e6:.2f} Mm3")
 assert np.isclose(dump.to_surface().volume, dump.volume_m3, rtol=1e-5)
@@ -98,16 +98,22 @@ draped = mp.design_dump(
 print(f"hillside-draped dump: {draped}, {draped.volume_m3 / 1e6:.2f} Mm3")
 assert draped.draped and np.isclose(draped.to_surface().volume, draped.volume_m3, rtol=1e-3)
 
-# Plan-view haul-road geometry kernel: clip a haul road at the pit daylight perimeter and clean/smooth a digitized string.
+# Plan-view haul-road geometry kernel: clip at crest and clean/smooth a digitized string.
 crest = max((s for s in pit.strings if s.kind == "crest"), key=lambda s: s.bench).coords[:, :2]
 road = np.array([[x0 - 80.0, yc_mid], [x0 + nx * dx + 80.0, yc_mid]])
 inside = mp.clip_polyline(road, crest)
 outside = mp.clip_polyline(road, crest, keep_inside=False)
-length = lambda p: float(np.sum(np.hypot(*np.diff(p, axis=0).T)))
+
+
+def _length(p):
+    return float(np.sum(np.hypot(*np.diff(p, axis=0).T)))
+
+
 print(
-    f"haul road across crest: {len(inside)} piece inside ({sum(map(length, inside)):.1f} m), {len(outside)} outside"
+    f"haul road across crest: {len(inside)} piece inside ({sum(map(_length, inside)):.1f} m), "
+    f"{len(outside)} outside"
 )
-assert np.isclose(sum(map(length, inside + outside)), length(road), rtol=1e-12)
+assert np.isclose(sum(map(_length, inside + outside)), _length(road), rtol=1e-12)
 
 digitized = np.array([[0.0, 0.0], [90.0, 0.0], [90.0, 30.0], [60.0, 30.0], [60.0, -30.0], [150.0, -30.0]])
 cut = mp.clean_string(digitized)

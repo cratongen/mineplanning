@@ -1,6 +1,6 @@
 # Slope checks
 
-`cut_slope_sections` cuts sections normal to the walls of a designed pit, and `check_pit_slopes` checks them with limit equilibrium under `SlopeCheckParams` and `SlopeAcceptance`. `check_section_2d` checks one profile and `solve_gle_surface` solves one slip surface. `validate_slope_inputs` lists every input error in one pass. See [Limit-equilibrium slope checks](../guide/slope-checks.md).
+`cut_slope_sections` slices vertical profiles normal to designed pit walls, and `check_pit_slopes` evaluates them with limit equilibrium under `SlopeCheckParams` and `SlopeAcceptance`. `check_section_2d` checks a supplied 2D profile, `solve_gle_surface` evaluates one slip surface, and `validate_slope_inputs` reports every input error in one pass. Read [Limit-equilibrium slope checks](../guide/slope-checks.md) for the rules.
 
 ::: mineplanning.DomainStrength
 

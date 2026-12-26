@@ -1,97 +1,47 @@
 # Block value and slope precedence
 
-Every open-pit step starts from two inputs: the value of each block and the order in which the slopes let you mine the blocks. `EconomicModel` and `evaluate_economics` give the first, `SlopeSectorTable` and `build_slope_precedence` the second.
+Every open-pit step starts with two inputs: the economic value of each block and the slope precedence graph that governs extraction order. `EconomicModel` and `evaluate_economics` compute block values. `SlopeSectorTable` and `build_slope_precedence` build the slope graph.
 
-## Value
+## Block economic value
 
-An `EconomicModel` lists the destinations a block can go to. A waste
-destination charges its mining plus processing cost per tonne (so acid rock
-drainage or rehandling treatment can be priced on waste). A process destination
-earns `tonnes * grade * grade_scale * recovery * (price - selling_cost)` times
-the revenue factor, and charges mining plus processing cost per tonne. Each
-block takes the destination with the highest value. On a tie the cheaper
-destination keeps the block, so a block at the marginal cut-off stays waste.
+An `EconomicModel` lists the destinations a block can enter. A waste destination charges its mining cost plus any waste processing cost per tonne, which lets you price acid-rock drainage or rehandling. A process destination earns `tonnes * grade * grade_scale * recovery * (price - selling_cost)` scaled by `revenue_factor`, minus mining and processing cost per tonne.
 
-`evaluate_economics` models metallurgical `recovery` only and assumes
-pre-diluted SMU block grades. If your open-pit workflow separates mining
-dilution and mining recovery (ore loss) from metallurgical recovery, apply them
-when preparing block grades or `revenue_per_t_attr`.
+`evaluate_economics` assigns each block to its highest-value destination. On an exact tie, the cheaper destination keeps the block, so a block at the marginal cut-off stays waste.
 
-`depth_cost_per_t_m` adds a mining cost for each metre a block's centroid sits
-below `reference_z`, which defaults to the centroid of the top bench.
+`evaluate_economics` applies metallurgical `recovery` only and expects pre-diluted SMU block grades. If your workflow separates mining dilution or ore loss from metallurgical recovery, fold them into the block grades or `revenue_per_t_attr` before calling the evaluator.
 
-`econ.marginal_cutoff("mill")` is the grade at which milling a block pays the
-same as sending it to the cheapest active waste destination.
-`econ.breakeven_cutoff("mill")` is the grade at which milling pays for mining
-and processing. Both follow Lane (1988) and Rendu (2014), and both scale as one
-over the revenue factor.
+`depth_cost_per_t_m` adds incremental haulage cost for every metre a block centroid sits below `reference_z`. When you omit `reference_z`, it defaults to the top bench centroid.
 
-## Revenue and cost per block
+Call `econ.marginal_cutoff("mill")` for the grade where milling equals the cheapest active waste destination. Call `econ.breakeven_cutoff("mill")` for the grade where milling covers both mining and processing costs. Both cut-offs follow Lane (1988) and Rendu (2014) and scale inversely with `revenue_factor`.
 
-Constant prices, recoveries and costs do not fit every deposit. Recovery may rise with grade, a
-by-product may add revenue, or the mining cost may depend on the rock. Work out
-those terms yourself, in currency per tonne of block, and name the columns on the
-destination:
+## Per-block revenue and cost
 
-- `revenue_per_t_attr` adds to the revenue, so the revenue factor scales it. It must be zero or more.
-- `cost_per_t_attr` adds to the cost. A negative value is a credit that the revenue factor does not touch.
+Constant prices, recoveries, and unit costs do not fit every deposit. Recovery can vary with grade, by-products can add smelter credits, and mining cost can vary by rock type. Compute those terms in currency per tonne of rock and attach column names to the destination:
 
-Both add to the constant terms, which default to zero. The value of a block stays
-`revenue factor * revenue - cost`, so nested shells still nest. Two outputs need care.
-`recovered_metal` still uses the constant `recovery`, and a destination with either
-attribute has no single cut-off grade, so its cut-offs are `None`. Stope candidates
-need constant terms and raise `InvalidInput`.
+- `revenue_per_t_attr` adds to block revenue and scales with `revenue_factor`. Every value must be non-negative.
+- `cost_per_t_attr` adds to block cost. Negative entries act as fixed credits that `revenue_factor` does not scale.
+
+Both attributes add to the constant destination terms, which default to zero. Block value stays affine in `revenue_factor` (`rf * revenue - cost`), so nested shells still nest strictly. Two rules apply when you use per-block attributes: `recovered_metal` still uses the constant `recovery`, and cut-off helpers return `None`. Stope candidate generation requires constant destination terms and raises `InvalidInput` on per-block attributes.
 
 ## Slope precedence
 
-Each row of a `SlopeSectorTable` gives one knot: a domain, a wall azimuth, the
-face angle, bench height, berm width and minimum berm. The table derives the
-inter-ramp angle from the bench geometry and rejects a given angle that differs
-from it by more than 0.05 degrees. Between knots the angle follows a cosine,
-linear, or stepped curve. The cosine curve has zero slope at every knot, so
-the angle has no kink at a sector boundary or across north.
+Each `SlopeSectorRow` defines one azimuth knot for a geotechnical domain: wall azimuth, bench face angle, bench height, catch berm width, and minimum berm width. `SlopeSectorTable` derives the inter-ramp angle from bench geometry and rejects a supplied angle that differs by more than 0.05 degrees. Between knots, angles interpolate by `"cosine"`, `"linear"`, or `"step"` rules. Cosine interpolation has zero derivative at every knot, eliminating kinks across sector boundaries and across north.
 
-`build_slope_precedence` puts every block above another inside that block's
-cone when its horizontal distance is within `bench rise / tan(angle)` at the
-azimuth between them. Where a cone ray crosses a domain contact, each traversed
-bench contributes its own domain's horizontal run (`0.5 * run(A) + sum run(mid)
-+ 0.5 * run(B)`) so wall angles bend at contacts rather than projecting an
-upper domain's flat angle retroactively to the base. It then drops each arc
-that other arcs already imply. The closure of any set of blocks stays the same.
+`build_slope_precedence` adds an arc `(b, p)` whenever overlying block `p` sits inside the slope cone of block `b` within `max_bench_span` benches. Where a cone ray crosses a domain contact, each traversed bench contributes its own horizontal run (`0.5 * run(A) + sum(run(mid)) + 0.5 * run(B)`). Wall angles bend at contacts instead of projecting an upper domain angle backward to the base. After building the cones, transitive reduction drops every implied arc while keeping the closure of every subset identical.
 
 !!! warning "Wall azimuth and ramp-allowance conventions"
-    - **`wall_azimuth_deg` is the outward wall normal** (the compass side of the
-      pit: north wall `0`, east wall `90`, south wall `180`, west wall `270`).
-      This is 180 degrees opposite to the geotechnical wall dip direction (into
-      the pit) used by `DomainStrength.bedding_anisotropic(..., dip_dir_deg=...)`.
-      Convert dip directions by adding 180 degrees modulo 360 before entering
-      them into `SlopeSectorTable`.
-    - **`ramp_allowance_deg` is the resulting overall slope angle (OSA)**,
-      flatter than `inter_ramp_deg` (for example `40.0` deg on a `45.0` deg
-      inter-ramp wall), **not** an angular deduction (`5.0` deg) subtracted
-      from `inter_ramp_deg`.
+    - **`wall_azimuth_deg` is the outward wall normal** (north wall `0`, east wall `90`, south wall `180`, west wall `270`). That angle is 180 degrees opposite the wall dip direction (into the pit) used by `DomainStrength.bedding_anisotropic(..., dip_dir_deg=...)`. Add 180 degrees modulo 360 when converting dip directions to `SlopeSectorTable`.
+    - **`ramp_allowance_deg` is the resulting overall slope angle (OSA)**, flatter than `inter_ramp_deg` (such as `40.0` deg on a `45.0` deg inter-ramp wall), not an angular deduction subtracted from `inter_ramp_deg`.
 
-Keep `max_bench_span` at 8 unless you need a smaller graph. A block joins the
-cone only when its centre is inside it, so the walls are never flatter than the
-table angle and can be a little steeper. On cubic blocks with 8 benches, a 57
-degree table angle gives 58.0 degrees along the grid axes and 59.5 degrees along
-the diagonals. Shorter spans give steeper walls. A span that never reaches the
-next block sideways raises `InvalidInput` with the smallest span that does.
+Keep `max_bench_span=8` unless memory requires a shorter cone. A block enters the cone only when its centre falls inside it, so discrete walls are never flatter than the table angle and can sit 1 to 2.5 degrees steeper on cubic blocks. A span too short to reach an adjacent column raises `InvalidInput` naming the smallest valid span.
 
-On a large model, pass `seeds`, the blocks with a positive value. Only those blocks and the
-blocks above them in their cones get arcs. An ultimate pit never leaves that set, so the
-pit is the same and the graph is smaller. The graph keeps one node per block, so
-masks and shells line up with the model as before. Take the seeds at the largest
-revenue factor you will solve. Over grade realisations, take the blocks that are positive
-in any of them. If a block outside the set turns out to have a positive value, the
-solver raises `InvalidInput`. It never mines a block whose overburden it does not know.
+On large models, pass `seeds=value > 0` evaluated at your largest revenue factor (or positive in any grade realisation). Only seeded blocks and their overlying cones receive arcs, reducing graph size while keeping the node indexing and ultimate pit identical. If a solver later sees a positive block outside `seeds`, it raises `InvalidInput`.
 
-A grid turned about the vertical adds its azimuth to the wall azimuths, so the
-table stays in world azimuths. A grid with dip or rake raises `InvalidInput`.
+A block model rotated about the vertical axis shifts table azimuths by the grid rotation so `SlopeSectorTable` stays in world azimuths. Models with dip or rake raise `InvalidInput`.
 
-## Example
+## Worked example
 
-A slope table with two knots on one domain, steeper on the north wall than on the south wall:
+Build a two-knot cosine slope table where the north wall is steeper than the south wall:
 
 ```python
 import mineplanning as mp
@@ -118,7 +68,7 @@ inter-ramp angle at  90.0 deg: 39.57
 inter-ramp angle at 180.0 deg: 35.98
 ```
 
-A mill destination, its cut-off grades, and the value of a seeded 12 x 12 x 6 model:
+Define waste and mill destinations, inspect cut-off grades, and evaluate a seeded 12 x 12 x 6 block model:
 
 ```python
 econ = mp.EconomicModel(
@@ -163,7 +113,7 @@ marginal cut-off 0.199 % Cu, break-even 0.234 % Cu
 672 of 864 blocks go to the mill, value 16,874,261
 ```
 
-The precedence graph, and the closure of the ore: every block you must mine to reach it.
+Build the slope precedence graph and check the closure of all ore blocks:
 
 ```python
 graph = mp.build_slope_precedence(model, slopes, max_bench_span=4)
@@ -177,7 +127,7 @@ PrecedenceGraph(864 nodes, 9450 arcs)
 closure of the ore: 831 blocks, closed: True
 ```
 
-A recovery that rises with grade, passed as revenue per tonne, and the smaller graph of the blocks with a positive value:
+Use grade-dependent recovery via `revenue_per_t_attr` and prune the precedence graph with positive-block `seeds`:
 
 ```python
 cu = model["columns"]["cu"]
@@ -208,4 +158,4 @@ print(f"same pit: {np.array_equal(pits[0].mask, pits[1].mask)}")
 same pit: True
 ```
 
-The full script, with its checks and printed output, is on the [Value and precedence](../examples/01-value-and-precedence.md) example page.
+Run the full deposit script on the [Value and precedence](../examples/01-value-and-precedence.md) example page.

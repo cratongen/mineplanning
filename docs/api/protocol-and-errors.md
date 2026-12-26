@@ -1,6 +1,6 @@
 # Protocol objects and errors
 
-`Mesh`, `Polylines` and `Table` are the protocol objects mineplanning returns; the [Protocol](../protocol.md) page lists their keys. Every error derives from `MineplanningError`. `mp.__version__` is the package version.
+`Mesh`, `Polylines`, and `Table` are the `__minetypes__` protocol objects that `mineplanning` returns. Read [Protocol and acceptance checks](../guide/protocol-and-acceptance.md) for their exact dictionary keys. Every library exception subclasses `MineplanningError`.
 
 ::: mineplanning.Mesh
 

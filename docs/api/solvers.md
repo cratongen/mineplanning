@@ -1,6 +1,6 @@
 # Solvers
 
-The in-house LP and MIP solvers that stope selection and pushback widths use, exposed for direct use. `solve_lp` runs a revised dual simplex and `solve_mip` a branch and bound.
+The in-house LP and MIP solvers used by stope selection and pushback width checks are exposed directly. `solve_lp` runs revised dual simplex and `solve_mip` runs branch-and-bound with root clique and odd-cycle cuts. Read [Underground stopes and development](../guide/stopes-and-development.md#solvers) for solver behavior.
 
 ::: mineplanning.solve_lp
 

@@ -1,9 +1,6 @@
 # Datasets
 
-`mp.datasets` builds deterministic, geologically structured 3D deposit bundles and loads
-real-world benchmark formats for the case studies, examples, and tests. Every synthetic
-generator runs offline with NumPy as its only dependency and reproduces the exact same
-arrays for a given `seed`.
+`mp.datasets` generates deterministic 3D deposit bundles and loads public benchmark formats for examples, case studies, and tests. Every synthetic generator runs offline with NumPy as its only dependency and reproduces identical arrays for a given `seed`.
 
 ::: mineplanning.datasets
     options:

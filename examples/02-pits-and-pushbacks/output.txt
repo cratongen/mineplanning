@@ -2,9 +2,13 @@ ultimate pit (RF=1.00): 9175 blocks, ore=43.84 Mt, waste=34.82 Mt, SR=0.79, valu
 shell  2 (RF=0.48):  5120 blocks, tonnes= 43.37 Mt, value=$  95.93M, mergers=432
 shell  7 (RF=0.80):  7944 blocks, tonnes= 67.87 Mt, value=$ 427.34M, mergers=30299
 shell 14 (RF=1.25): 10857 blocks, tonnes= 93.54 Mt, value=$1046.33M, mergers=42265
-graph of the 6103 positive blocks: 351697 of 489374 arcs, same shells
-EV pit over 16 realisations: 9447 blocks, value=$696.27M; block value sum EV=$470.88M vs E-type=$453.12M
-realisation pits: 8500 to 10140 blocks
+positive-seed graph (6103 blocks): 351697 of 489374 arcs, same shells
+PushbackResult(num_phases=3, clustering="dp", width_loss_tonnes=0.0, dropped_empty_phases=0)
+phase 0: rock= 44.17 Mt, ore= 23.32 Mt, SR= 0.89, cu=0.586 %, value=$ 578.34M
+phase 1: rock= 21.38 Mt, ore= 13.30 Mt, SR= 0.61, cu=0.320 %, value=$  95.83M
+phase 2: rock= 13.11 Mt, ore=  7.22 Mt, SR= 0.82, cu=0.242 %, value=$  12.24M
+width loss: 0.00 Mt, $0.00M
+realisation pits (16): 8500 to 10140 blocks
 P20   : 10242 blocks, mean=$693.19M, P10=$531.93M, P90=$827.70M
 P50   :  9332 blocks, mean=$695.05M, P10=$535.76M, P90=$829.28M
 P80   :  8406 blocks, mean=$690.37M, P10=$533.85M, P90=$821.14M

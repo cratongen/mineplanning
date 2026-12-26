@@ -1,3 +1,5 @@
+StopeCandidatePool(495 candidates, 470 viable)
+best candidate id=362 on level 3 (-240 RL): diluted_tonnes=18,773.2 t, diluted_grade=8.66 g/t, value=$11.78M
 ConflictGraph(470 candidates, 15056 edges, 120 cliques, 1 components)
 18 stopes, optimal, incumbent $107.16M, bound $107.16M
 1 components; levels opened: [0, 2, 4]
