@@ -3,23 +3,33 @@
   "name": "mineplanning",
   "displayName": "mineplanning",
   "version": "0.1.0",
-  "description": "How to write correct mineplanning code: grid rules, on-the-fly block value, slope precedence, pits, pushbacks, stopes, development, pit design, slope checks, and where to look up signatures.",
+  "description": "Write correct mineplanning code: block valuation, slope precedence, ultimate pits, nested shells, risk frontiers, pushbacks, stopes, CVaR, Dubins declines, shaft siting, pit and dump design, ramp volumes, slope checks, and bundled datasets.",
   "author": { "name": "Gustavo Pretto Scholze" },
   "homepage": "https://cratongen.github.io/mineplanning/",
   "repository": "https://github.com/cratongen/mineplanning",
   "license": "MIT",
-  "keywords": ["mining", "open pit", "underground", "mine planning", "precedence", "stopes", "python"],
+  "keywords": [
+    "mining",
+    "open pit",
+    "underground",
+    "mine planning",
+    "precedence",
+    "stopes",
+    "cvar",
+    "slope stability",
+    "python"
+  ],
   "suggestedPrompts": [
-    "Build slope precedence and solve the ultimate pit and nested shells on a block model",
-    "Generate underground stope candidates with dilution skins and select non-overlapping stopes",
-    "Design benches, berms, and a spiral haul ramp around a pit shell and reconcile tonnes"
+    "Build slope precedence and solve the ultimate pit, nested shells, and risk frontier on porphyry_cu_au",
+    "Generate stope candidates with dilution skins and run Benders CVaR selection with Dubins development",
+    "Design benches, berms, and a haul ramp around a pit shell, reconcile tonnes, and check pit slopes"
   ],
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "mineplanning",
         "shortDescription": "Open-pit and underground plans",
-        "longDescription": "How to write correct mineplanning code: grid rules, on-the-fly block value, slope precedence, pits, pushbacks, stopes, development, pit design, slope checks, and where to look up signatures.",
+        "longDescription": "Write correct mineplanning code: block valuation, slope precedence, ultimate pits, nested shells, risk frontiers, pushbacks, stopes, CVaR, Dubins declines, shaft siting, pit and dump design, ramp volumes, slope checks, and bundled datasets.",
         "developerName": "Gustavo Pretto Scholze",
         "category": "Coding",
         "websiteURL": "https://cratongen.github.io/mineplanning/"
